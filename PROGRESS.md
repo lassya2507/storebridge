@@ -79,6 +79,17 @@ One entry per session, newest first. Claude Code reads the "Next step" line at t
    memory without checking. Caught it, queried the NuGet index, and pinned the verified 10.11.1.
    This is why "verify, never guess" is now rule 1 in `CLAUDE.md`.
 
+### Shipped
+
+- Committed as `1bfd7b9` and pushed to a **private** repository on the personal GitHub account.
+  Verified from the remote (not locally): 23 files, visibility PRIVATE, default branch `main`,
+  not a fork, and no private file present. Goes public once item 2 lands.
+- Git identity set to the GitHub `users.noreply` address, so the real address never appears in a
+  public commit log. The skeleton commit was amended to replace the OS-invented
+  `user@hostname` address; nothing had been pushed, so the rewrite was safe.
+- Toolchain upgraded to SDK 10.0.404 / runtime 10.0.15 (10.0.15 is a security patch) and the
+  previous SDK and runtime removed. Cold rebuild and full test suite verified afterwards.
+
 ### Decisions pending (nothing acted on)
 
 - **Datasets for item 2.** Researched against primary sources, nothing downloaded. Proposal:
