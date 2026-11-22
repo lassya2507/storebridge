@@ -1,0 +1,130 @@
+{
+  "source": {
+    "name": "UCI Online Retail II",
+    "doi": "10.24432/C5CG6D",
+    "url": "https://archive.ics.uci.edu/dataset/502/online+retail+ii",
+    "licence": "CC BY 4.0",
+    "file": "online_retail_II.xlsx"
+  },
+  "structure": {
+    "rows": 1067371,
+    "columns": {
+      "Invoice": "str",
+      "StockCode": "str",
+      "Description": "str",
+      "Quantity": "int64",
+      "InvoiceDate": "str",
+      "Price": "float64",
+      "Customer ID": "float64",
+      "Country": "str",
+      "SourceSheet": "str"
+    },
+    "sheets": {
+      "Year 2010-2011": 541910,
+      "Year 2009-2010": 525461
+    },
+    "date_range": {
+      "min": "2009-12-01 07:45:00",
+      "max": "2011-12-09 12:50:00",
+      "unparseable": 0,
+      "distinct_days": 604,
+      "has_time_of_day": true,
+      "distinct_minutes_seen": 60,
+      "distinct_seconds_seen": 1
+    }
+  },
+  "data_quality": {
+    "cancellation_invoices (Invoice starts with C)": {
+      "rows": 19494,
+      "percent_of_total": 1.826
+    },
+    "negative_quantity": {
+      "rows": 22950,
+      "percent_of_total": 2.15
+    },
+    "zero_quantity": {
+      "rows": 0,
+      "percent_of_total": 0.0
+    },
+    "non_positive_price": {
+      "rows": 6207,
+      "percent_of_total": 0.582
+    },
+    "missing_customer_id": {
+      "rows": 243007,
+      "percent_of_total": 22.767
+    },
+    "missing_description": {
+      "rows": 4382,
+      "percent_of_total": 0.411
+    },
+    "blank_or_whitespace_description": {
+      "rows": 4382,
+      "percent_of_total": 0.411
+    },
+    "exact_duplicate_rows": {
+      "rows": 12133,
+      "percent_of_total": 1.137
+    },
+    "non_numeric_stockcode": {
+      "rows": 6094,
+      "percent_of_total": 0.571
+    },
+    "non_numeric_stockcode_examples": {
+      "POST": 2122,
+      "DOT": 1446,
+      "M": 1421,
+      "C2": 282,
+      "D": 177,
+      "S": 104,
+      "BANK CHARGES": 102,
+      "ADJUST": 67,
+      "AMAZONFEE": 43,
+      "DCGS0058": 31,
+      "gift_0001_20": 29,
+      "gift_0001_30": 29
+    }
+  },
+  "candidate_parameters": {
+    "clean_rows": 1041670,
+    "invoices": 40077,
+    "lines_per_invoice": {
+      "mean": 25.992,
+      "median": 16.0,
+      "p90": 53.0,
+      "p99": 202.0,
+      "max": 1350
+    },
+    "unit_price": {
+      "mean": 4.0767,
+      "median": 2.1,
+      "p90": 7.95,
+      "p99": 18.0
+    },
+    "hour_of_day_counts": {
+      "6": 1,
+      "7": 1064,
+      "8": 15679,
+      "9": 67024,
+      "10": 90627,
+      "11": 118391,
+      "12": 156537,
+      "13": 147299,
+      "14": 138495,
+      "15": 132390,
+      "16": 91644,
+      "17": 55589,
+      "18": 16333,
+      "19": 8549,
+      "20": 2048
+    },
+    "countries": 43,
+    "top_countries": {
+      "United Kingdom": 958501,
+      "EIRE": 17349,
+      "Germany": 16694,
+      "France": 13940,
+      "Netherlands": 5088
+    }
+  }
+}
