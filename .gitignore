@@ -1,0 +1,35 @@
+# --- Private: never commit ---
+CLAUDE.local.md
+private/
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+secrets.json
+
+# --- .NET ---
+bin/
+obj/
+*.user
+TestResults/
+
+# --- Python ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# --- Node / React ---
+node_modules/
+dist/
+build/
+
+# --- Local data and editor/OS files ---
+*.db
+*.sqlite
+data/out/
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea/
