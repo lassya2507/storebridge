@@ -365,3 +365,69 @@ badly: messages like `fix`, `fix2`, `update`; one enormous commit holding a week
 committed secrets or build output; and a repo whose tests do not pass. Experimental commits are
 fine — "I tried the fake-clock approach, it exposed an ordering bug, here is the fix" is a *better*
 story than a suspiciously clean history.
+
+---
+
+## Part 4 — Data
+
+### Why we did not merge the datasets
+
+A natural instinct when handed several datasets is to clean them, deduplicate and merge them into
+one bigger, richer table. That is the right move for a **modelling** problem — more training rows
+usually help. It is the wrong move here, for a reason worth internalising.
+
+**A join requires a key.** To combine two tables you need a column identifying the same thing in
+both: the same customer, the same product, the same store, the same instant. Our candidates share
+none. One is a UK online gift wholesaler's invoice lines; another was US grocery *delivery* orders
+with hour-only timestamps and no prices; a third is a US household panel whose dates are day
+*numbers* rather than calendar dates. A merged row would be simultaneously a UK wholesale invoice
+and a US delivery — a record corresponding to nothing that ever happened. And deduplication needs
+an identity to deduplicate *against*; with no shared key there is nothing to compare.
+
+**We also do not need rows.** We need a **generator**: something that produces a store-day on
+demand, with faults injected at known times so we can score our alerts. A generator is configured
+by *distributions* — "what share of the day's shoppers arrive at 14:00", "how much does an item
+cost" — not by examples. So the right operation is "fit each parameter from the one source that is
+actually valid for it", which is what `sim/profiles/` does.
+
+### Why the incidents are synthetic even though the data is real
+
+To measure an alerting system you need to compare what it fired against **what was actually
+wrong** — precision (of the alerts raised, how many were real) and recall (of the real problems,
+how many were caught). That needs a list of the real problems: an answer key.
+
+No public dataset has one. So the faults are injected by the simulator, which means they are
+labelled by construction — we know exactly when the cooler went warm because we decided. Deriving
+"incidents" from anomalies in real data instead would mean grading our rules against labels we had
+*guessed*, which is the simulator marking its own homework wearing a disguise.
+
+Analogy: a flight simulator. The aerodynamics come from measurements of real aircraft; the engine
+fire happens when the instructor presses a button. You cannot certify a pilot by waiting for a real
+emergency, and you cannot measure recall against incidents you are not certain occurred.
+
+### Provenance, and what belongs in git
+
+Raw downloads never enter the repository. `data/raw/` is git-ignored and currently holds about
+200 MB. What *is* committed is `sim/profiles/*.profile.json` — a few kilobytes each — holding the
+fitted parameters plus a **provenance block**: source name, URL, licence, the attribution string,
+how many rows were used, the date range, and the known limitations.
+
+Three reasons that split is right. Licensing: we are permitted to publish derived aggregates with
+credit, and publishing bulk copies of someone's dataset is a different question. Reviewability: a
+2.5 KB JSON file can be read in a diff, a 44 MB spreadsheet cannot. Honesty: the provenance block
+is what lets any number in this project be traced back to its source or identified as an
+assumption.
+
+### Proxies, and saying so
+
+The arrival curve is fitted from **street footfall near shops**, not from shop entries. That is a
+proxy, and the honest thing is to name it rather than let the chart imply otherwise. The profile
+records the limitation in the file itself.
+
+A proxy also forces a judgement call, and judgement calls should be checked rather than asserted.
+Here it was *which sensors*: Bourke Street Mall is a pedestrian-only shopping street, while
+Flinders Street Station's barriers count commuters. Those two produce opposite shapes — a broad
+midday shopping plateau versus a sharp 08:00/17:00 double-spike with a midday dip. Averaging all 97
+sensors would have blended them invisibly. So the profile keeps the station curve alongside the one
+we use, explicitly marked as not fitted, making the effect of the choice visible to anyone reading
+it.

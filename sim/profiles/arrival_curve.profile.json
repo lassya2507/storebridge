@@ -1,0 +1,110 @@
+{
+  "source": {
+    "name": "City of Melbourne Open Data - Pedestrian Counting System (counts per hour)",
+    "url": "https://data.melbourne.vic.gov.au/explore/dataset/pedestrian-counting-system-monthly-counts-per-hour/",
+    "licence": "CC BY 4.0",
+    "licence_url": "https://creativecommons.org/licenses/by/4.0/legalcode",
+    "attribution": "Contains data from City of Melbourne Open Data, licensed under CC BY 4.0.",
+    "rows_used": 81763,
+    "date_range": [
+      "2024-11-23",
+      "2026-11-22"
+    ]
+  },
+  "method": {
+    "fitted_on": {
+      "Bou292_T": "Bourke Street Mall (North)",
+      "Bou283_T": "Bourke Street Mall (South)",
+      "Swa295_T": "Melbourne Central"
+    },
+    "contrast_only_not_fitted": {
+      "FliS_T": "Flinders Underpass - Myki Barriers (train station)"
+    },
+    "note": "Weights are each hour's share of a day's total footfall, normalised to sum to 1.0. Used as relative arrival intensity for the simulated store, not as an absolute customer count.",
+    "known_limitations": [
+      "Street footfall is a proxy for shop entries, not a door count.",
+      "Melbourne, Australia: southern-hemisphere seasons and local trading hours.",
+      "Sensor selection is a judgement call; the station contrast is reported so the effect of that choice is visible."
+    ]
+  },
+  "hour_weights": {
+    "retail_weekday": [
+      0.005386,
+      0.003206,
+      0.001961,
+      0.001256,
+      0.000918,
+      0.001209,
+      0.003512,
+      0.007955,
+      0.019347,
+      0.026206,
+      0.039107,
+      0.06034,
+      0.095494,
+      0.100386,
+      0.088515,
+      0.087564,
+      0.088859,
+      0.095754,
+      0.080619,
+      0.062669,
+      0.051252,
+      0.039261,
+      0.024725,
+      0.014498
+    ],
+    "retail_weekend": [
+      0.015058,
+      0.009356,
+      0.006278,
+      0.00466,
+      0.002428,
+      0.001549,
+      0.001694,
+      0.003096,
+      0.007261,
+      0.018939,
+      0.037243,
+      0.061915,
+      0.082692,
+      0.096224,
+      0.102138,
+      0.102776,
+      0.097101,
+      0.085465,
+      0.07265,
+      0.061393,
+      0.04816,
+      0.03738,
+      0.026587,
+      0.017957
+    ],
+    "station_weekday_contrast_do_not_use": [
+      0.005777,
+      0.002241,
+      0.001517,
+      0.001058,
+      0.00165,
+      0.005281,
+      0.017091,
+      0.039614,
+      0.100243,
+      0.052912,
+      0.033896,
+      0.039732,
+      0.056664,
+      0.057468,
+      0.054335,
+      0.060938,
+      0.085249,
+      0.123241,
+      0.074773,
+      0.050756,
+      0.043793,
+      0.040343,
+      0.032249,
+      0.01918
+    ]
+  }
+}
