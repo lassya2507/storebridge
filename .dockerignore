@@ -1,0 +1,43 @@
+# Keeps the build context small, and makes it impossible for a private file to
+# be baked into a published image layer even by accident. The COPY lines in the
+# Dockerfile choose what enters the image; this file is the safety net under them.
+
+# Version control
+.git
+.gitignore
+
+# Build output - the image does its own restore and build. Copying host output
+# (built for macOS/arm64) into a Linux build would poison it.
+**/bin/
+**/obj/
+TestResults/
+
+# Private and secret - must never reach an image layer
+private/
+CLAUDE.local.md
+.env
+.env.*
+*.pem
+*.pfx
+secrets.json
+
+# Local data, including anything we download for the simulator
+data/
+*.db
+*.sqlite
+
+# Front-end and Python local state - not needed to build the agent
+node_modules/
+dist/
+build/
+__pycache__/
+.venv/
+
+# Documentation - not needed to build the agent
+docs/
+*.md
+
+# Editor and OS noise
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,26 @@
+<Project>
+
+  <!-- Settings shared by every .NET project in this repo.
+       MSBuild imports this automatically for any project in this folder or below,
+       so a setting lives in exactly one place.
+       Python equivalent: a [tool.*] table in pyproject.toml that applies to every package. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+
+    <!-- The compiler tracks which references may be null and warns when we ignore it.
+         This is the single biggest source of NullReferenceException prevention in C#. -->
+    <Nullable>enable</Nullable>
+
+    <!-- Common namespaces (System, System.Linq, ...) are in scope without a using line. -->
+    <ImplicitUsings>enable</ImplicitUsings>
+
+    <!-- A warning fails the build. We are building something that must not lose events;
+         "we'll fix the warning later" is how silent data loss ships. -->
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+
+    <!-- Do not load the operating system's culture data. The container image then needs no ICU
+         library, and string comparison behaves identically on a developer's Mac, in CI and in a store. -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+</Project>

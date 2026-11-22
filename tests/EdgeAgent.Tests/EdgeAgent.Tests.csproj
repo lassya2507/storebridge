@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Shared settings come from ../../Directory.Build.props. -->
+  <PropertyGroup>
+    <!-- xUnit v3 test projects are standalone executables: the built assembly runs the tests
+         itself instead of being loaded by a separate runner process. -->
+    <OutputType>Exe</OutputType>
+    <!-- Nothing here is ever published as a NuGet package. -->
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Drives time in tests (FakeTimeProvider) so clock-based behaviour runs in milliseconds. -->
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.11.1" />
+    <!-- xUnit v3. Pulls in xunit.v3.mtp-v2, i.e. Microsoft Testing Platform v2, by default. -->
+    <PackageReference Include="xunit.v3" Version="4.0.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/EdgeAgent/EdgeAgent.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+</Project>

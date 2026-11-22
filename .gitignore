@@ -29,6 +29,9 @@ build/
 *.db
 *.sqlite
 data/out/
+# Raw downloaded datasets: never committed. Only fitted aggregate
+# parameters in sim/profiles/ go into git (see ADR 003).
+data/raw/
 .DS_Store
 .vscode/*
 !.vscode/extensions.json
