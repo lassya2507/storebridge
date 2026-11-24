@@ -13,7 +13,8 @@ What we chose, in one or two sentences.
 - Option A: why not
 - Option B: why not
 
-## Why
+## Why (the short version)
+Say it the way you'd explain it to another engineer: a few plain sentences.
 
 ## Real-life example
 Where this pattern shows up in the real world (a bank, a delivery app, a store).

@@ -2,9 +2,174 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** write the generator itself — `sim/run.py` producing one store-day of POS CSV exports
-and cooler readings, with a separate labelled-incident file as the answer key (catch-up item 2).
-The data parameters it needs are fitted and committed in `sim/profiles/`.
+**Next step:** catch-up item 3 — the file-drop connector in the edge agent, with mapping config and
+quarantine, plus xUnit tests for a half-written file, a duplicate file and a bad row. Point it at the
+simulator's output in `data/out/feeds/` and, per ADR 003, the raw UCI export as its adversary.
+dunnhumby's fuel rows (quantity up to 89,638, all valid) are the test for any quantity rule.
+
+---
+
+## Mon Nov 23, 2026 (later) — dunnhumby in; two tests that could not fail
+
+### Built
+
+- `sim/profiles/fit_dunnhumby.py` → `dunnhumby_complete_journey.profile.json`, 6.6 KB of counts.
+  The raw files had landed in `data/`, which is not git-ignored (817 MB); moved to
+  `data/raw/dunnhumby-complete-journey/`, confirmed with `git check-ignore`.
+- The generator now samples lines per basket, units per line and checkout hour from the measured
+  histograms. This replaces the flagged basket assumption, an unflagged `randint(1, 3)` for units,
+  and the Melbourne footfall curve (its script and profile removed; in history at `e9f674d`).
+- Tests 21 → 24. Rate tests moved to a ten-store-day fixture with bands set from the standard
+  error; `SIM_TEST_SEED=<n>` reruns them on any seed.
+- ADR 003 revised. `CLAUDE.md` checklist gains "Break it on purpose".
+
+### Numbers measured (and how)
+
+dunnhumby, `.venv/bin/python -I sim/profiles/fit_dunnhumby.py data/raw/dunnhumby-complete-journey`:
+2,595,732 rows; **251,552 grocery baskets** after removing fuel, till adjustments and rows with no
+department. Lines per basket: median **5**, p90 26, p99 59, single-line **14.7%** (the assumption
+had median 9, single-line 0.5%). Units per line: one unit **80.2%**. Checkout peak **17:00** on
+weekdays and weekends (Melbourne footfall: 13:00). Zero-quantity rows 0.557%, non-positive sales
+value 0.726%.
+
+Seed 1, one store-day (`python -m sim.run --seed 1 --date 2026-11-23`), superseding the output
+figures in the entry below: 29 POS files, **9,214 rows**, 864 baskets, median 5 lines. Unit price
+median 2.08, p90 5.21 (UCI: 2.10, 7.95). The incident file and sensor files are byte-identical to
+before (`cmp`), because incidents use their own random stream.
+
+Defect rates over ten store-days (`--stores 10`, 89,084 rows), the sample the tests now use:
+
+| Defect | Generated | Real UCI export |
+| --- | --- | --- |
+| Missing `Customer ID` | 21.866 % | 22.767 % |
+| Negative `Quantity` | 2.052 % | 2.150 % |
+| Cancellation rows | 1.749 % | 1.826 % |
+| Exact duplicate rows | 1.234 % | 1.137 % |
+| Non-positive `Price` | 0.556 % | 0.582 % |
+| Blank `Description` | 0.397 % | 0.411 % |
+| Non-numeric `StockCode` | 0.601 % | 0.571 % |
+
+Mutation testing: seven plausible bugs injected one at a time (basket weights ignored, units back to
+`randint(1, 3)`, weekday/weekend swapped, raw counts used as cumulative weights, Saturday as a
+weekday, the old double count, a zeroed defect rate). **All seven caught**, each by the test that
+owns it. Over 20 seeds the negative-quantity test fails correct code **0/20** times and catches the
+double count **20/20** times.
+
+### Learned
+
+- A test band has to be narrower than the distance to the bug it guards, and that distance has to
+  be several standard errors of the sample. One store-day was too small a sample.
+- Separate random streams paid off: redrawing every basket left the answer key byte-identical.
+- Fuel quantities up to 89,638 are valid sales. A "quantity must be under N" rule would quarantine
+  every one.
+- "A representation of" needs checking: dunnhumby uses it for real anonymised data and for dummy
+  data. The user guide settles which.
+
+### Broke, and how I fixed it
+
+1. **The negative-quantity test could not catch its own bug.** With the double count re-injected,
+   all 24 tests stayed green: the entry below says "a regression test asserts the total", but its
+   1.6× band on one store-day admitted 3.4%. Cancellations come a basket at a time, so one large
+   cancelled basket swings the rate. Now ten store-days and a 30% band.
+2. **Two tests failed when unrelated code changed.** The busiest-hour test counted rows, so
+   basket-size noise moved its peak. It now counts baskets, on ten store-days.
+3. **A code comment quoted single-run price figures** that went stale on the next change. It now
+   points here instead.
+
+### Pending
+
+- `data/raw/melbourne-pedestrian/` (2.1 MB, local only) is no longer used; delete when convenient.
+- The fitting script itself has no test; its output is checksummed and reviewed instead.
+
+---
+
+## Mon Nov 23, 2026 — catch-up item 2 complete: the generator
+
+### Built
+
+- `sim/incidents.py` — the incident label schema, written **before** any alert rule. Three separate
+  timestamps per incident (`started_at`, `detectable_at`, `ended_at`) plus disclosed benign
+  excursions. ADR 004 explains why each exists.
+- `sim/run.py` — the generator. `--seed`, `--date`, `--stores`, `--out`. Writes POS exports on the
+  real UCI column shape and per-minute cooler readings, and injects two labelled faults.
+- `sim/tests/test_generator.py` — 21 tests covering reproducibility, label integrity and defect
+  rates.
+- ADR 004 (incident label schema). ADR 003 extended with the Kaggle/Instacart finding, Open Food
+  Facts' share-alike problem, and where real data is used directly.
+- `CLAUDE.md` — new "Writing style for every document" section; the ADR template and the three
+  existing ADRs reworded to match.
+- `docs/learning-notes.md` trimmed 4,195 → 3,757 words, and a new section on licence share-alike.
+
+Separation that matters: feeds go to `data/out/feeds/`, the answer key to `data/out/truth/`. The
+agent is only ever pointed at `feeds/`, and a test asserts the truth file is not reachable from it.
+
+### Numbers measured (and how)
+
+One store-day, `python -m sim.run --seed 1 --date 2026-11-23`: **29 POS files** (30 scheduled,
+1 deliberately missing), **10,035 rows**, **862 baskets**, **2,880 cooler readings** (2 coolers at
+60-second intervals), 2 labelled incidents, 8 benign excursions.
+
+Generated defect rates against the rates measured on the real UCI export:
+
+| Defect | Generated | Measured in real export |
+| --- | --- | --- |
+| Missing `Customer ID` | 23.568 % | 22.767 % |
+| Negative `Quantity` | **1.963 %** (was 3.358 % before the fix below) | 2.150 % |
+| Cancellation invoices | 1.508 % | 1.826 % |
+| Exact duplicate rows | 1.156 % | 1.137 % |
+| Non-positive `Price` | 0.518 % | 0.582 % |
+| Blank `Description` | 0.359 % | 0.411 % |
+| Non-numeric `StockCode` | 0.468 % | 0.571 % |
+
+Basket size median 9.0, mean 11.6, p90 23, max 81 — matching the flagged assumption, not a
+measurement, until dunnhumby arrives. Unit price median **2.11** against UCI's measured 2.10;
+p90 **5.31** against UCI's 7.95, a deliberately thinner tail because our catalogue is groceries and
+UCI's is giftware. Recorded in the code rather than smoothed over.
+
+Cooler fault: began **11:47**, first reading at or above 5 °C at **12:04** — **17 minutes** in which
+no rule could possibly have detected it. Peak 17.01 °C, 133 minutes above the limit. This gap is the
+reason `detectable_at` exists.
+
+Arrival curve: at one store (862 baskets) the largest hourly deviation from the fitted curve was
+**4.50 pp**; pooled across 25 stores (21,666 baskets) it fell to **0.91 pp**. A 25× increase in
+sample giving a ~5× reduction is 1/√n, which is what confirmed the deviation was sampling noise
+rather than a bug — `python -m sim.run --seed 42 --stores 25`.
+
+### Learned
+
+- **A test that reads its target from the code it is testing asserts nothing.** See below.
+- Mutation testing is cheap and worth doing on anything that produces ground truth: break the code
+  deliberately, confirm a test fails, restore.
+- `detectable_at` must be read back out of the emitted data, not computed from the model. If it were
+  modelled, changing the sensor noise would silently invalidate every time-to-detect figure.
+- Deliberately leaving real-but-benign threshold breaches unlabelled is what makes precision a real
+  measurement. Without them, "alert on any reading ≥ 5 °C" scores perfect precision.
+
+### Broke, and how I fixed it
+
+1. **Negative quantities were double-counted.** I applied the measured 2.150 % negative-quantity
+   rate on top of cancellation invoices, which already force negative quantities — producing
+   3.358 %. In the real export the negatives *are* mostly the cancellations: 2.150 % negative and
+   1.826 % cancellation rows leaves only 0.324 % negative for other reasons. Fixed by deriving the
+   independent rate as the difference. Now 1.963 %. A regression test asserts the total against the
+   profile.
+2. **One of my own tests was a tautology.** The defect-rate test read its target from `DEFECTS` in
+   `sim/run.py` — the same constant it was checking — so zeroing a rate in the code moved the target
+   with it and the test still passed. Found by mutation testing: setting `blank_description` to 0.0
+   left all 19 tests green. Fixed by reading targets from the committed profile JSON and adding a
+   test that the code's constants equal the measured profile. The same mutation now fails two tests.
+3. **`minutes_above_limit` counted every breach in the day**, including scheduled defrosts unrelated
+   to the fault, overstating the at-risk window as 151 minutes. Fixed to count only from the fault's
+   start until it recovers below the limit: 133 minutes.
+4. **An unguarded `next()`** would have crashed with `NoneType` if an injected fault never crossed
+   the limit. Replaced with an explicit assertion naming the cause.
+
+### Pending
+
+- dunnhumby "The Complete Journey" registration, for real in-store basket sizes. Not blocking;
+  basket size is flagged as an assumption in the manifest and in ADR 003.
+- Chaos cases for item 3 (half-written file, renamed columns) belong in the connector's tests, not
+  the generator.
 
 ---
 

@@ -48,7 +48,7 @@ and drop `Microsoft.NET.Test.Sdk`, `xunit.runner.visualstudio` and `coverlet.col
   supported under MTP, so it would have quietly stopped working. It comes back the day there is a
   real coverage threshold in CI.
 
-## Why
+## Why (the short version)
 
 An honest wrinkle: the usual "LTS lasts longer" argument does not hold right now. Because 11
 shipped a year after 10, .NET 10's three-year LTS and .NET 11's two-year STS both end on

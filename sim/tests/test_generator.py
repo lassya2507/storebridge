@@ -1,0 +1,357 @@
+"""Tests for the store-day generator.
+
+Two things these tests exist to protect:
+
+1. **Reproducibility.** If the same seed stops producing the same bytes, every number we
+   have recorded from the simulator becomes unverifiable.
+2. **Label integrity.** The incident file is the answer key for the alert evaluation. If a
+   label disagrees with the data it describes, the evaluation measures nothing.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+from collections import Counter
+from datetime import date, datetime
+from pathlib import Path
+
+import pytest
+
+from sim.incidents import COLD_HOLDING_LIMIT_C, KIND_COOLER_WARM, KIND_MISSING_EXPORT
+from sim.run import BASKET_PROFILE, DEFECTS, POS_COLUMNS, hour_weights, load_profile, main
+
+DAY = date(2026, 11, 23)
+
+
+def generate(out: Path, seed: int, day: date = DAY) -> None:
+    assert main(["--seed", str(seed), "--date", day.isoformat(), "--out", str(out)]) == 0
+
+
+def tree_hashes(root: Path) -> dict[str, str]:
+    return {
+        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+@pytest.fixture(scope="module")
+def run_dir(tmp_path_factory) -> Path:
+    out = tmp_path_factory.mktemp("seed1")
+    generate(out, seed=1)
+    return out
+
+
+@pytest.fixture(scope="module")
+def truth(run_dir: Path) -> dict:
+    return json.loads((run_dir / "truth" / DAY.isoformat() / "incidents.json").read_text())
+
+
+def read_pos(feeds: Path) -> list[dict]:
+    rows: list[dict] = []
+    for path in sorted(feeds.glob("*/pos/*.csv")):
+        with path.open(newline="", encoding="utf-8") as fh:
+            rows.extend(csv.DictReader(fh))
+    return rows
+
+
+@pytest.fixture(scope="module")
+def pos_rows(run_dir: Path) -> list[dict]:
+    return read_pos(run_dir / "feeds" / DAY.isoformat())
+
+
+@pytest.fixture(scope="module")
+def chain_rows(tmp_path_factory) -> list[dict]:
+    """Ten store-days (~90k rows), for every test that checks a rate.
+
+    One store-day is too small: cancellations arrive a whole basket at a time, ~16 baskets
+    a day, so a single large basket swings the rate. On one store-day the negative-quantity
+    test could not tell the double-counting bug from noise. SIM_TEST_SEED reruns these
+    checks on another seed.
+    """
+    out = tmp_path_factory.mktemp("chain")
+    seed = os.environ.get("SIM_TEST_SEED", "1")
+    assert main(["--seed", seed, "--date", DAY.isoformat(), "--stores", "10",
+                 "--out", str(out)]) == 0
+    return read_pos(out / "feeds" / DAY.isoformat())
+
+
+# --- reproducibility ------------------------------------------------------------------
+
+def test_same_seed_produces_identical_bytes(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    generate(a, seed=7)
+    generate(b, seed=7)
+    assert tree_hashes(a) == tree_hashes(b)
+
+
+def test_different_seeds_produce_different_output(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    generate(a, seed=7)
+    generate(b, seed=8)
+    # If these matched, --seed would be decorative and held-out seeds meaningless.
+    assert tree_hashes(a) != tree_hashes(b)
+
+
+# --- the answer key is reachable only by the evaluation --------------------------------
+
+def test_truth_file_lives_outside_the_feed_tree(run_dir: Path):
+    feeds = run_dir / "feeds"
+    truth_file = run_dir / "truth" / DAY.isoformat() / "incidents.json"
+    assert truth_file.is_file()
+    # The agent is pointed at feeds/. If the answer key were anywhere beneath it, a
+    # connector could read the labels it is being graded against.
+    assert not truth_file.is_relative_to(feeds)
+    assert not any(p.name == "incidents.json" for p in feeds.rglob("*"))
+
+
+def test_feeds_are_labelled_simulated(run_dir: Path):
+    manifest = json.loads(
+        (run_dir / "feeds" / DAY.isoformat() / "manifest.json").read_text()
+    )
+    assert manifest["data"] == "simulated"
+    assert manifest["assumptions"], "unmeasured parameters must be disclosed"
+
+
+# --- label integrity ------------------------------------------------------------------
+
+def test_both_incident_kinds_are_injected(truth: dict):
+    kinds = {i["kind"] for i in truth["incidents"]}
+    assert kinds == {KIND_COOLER_WARM, KIND_MISSING_EXPORT}
+
+
+def test_incident_ids_are_unique(truth: dict):
+    ids = [i["incident_id"] for i in truth["incidents"]]
+    assert len(ids) == len(set(ids))
+
+
+def test_detection_never_precedes_the_fault(truth: dict):
+    for i in truth["incidents"]:
+        started = datetime.fromisoformat(i["started_at"])
+        detectable = datetime.fromisoformat(i["detectable_at"])
+        assert detectable >= started, i["incident_id"]
+
+
+def test_cooler_detectable_at_matches_the_recorded_data(run_dir: Path, truth: dict):
+    """The label must be the first breach in the file, not a modelled guess.
+
+    This is the test that stops the answer key drifting away from the readings. If
+    detectable_at were computed from the thermal model instead of the emitted data, a
+    change to the sensor noise would silently invalidate every time-to-detect figure.
+    """
+    incident = next(i for i in truth["incidents"] if i["kind"] == KIND_COOLER_WARM)
+    sensors = run_dir / "feeds" / DAY.isoformat() / "STORE-001" / "sensors"
+    path = sensors / f"cooler_STORE-001_{incident['asset_id']}.csv"
+    with path.open(newline="", encoding="utf-8") as fh:
+        readings = [
+            (datetime.strptime(r["timestamp"], "%Y-%m-%dT%H:%M:%SZ"), float(r["value"]))
+            for r in csv.DictReader(fh)
+        ]
+
+    started = datetime.fromisoformat(incident["started_at"])
+    detectable = datetime.fromisoformat(incident["detectable_at"])
+    after_fault = [(ts, v) for ts, v in readings if ts >= started]
+
+    first_breach = next(ts for ts, v in after_fault if v >= COLD_HOLDING_LIMIT_C)
+    assert first_breach == detectable
+    # And nothing between the fault starting and that moment was already breaching.
+    assert all(v < COLD_HOLDING_LIMIT_C for ts, v in after_fault if ts < detectable)
+    assert incident["ground_truth"]["peak_c"] >= COLD_HOLDING_LIMIT_C
+
+
+def test_missing_export_really_is_missing(run_dir: Path, truth: dict):
+    incident = next(i for i in truth["incidents"] if i["kind"] == KIND_MISSING_EXPORT)
+    gt = incident["ground_truth"]
+    pos = run_dir / "feeds" / DAY.isoformat() / "STORE-001" / "pos"
+    written = sorted(p.name for p in pos.glob("*.csv"))
+
+    assert len(written) == gt["written_files"] == gt["expected_files"] - 1
+    expected_at = datetime.fromisoformat(gt["expected_at"])
+    assert not any(expected_at.strftime("%Y%m%d_%H%M") in name for name in written)
+
+
+def test_benign_excursions_are_disclosed_and_unlabelled(truth: dict):
+    """Defrost breaches exist, are above the limit, and are deliberately not incidents.
+
+    Their presence is what makes precision a real measurement: a rule that alerts on a
+    single warm reading is charged a false positive for each of these.
+    """
+    benign = truth["benign_excursions"]
+    assert benign, "without benign breaches, precision is trivially perfect"
+    assert all(b["peak_c"] >= COLD_HOLDING_LIMIT_C for b in benign)
+
+    labelled = [
+        (datetime.fromisoformat(i["started_at"]),
+         datetime.fromisoformat(i["ended_at"]) if i["ended_at"] else datetime.max,
+         i["asset_id"])
+        for i in truth["incidents"] if i["kind"] == KIND_COOLER_WARM
+    ]
+    for b in benign:
+        start, end = datetime.fromisoformat(b["started_at"]), datetime.fromisoformat(b["ended_at"])
+        for i_start, i_end, asset in labelled:
+            if asset == b["asset_id"]:
+                overlaps = start < i_end and i_start < end
+                assert not overlaps, f"benign window overlaps incident {asset}"
+
+
+# --- the feeds look like a real export ------------------------------------------------
+
+def test_pos_columns_match_the_real_export_shape(run_dir: Path):
+    pos = run_dir / "feeds" / DAY.isoformat() / "STORE-001" / "pos"
+    for path in sorted(pos.glob("*.csv")):
+        with path.open(newline="", encoding="utf-8") as fh:
+            assert next(csv.reader(fh)) == POS_COLUMNS, path.name
+
+
+def test_timestamps_are_minute_resolution(pos_rows: list[dict]):
+    # The measured profile found exactly one distinct seconds value across 1,067,371 real
+    # rows: tills record to the minute. Our export should not invent sub-minute precision.
+    assert {r["InvoiceDate"][-2:] for r in pos_rows} == {"00"}
+
+
+def test_busiest_hour_follows_the_measured_checkout_curve(chain_rows: list[dict]):
+    # Count baskets, not rows: rows add basket-size noise to an arrival-time question.
+    counts = Counter(int(r["InvoiceDate"][11:13]) for r in
+                     {r["Invoice"]: r for r in chain_rows}.values())
+
+    profile = load_profile(BASKET_PROFILE)
+    weights = hour_weights(profile, DAY)
+    open_hours = [h for h in range(7, 22)]
+    expected_peak = max(open_hours, key=lambda h: weights[h])
+    observed_peak = max(counts, key=lambda h: counts[h])
+    # Sampling noise can move the peak by an hour between adjacent near-equal weights.
+    assert abs(observed_peak - expected_peak) <= 1, (observed_peak, expected_peak)
+
+
+def test_weekends_use_the_weekend_curve():
+    profile = load_profile(BASKET_PROFILE)
+    weekday, weekend = profile["hour_weights"]["weekday"], profile["hour_weights"]["weekend"]
+    assert weekday != weekend  # otherwise this test could not tell them apart
+    assert hour_weights(profile, date(2026, 11, 23)) == weekday  # Monday
+    assert hour_weights(profile, date(2026, 11, 28)) == weekend  # Saturday
+    assert hour_weights(profile, date(2026, 11, 29)) == weekend  # Sunday
+
+
+# --- basket composition matches what we measured in real receipts --------------------
+
+def baskets(pos_rows: list[dict]) -> dict[str, int]:
+    lines: dict[str, int] = {}
+    for r in pos_rows:
+        lines[r["Invoice"]] = lines.get(r["Invoice"], 0) + 1
+    return lines
+
+
+def test_basket_sizes_follow_the_measured_histogram(chain_rows: list[dict]):
+    measured = load_profile(BASKET_PROFILE)["basket_lines"]
+    sizes = sorted(baskets(chain_rows).values())
+    median = sizes[len(sizes) // 2]
+    single = sum(1 for n in sizes if n == 1) / len(sizes)
+    # ~8,700 baskets: the single-line share has a standard error of about 0.004, so 0.02
+    # is about five. Duplicate rows nudge it down slightly (a 1-line basket gains a copy).
+    assert abs(median - measured["median"]) <= 1, (median, measured["median"])
+    assert single == pytest.approx(measured["share_single_line"], abs=0.02)
+
+
+def test_units_per_line_follow_the_measured_histogram(chain_rows: list[dict]):
+    measured = load_profile(BASKET_PROFILE)["quantity_per_line"]["share_single_unit"]
+    single = sum(1 for r in chain_rows if abs(int(r["Quantity"])) == 1) / len(chain_rows)
+    # ~90k lines give a standard error of about 0.0013; 0.01 is over seven of them.
+    assert single == pytest.approx(measured, abs=0.01)
+
+
+# --- defect rates match what we measured in the real export ---------------------------
+
+# Which key in the profile's measured data_quality block each code constant must match.
+# The profile is the source of truth here, never DEFECTS: a test that read its target from
+# the same constant it is checking would pass no matter what that constant said.
+PROFILE_KEYS = {
+    "missing_customer_id": "missing_customer_id",
+    "negative_quantity": "negative_quantity",
+    "cancellation_invoice": "cancellation_invoices (Invoice starts with C)",
+    "exact_duplicate_row": "exact_duplicate_rows",
+    "non_positive_price": "non_positive_price",
+    "blank_description": "blank_or_whitespace_description",
+    "non_numeric_stockcode": "non_numeric_stockcode",
+}
+
+
+def measured_rate(name: str) -> float:
+    """The rate measured on the real UCI export, read from the committed profile."""
+    profile = load_profile("online_retail_ii.profile.json")
+    return profile["data_quality"][PROFILE_KEYS[name]]["percent_of_total"] / 100.0
+
+
+def test_code_defect_rates_equal_the_measured_profile():
+    """The generator's constants must be the measured numbers, not hand-typed ones.
+
+    This is the test that gives the rate tests below their teeth. Without it, editing a
+    constant in sim/run.py would silently move the target those tests compare against.
+    """
+    assert set(DEFECTS) == set(PROFILE_KEYS), "a defect was added without a profile key"
+    for name, rate in DEFECTS.items():
+        assert rate == pytest.approx(measured_rate(name), abs=1e-6), name
+
+
+@pytest.mark.parametrize(
+    "name,predicate",
+    [
+        ("missing_customer_id", lambda r: r["Customer ID"] == ""),
+        ("blank_description", lambda r: r["Description"] == ""),
+        ("non_positive_price", lambda r: float(r["Price"]) <= 0),
+        ("non_numeric_stockcode", lambda r: not r["StockCode"].isdigit()),
+    ],
+)
+def test_row_defect_rates_track_the_measured_profile(chain_rows, name, predicate):
+    """The emitted rows carry the defect rates measured on the real export.
+
+    Within 25% of the measured rate. On ~90k rows the rarest defect here (0.411%) is ~370
+    rows, a standard error of about 5%, so 25% is about five standard errors: noise passes,
+    a rate that is halved, doubled or wired to the wrong column does not. The target comes
+    from the profile, so zeroing a code constant fails here.
+    """
+    target = measured_rate(name)
+    observed = sum(1 for r in chain_rows if predicate(r)) / len(chain_rows)
+    assert abs(observed - target) <= 0.25 * target, f"{name}: {observed:.4%} vs {target:.4%}"
+
+
+def test_cancellation_invoices_are_present_and_fully_negative(chain_rows: list[dict]):
+    invoices = {r["Invoice"] for r in chain_rows}
+    cancelled = {i for i in invoices if i.startswith("C")}
+    rate = len(cancelled) / len(invoices)
+    assert 0.005 <= rate <= 0.04, f"cancellation rate {rate:.4%}"
+    # A cancellation is a whole invoice reversed, so no line in one may be positive.
+    for r in chain_rows:
+        if r["Invoice"].startswith("C"):
+            assert int(r["Quantity"]) < 0, r["Invoice"]
+
+
+def test_negative_quantities_are_not_double_counted(chain_rows: list[dict]):
+    """Total negatives must match the real export, not cancellations plus a second draw.
+
+    The first version applied the measured 2.150% negative rate on top of cancellation
+    invoices, which already force negative quantities: about 3.9% expected. In the real
+    export the negatives ARE mostly the cancellations. An earlier version of this test
+    allowed up to 1.6x on one store-day and let that bug pass; the band is now 30% on ten
+    store-days, which the bug misses by several standard errors.
+    """
+    target = measured_rate("negative_quantity")
+    observed = sum(1 for r in chain_rows if int(r["Quantity"]) < 0) / len(chain_rows)
+    assert abs(observed - target) <= 0.3 * target, (
+        f"negative quantity {observed:.3%} vs measured {target:.3%}"
+    )
+
+
+def test_exact_duplicate_rows_occur(pos_rows: list[dict]):
+    """Duplicates are why item 4 needs idempotency keys, so they must actually be here."""
+    seen: set[tuple] = set()
+    duplicates = 0
+    for r in pos_rows:
+        key = tuple(r[c] for c in POS_COLUMNS)
+        if key in seen:
+            duplicates += 1
+        seen.add(key)
+    rate = duplicates / len(pos_rows)
+    assert 0.003 <= rate <= 0.03, f"duplicate rate {rate:.4%}"

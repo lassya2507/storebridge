@@ -45,7 +45,7 @@ Concretely: build on `mcr.microsoft.com/dotnet/sdk:10.0.404-noble`, ship on
   to open a shell inside the image to see what is there is worth more than the megabytes. Switching
   is a one-line change and gets its own ADR, with the size difference measured.
 
-## Why
+## Why (the short version)
 
 The agent sits inside someone else's building, so it only ever dials out — that single constraint
 rules out anything cloud-hosted and anything needing an inbound port. It has to stay resident
