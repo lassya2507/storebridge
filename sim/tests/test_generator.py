@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from collections import Counter
+from fnmatch import fnmatch
 from datetime import date, datetime
 from pathlib import Path
 
@@ -98,20 +99,41 @@ def test_different_seeds_produce_different_output(tmp_path):
 
 # --- the answer key is reachable only by the evaluation --------------------------------
 
-def test_truth_file_lives_outside_the_feed_tree(run_dir: Path):
-    feeds = run_dir / "feeds"
-    truth_file = run_dir / "truth" / DAY.isoformat() / "incidents.json"
-    assert truth_file.is_file()
-    # The agent is pointed at feeds/. If the answer key were anywhere beneath it, a
-    # connector could read the labels it is being graded against.
-    assert not truth_file.is_relative_to(feeds)
-    assert not any(p.name == "incidents.json" for p in feeds.rglob("*"))
+# What a real store sends: <store>/<kind>/<file>, and nothing else.
+REAL_STORE_FILES = {
+    "pos": ("pos_*.csv", ",".join(POS_COLUMNS)),
+    "sensors": ("cooler_*.csv", "timestamp,store_id,asset_id,metric,value"),
+}
 
 
-def test_feeds_are_labelled_simulated(run_dir: Path):
-    manifest = json.loads(
-        (run_dir / "feeds" / DAY.isoformat() / "manifest.json").read_text()
-    )
+def test_feeds_hold_only_what_a_real_store_sends(run_dir: Path):
+    """An allowlist, not a blocklist. The agent reads feeds/, so every file there must be a
+    POS export or a sensor file with the real header. The old version of this test only
+    looked for a file named incidents.json, which would miss labels leaked under any other
+    name, and a simulator manifest did sit here unnoticed until 2026-11-23.
+    """
+    feeds = run_dir / "feeds" / DAY.isoformat()
+    files = [p for p in feeds.rglob("*") if p.is_file()]
+    assert files
+    for path in files:
+        rel = path.relative_to(feeds)
+        assert len(rel.parts) == 3, f"unexpected location: {rel}"
+        _store, kind, name = rel.parts
+        assert kind in REAL_STORE_FILES, f"unexpected folder: {rel}"
+        pattern, header = REAL_STORE_FILES[kind]
+        assert fnmatch(name, pattern), f"unexpected file: {rel}"
+        assert path.read_text(encoding="utf-8").splitlines()[0] == header, rel
+
+
+def test_answer_key_and_run_metadata_live_outside_the_feeds(run_dir: Path):
+    truth = run_dir / "truth" / DAY.isoformat()
+    for name in ("incidents.json", "manifest.json"):
+        assert (truth / name).is_file(), name
+        assert not (truth / name).is_relative_to(run_dir / "feeds")
+
+
+def test_run_is_labelled_simulated(run_dir: Path):
+    manifest = json.loads((run_dir / "truth" / DAY.isoformat() / "manifest.json").read_text())
     assert manifest["data"] == "simulated"
     assert manifest["assumptions"], "unmeasured parameters must be disclosed"
 

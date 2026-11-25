@@ -2,10 +2,52 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** catch-up item 3 — the file-drop connector in the edge agent, with mapping config and
-quarantine, plus xUnit tests for a half-written file, a duplicate file and a bad row. Point it at the
-simulator's output in `data/out/feeds/` and, per ADR 003, the raw UCI export as its adversary.
-dunnhumby's fuel rows (quantity up to 89,638, all valid) are the test for any quantity rule.
+**Next step:** item 3b — the file-drop connector around the parser: watch a drop folder, wait
+until a file stops growing before reading it (half-written files), skip a file already processed
+(duplicate files), move each file to archive or quarantine, size limits, and wire it into the
+Worker. Then 3c: run it in Docker with only `feeds/` mounted, read-only.
+
+---
+
+## Mon Nov 23, 2026 (night) — item 3a: reading a POS file; an answer-key leak closed
+
+### Built
+
+- `src/EdgeAgent/Pos/` — `PosLine` (the canonical sale line), `PosColumnMap` (column names from
+  configuration), `PosCsvParser` (one file in; lines, quarantined rows with reasons, or a whole-file
+  rejection out). ADR 005 records the choices.
+- `tests/EdgeAgent.Tests/PosCsvParserTests.cs` — 23 test cases, including the real UCI export.
+- The simulator's `manifest.json` moved out of `feeds/` to beside the answer key, and the feeds
+  test became an allowlist: only POS and sensor CSVs with the real headers may exist there.
+- `data/raw/melbourne-pedestrian/` deleted. `CLAUDE.md` commands section filled in.
+
+### Numbers measured (and how)
+
+Real UCI export, 1,067,371 rows (`dotnet test`; the tally prints with
+`tests/EdgeAgent.Tests/bin/Debug/net10.0/EdgeAgent.Tests -method "*Real_uci_export*" -showLiveOutput`):
+**1,067,366 accepted, 5 quarantined**, all "'Price' is negative" (bad-debt adjustments). Python's
+`csv` module independently counts 5 negative prices. 8.0 s.
+
+Mutation testing: 9 parser mutations (zero quantity accepted, returns quarantined, file name in the
+key, repeat counter dropped, no length prefix, lenient UTF-8, byte-order mark kept, bad row
+silently dropped, negative price accepted): **all 9 caught**. 3 leak mutations on the simulator
+(manifest back in feeds, answer key disguised as a POS file, a hidden fault column on the
+sensors): **all 3 caught**.
+
+### Learned
+
+- Blocklists miss what you did not think of. "No file named incidents.json" let a manifest sit in
+  the feeds; "only these files, with these headers" would not.
+- Check a library's release history before adding it. CsvHelper 34 is a rewrite from 2026-10-28.
+- "Nothing lost" is not enough on real data: quarantining every return also loses nothing. The
+  real-data test now pins the exact outcome.
+
+### Broke, and how I fixed it
+
+1. **A simulator manifest sat inside `feeds/`**, describing how faults are built. Moved beside the
+   answer key; allowlist test added.
+2. **The real-data test first checked only that every row was accounted for**, which would pass even
+   if every return were quarantined. It now asserts exactly 5 quarantined, all for negative price.
 
 ---
 
@@ -78,7 +120,6 @@ double count **20/20** times.
 
 ### Pending
 
-- `data/raw/melbourne-pedestrian/` (2.1 MB, local only) is no longer used; delete when convenient.
 - The fitting script itself has no test; its output is checksummed and reviewed instead.
 
 ---

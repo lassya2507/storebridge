@@ -1,0 +1,259 @@
+using System.Text;
+using System.Text.Json;
+using EdgeAgent.Pos;
+
+namespace EdgeAgent.Tests;
+
+public sealed class PosCsvParserTests(ITestOutputHelper output)
+{
+    private const string Header = "Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country";
+    private const string Row1 = "00132700001,4087,TOMATOES ON THE VINE 500G,2,2026-11-23 07:03:00,3.27,,United Kingdom";
+    private const string Row2 = "00132700002,5012,\"MILK, SEMI-SKIMMED 2L\",1,2026-11-23 07:05:00,1.45,12345,United Kingdom";
+
+    private static readonly TimeZoneInfo London = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");
+
+    private static PosParseResult Parse(string text, PosColumnMap? map = null, string file = "pos_test.csv") =>
+        Parse(Encoding.UTF8.GetBytes(text), map, file);
+
+    private static PosParseResult Parse(byte[] bytes, PosColumnMap? map = null, string file = "pos_test.csv")
+    {
+        using var stream = new MemoryStream(bytes);
+        return PosCsvParser.Parse(stream, map ?? new PosColumnMap(), "STORE-001", file, London);
+    }
+
+    /// <summary>Never drop silently: every data row is either a line or quarantined.</summary>
+    private static void AssertNothingLost(PosParseResult result, int dataRows)
+    {
+        Assert.False(result.FileRejected, result.RejectedReason);
+        Assert.Equal(dataRows, result.Lines.Count + result.Quarantined.Count);
+    }
+
+    private static string Csv(params string[] rows) => string.Join("\n", [Header, .. rows]) + "\n";
+
+    [Fact]
+    public void Maps_a_simulator_export_into_canonical_lines()
+    {
+        var result = Parse(Csv(Row1, Row2));
+
+        AssertNothingLost(result, 2);
+        Assert.Empty(result.Quarantined);
+        var (tomatoes, milk) = (result.Lines[0], result.Lines[1]);
+        Assert.Equal("4087", tomatoes.Sku);
+        Assert.Equal(2, tomatoes.Quantity);
+        Assert.Equal(3.27m, tomatoes.UnitPrice);
+        Assert.Null(tomatoes.CustomerId);
+        // November in London is GMT, so local and UTC agree.
+        Assert.Equal(new DateTimeOffset(2026, 11, 23, 7, 3, 0, TimeSpan.Zero), tomatoes.OccurredAtUtc);
+        Assert.Equal("MILK, SEMI-SKIMMED 2L", milk.Description); // a comma inside quotes is data
+        Assert.Equal("12345", milk.CustomerId);
+        Assert.Equal((1, 2), (tomatoes.SourceRow, milk.SourceRow));
+    }
+
+    [Fact]
+    public void Keeps_real_rows_that_look_wrong_but_are_valid()
+    {
+        // Each of these occurs in the real UCI export (rates in sim/profiles/online_retail_ii.profile.json).
+        var result = Parse(Csv(
+            "00132700003,4087,TOMATOES,-1,2026-11-23 08:00:00,3.27,12345,United Kingdom",   // a return
+            "C00132700004,4087,TOMATOES,-2,2026-11-23 08:01:00,3.27,,United Kingdom",       // a cancellation
+            "00132700005,4087,TOMATOES,1,2026-11-23 08:02:00,3.27,,United Kingdom",         // no loyalty card
+            "00132700006,4087,,1,2026-11-23 08:03:00,3.27,12345,United Kingdom",            // blank description
+            "00132700007,POST,POSTAGE,1,2026-11-23 08:04:00,18.00,12345,United Kingdom",    // a fee, not a product
+            "00132700008,4087,TOMATOES,1,2026-11-23 08:05:00,0.00,12345,United Kingdom"));  // free item
+
+        AssertNothingLost(result, 6);
+        Assert.Empty(result.Quarantined);
+        Assert.True(result.Lines[1].IsCancellation);
+        Assert.False(result.Lines[0].IsCancellation);
+    }
+
+    [Fact]
+    public void Quarantines_a_bad_row_and_keeps_the_rest()
+    {
+        var result = Parse(Csv(Row1, "00132700009,4087,TOMATOES,two,2026-11-23 08:00:00,3.27,,United Kingdom", Row2));
+
+        AssertNothingLost(result, 3);
+        var bad = Assert.Single(result.Quarantined);
+        Assert.Equal(2, bad.Row);
+        Assert.Contains("'Quantity' value 'two' is not a whole number", bad.Reason, StringComparison.Ordinal);
+        Assert.Contains(",two,", bad.Content, StringComparison.Ordinal); // kept exactly as the till wrote it
+        Assert.Equal(2, result.Lines.Count);
+    }
+
+    [Fact]
+    public void Quarantines_the_cut_off_last_row_of_a_half_written_file()
+    {
+        var result = Parse($"{Header}\n{Row1}\n00132700003,4087,TOMA"); // the writer stopped mid-row
+
+        AssertNothingLost(result, 2);
+        var cut = Assert.Single(result.Quarantined);
+        Assert.Contains("row has 3 fields; the header has 8", cut.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Quarantines_a_row_cut_off_inside_a_quoted_field()
+    {
+        var result = Parse($"{Header}\n{Row1}\n00132700003,5012,\"MILK, SEMI");
+
+        AssertNothingLost(result, 2);
+        Assert.Single(result.Lines);
+        Assert.Equal("malformed quoting", Assert.Single(result.Quarantined).Reason);
+    }
+
+    [Fact]
+    public void Rejects_the_whole_file_when_a_mapped_column_is_missing()
+    {
+        // The till was updated and now calls the price column UnitPrice.
+        var renamed = Csv(Row1).Replace(",Price,", ",UnitPrice,", StringComparison.Ordinal);
+
+        var result = Parse(renamed);
+
+        Assert.True(result.FileRejected);
+        Assert.Contains("column 'Price' (for UnitPrice) is not in the header", result.RejectedReason, StringComparison.Ordinal);
+        Assert.Contains("UnitPrice", result.RejectedReason, StringComparison.Ordinal); // shows what the header does have
+        Assert.Empty(result.Lines); // never half a file of prices quietly missing
+    }
+
+    [Fact]
+    public void A_renamed_column_is_fixed_by_configuration_not_code()
+    {
+        var renamed = Csv(Row1).Replace(",Price,", ",UnitPrice,", StringComparison.Ordinal);
+
+        var result = Parse(renamed, new PosColumnMap { UnitPrice = "UnitPrice" });
+
+        AssertNothingLost(result, 1);
+        Assert.Equal(3.27m, Assert.Single(result.Lines).UnitPrice);
+    }
+
+    [Theory]
+    [InlineData("0", "3.27", "2026-11-23 08:00:00", "'Quantity' is zero")]
+    [InlineData("1.5", "3.27", "2026-11-23 08:00:00", "is not a whole number")]
+    [InlineData("1", "-3.27", "2026-11-23 08:00:00", "'Price' is negative")]
+    [InlineData("1", "£3.27", "2026-11-23 08:00:00", "is not a number")]
+    [InlineData("1", "3,27", "2026-11-23 08:00:00", "row has 9 fields")] // a European decimal comma splits the row
+    [InlineData("1", "3.27", "23/11/2026 08:00", "is not in yyyy-MM-dd HH:mm:ss form")]
+    [InlineData("1", "3.27", "2026-03-29 01:30:00", "daylight-saving gap")] // UK clocks jump 01:00 -> 02:00
+    public void Quarantines_values_no_till_should_produce(string quantity, string price, string time, string reason)
+    {
+        var result = Parse(Csv(Row1, $"00132700010,4087,TOMATOES,{quantity},{time},{price},,United Kingdom"));
+
+        AssertNothingLost(result, 2);
+        Assert.Contains(reason, Assert.Single(result.Quarantined).Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Converts_british_summer_time_to_utc()
+    {
+        var line = Assert.Single(Parse(Csv(Row1.Replace("2026-11-23 07:03:00", "2026-07-01 12:00:00", StringComparison.Ordinal))).Lines);
+
+        Assert.Equal(new DateTimeOffset(2026, 7, 1, 11, 0, 0, TimeSpan.Zero), line.OccurredAtUtc);
+    }
+
+    [Fact]
+    public void The_same_sale_gets_the_same_key_whatever_the_file_is_called()
+    {
+        // A resent or overlapping export must not turn into a second sale downstream.
+        var first = Parse(Csv(Row1, Row2), file: "pos_0730.csv");
+        var resent = Parse(Csv(Row1, Row2), file: "pos_0730_resend.csv");
+
+        Assert.Equal(first.Lines.Select(l => l.IdempotencyKey), resent.Lines.Select(l => l.IdempotencyKey));
+    }
+
+    [Fact]
+    public void Identical_rows_in_one_file_are_both_kept_with_different_keys()
+    {
+        // Two identical scans may be two real items; we cannot tell, so we keep both (UCI: 1.137% of rows).
+        var result = Parse(Csv(Row1, Row1));
+
+        AssertNothingLost(result, 2);
+        Assert.NotEqual(result.Lines[0].IdempotencyKey, result.Lines[1].IdempotencyKey);
+    }
+
+    [Fact]
+    public void The_key_changes_when_the_sale_changes_but_not_when_only_formatting_does()
+    {
+        string Key(string row) => Assert.Single(Parse(Csv(row)).Lines).IdempotencyKey;
+
+        Assert.NotEqual(Key(Row1), Key(Row1.Replace(",2,", ",3,", StringComparison.Ordinal)));      // quantity
+        Assert.Equal(Key(Row1), Key(Row1.Replace(",3.27,", ",3.270,", StringComparison.Ordinal)));  // same price
+        Assert.Equal(Key(Row1), Key(Row1.Replace("TOMATOES ON THE VINE 500G", "TOMATOES", StringComparison.Ordinal)));
+        // Field boundaries count: invoice A1 + code 23 is not invoice A12 + code 3.
+        Assert.NotEqual(
+            Key("A1,23,X,1,2026-11-23 07:03:00,1.00,,UK"),
+            Key("A12,3,X,1,2026-11-23 07:03:00,1.00,,UK"));
+    }
+
+    [Fact]
+    public void Rejects_a_file_that_is_not_utf8()
+    {
+        // £ written by a Windows-1252 till is the single byte 0xA3, which is not valid UTF-8.
+        var bytes = Encoding.ASCII.GetBytes(Csv("00132700011,4087,TOMATOES ?1,1,2026-11-23 08:00:00,3.27,,United Kingdom"));
+        bytes[Array.IndexOf(bytes, (byte)'?')] = 0xA3;
+
+        var result = Parse(bytes);
+
+        Assert.True(result.FileRejected);
+        Assert.Contains("not valid UTF-8", result.RejectedReason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Reads_a_file_saved_with_a_byte_order_mark()
+    {
+        byte[] bytes = [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes(Csv(Row1))]; // how Excel saves UTF-8
+
+        var result = Parse(bytes);
+
+        AssertNothingLost(result, 1);
+        Assert.Equal("00132700001", Assert.Single(result.Lines).Invoice);
+    }
+
+    [Theory]
+    [InlineData("", "the file is empty")]
+    [InlineData("Invoice,StockCode,Price,Price\n", "column 'Price' appears twice")]
+    public void Rejects_a_file_it_cannot_map(string text, string reason)
+    {
+        var result = Parse(text);
+
+        Assert.True(result.FileRejected);
+        Assert.Contains(reason, result.RejectedReason, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The adversary: 1,067,371 real rows nobody designed for us. Skipped when the raw file is
+    /// absent (it is git-ignored), so CI never depends on it.
+    /// </summary>
+    [Fact]
+    public void Real_uci_export_every_row_is_accounted_for()
+    {
+        var root = RepoRoot();
+        var file = Path.Combine(root, "data", "raw", "online-retail-ii", "online_retail_II.cache.csv");
+        if (!File.Exists(file)) Assert.Skip("raw UCI export not present (data/raw is git-ignored)");
+
+        // The row count comes from the committed profile, measured independently by pandas.
+        using var profile = JsonDocument.Parse(File.ReadAllText(
+            Path.Combine(root, "sim", "profiles", "online_retail_ii.profile.json")));
+        var expectedRows = profile.RootElement.GetProperty("structure").GetProperty("rows").GetInt32();
+
+        using var stream = File.OpenRead(file);
+        var result = PosCsvParser.Parse(stream, new PosColumnMap(), "UCI", Path.GetFileName(file), London);
+
+        AssertNothingLost(result, expectedRows);
+        // Only the 5 negative-price rows (bad-debt adjustments; counted independently with Python's
+        // csv module) are untrustworthy. Returns, cancellations, blank customer IDs and quoted
+        // descriptions are all real sales and must go through.
+        Assert.Equal(5, result.Quarantined.Count);
+        Assert.All(result.Quarantined, q => Assert.Equal("'Price' is negative", q.Reason));
+        foreach (var group in result.Quarantined.GroupBy(q => q.Reason).OrderByDescending(g => g.Count()))
+        {
+            output.WriteLine($"{group.Count(),8:N0}  {group.Key}");
+        }
+        output.WriteLine($"{result.Lines.Count,8:N0}  accepted");
+    }
+
+    private static string RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "StoreBridge.slnx"))) dir = dir.Parent;
+        return dir?.FullName ?? throw new InvalidOperationException("StoreBridge.slnx not found above the test binaries");
+    }
+}

@@ -178,6 +178,24 @@ Migrating cost three package references and no test-code changes: `[Fact]`, `Ass
 
 ---
 
+### C# met in the POS parser, with the Python equivalent
+
+| C# | Python | Why it is used here |
+| --- | --- | --- |
+| `record PosLine(...)` | `@dataclass(frozen=True)` | A value that cannot change after it is built |
+| `string?` | `Optional[str]` | The compiler warns wherever a null is not handled |
+| `decimal` | `decimal.Decimal` | Money must add up exactly; `double` cannot store 0.1 |
+| `int.TryParse(s, out var n)` | `try: n = int(s)` / `except ValueError` | Bad input is expected, so no exception |
+| `CultureInfo.InvariantCulture` | parsing that ignores the machine's locale | `3,27` must never mean 3.27 |
+| `using var parser = ...;` | `with ... as parser:` | The file is closed at the end of the block |
+| `static class PosCsvParser` | a module of plain functions | No state to keep between calls |
+| `TimeZoneInfo` | `zoneinfo.ZoneInfo` | Store-local time to UTC, including the daylight-saving gap |
+| `[Theory]` + `[InlineData(...)]` | `@pytest.mark.parametrize` | One test, many inputs |
+
+**Idempotency key:** a name for an event computed from what it *is*, so sending it twice is
+harmless; the receiver keeps the first and ignores repeats. Ours hashes the sale's content, never
+the file name, so a resent file produces the same keys.
+
 ## Part 2 — Containers
 
 ### Docker daemon, image, container

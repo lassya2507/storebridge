@@ -8,6 +8,7 @@ Writes two separate trees, and the separation is deliberate:
     data/out/feeds/<date>/<store>/pos/*.csv       the edge agent reads these
     data/out/feeds/<date>/<store>/sensors/*.csv   the edge agent reads these
     data/out/truth/<date>/incidents.json          only the evaluation reads this
+    data/out/truth/<date>/manifest.json           run metadata, for people and the evaluation
 
 Timing and volume parameters come from the fitted profiles in sim/profiles/, each of
 which carries its own provenance block. Parameters we could not measure are marked
@@ -530,7 +531,9 @@ def main(argv: list[str] | None = None) -> int:
         benign=all_benign,
     )
 
-    (feeds_root / "manifest.json").write_text(json.dumps({
+    # Beside the answer key, never in feeds/: a real store sends only POS exports and sensor
+    # readings, and this file describes how the faults are built.
+    (truth_root / "manifest.json").write_text(json.dumps({
         "data": "simulated",
         "warning": "Synthetic data produced by sim/run.py. Not real store data.",
         "date": args.date.isoformat(),
