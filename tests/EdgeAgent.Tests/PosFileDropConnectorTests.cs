@@ -1,0 +1,307 @@
+using EdgeAgent.FileDrop;
+using EdgeAgent.Pos;
+using Microsoft.Extensions.Time.Testing;
+
+namespace EdgeAgent.Tests;
+
+/// <summary>
+/// The real scanner, ledger and parser on real files in temporary folders; only the sink (item 4's
+/// outbox) and the clock are fakes.
+/// </summary>
+public sealed class PosFileDropConnectorTests : IDisposable
+{
+    private const string Header = "Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country";
+    private const string Row1 = "00132700001,4087,TOMATOES ON THE VINE 500G,2,2026-11-23 07:03:00,3.27,,United Kingdom";
+    private const string Row2 = "00132700002,5012,MILK,1,2026-11-23 07:05:00,1.45,12345,United Kingdom";
+
+    private static readonly TimeSpan Settle = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan UnterminatedAfter = TimeSpan.FromSeconds(100);
+    private static readonly TimeZoneInfo London = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");
+
+    private readonly ITestOutputHelper _output;
+    private readonly DirectoryInfo _drop = Directory.CreateTempSubdirectory("storebridge-drop-");
+    private readonly DirectoryInfo _state = Directory.CreateTempSubdirectory("storebridge-state-");
+    private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 11, 24, 9, 0, 0, TimeSpan.Zero));
+    private readonly FakeSink _sink = new();
+    private readonly ListLogger<PosFileDropConnector> _logger = new();
+    private FileLedger _ledger;
+    private PosFileDropConnector _connector;
+
+    public PosFileDropConnectorTests(ITestOutputHelper output)
+    {
+        _output = output;
+        _ledger = new FileLedger(LedgerPath);
+        _connector = NewConnector(_drop.FullName);
+    }
+
+    public void Dispose()
+    {
+        _ledger.Dispose();
+        _drop.Delete(recursive: true);
+        _state.Delete(recursive: true);
+    }
+
+    private string LedgerPath => Path.Combine(_state.FullName, "ledger.jsonl");
+
+    private PosFileDropConnector NewConnector(string folder) => new(
+        new DropFolderScanner(folder, "*.csv", 10_000_000, Settle, UnterminatedAfter, _time),
+        _ledger, _sink, new PosColumnMap(), "STORE-001", London, _time, _logger);
+
+    private string Drop(string name, string text)
+    {
+        var path = Path.Combine(_drop.FullName, name);
+        File.WriteAllText(path, text);
+        return path;
+    }
+
+    private static string Csv(params string[] rows) => string.Join("\n", [Header, .. rows]) + "\n";
+
+    /// <summary>Two passes one settle time apart: what it takes for a finished file to be read.</summary>
+    private List<LedgerEntry> PollTwice()
+    {
+        var first = _connector.Poll();
+        _time.Advance(Settle);
+        return [.. first, .. _connector.Poll()];
+    }
+
+    [Fact]
+    public void A_finished_file_is_read_once_and_then_left_alone()
+    {
+        Drop("pos_0730.csv", Csv(Row1, Row2));
+
+        Assert.Equal(FileOutcome.Processed, Assert.Single(PollTwice()).Outcome);
+        var stored = Assert.Single(_sink.Stored);
+        Assert.Equal(2, stored.Lines.Count);
+        Assert.Empty(stored.Quarantined);
+
+        _time.Advance(Settle);
+        Assert.Empty(_connector.Poll());
+        Assert.Single(_sink.Stored); // the ledger's cheap check: not read again
+    }
+
+    [Fact]
+    public void A_half_written_file_is_not_read_until_the_till_finishes_it()
+    {
+        var path = Drop("pos_0730.csv", $"{Header}\n{Row1}\n00132700002,5012,MI"); // the till paused mid-row
+
+        Assert.Empty(PollTwice()); // stable, but no newline at the end: still waiting
+        Assert.Empty(_sink.Stored);
+
+        File.AppendAllText(path, "LK,1,2026-11-23 07:05:00,1.45,12345,United Kingdom\n");
+
+        Assert.Equal(FileOutcome.Processed, Assert.Single(PollTwice()).Outcome);
+        var stored = Assert.Single(_sink.Stored);
+        Assert.Equal(2, stored.Lines.Count);
+        Assert.Empty(stored.Quarantined); // the pause caused no false alarm
+    }
+
+    [Fact]
+    public void A_file_left_cut_off_quarantines_only_its_unfinished_last_row()
+    {
+        // Cut inside the last field, so the row still has all 8 fields and would parse as "United Kin".
+        Drop("pos_0730.csv", $"{Header}\n{Row1}\n00132700002,5012,MILK,1,2026-11-23 07:05:00,1.45,12345,United Kin");
+
+        _connector.Poll();
+        _time.Advance(UnterminatedAfter);
+        Assert.Equal(FileOutcome.Processed, Assert.Single(_connector.Poll()).Outcome);
+
+        var stored = Assert.Single(_sink.Stored);
+        Assert.Equal("00132700001", Assert.Single(stored.Lines).Invoice); // the cut row is never accepted
+        var cut = Assert.Single(stored.Quarantined);
+        Assert.Equal(2, cut.Row);
+        Assert.EndsWith("United Kin", cut.Content, StringComparison.Ordinal);
+        Assert.Equal(PosFileDropConnector.UnterminatedReason, cut.Reason);
+    }
+
+    private const string CutRow2 = "00132700002,5012,MI";
+    private const string RestOfRow2 = "LK,1,2026-11-23 07:05:00,1.45,12345,United Kingdom\n";
+
+    /// <summary>The till pauses mid-row for longer than the wait, so the cut row is quarantined.</summary>
+    private string DropAndReadCutOff()
+    {
+        var path = Drop("pos_0730.csv", $"{Header}\n{Row1}\n{CutRow2}");
+        _connector.Poll();
+        _time.Advance(UnterminatedAfter);
+        _connector.Poll();
+        var cut = Assert.Single(Assert.Single(_sink.Stored).Quarantined);
+        Assert.Equal((2, PosFileDropConnector.UnterminatedReason), (cut.Row, cut.Reason));
+        return path;
+    }
+
+    [Fact]
+    public void A_row_quarantined_as_cut_off_is_resolved_when_the_till_finishes_it()
+    {
+        var path = DropAndReadCutOff();
+        Assert.Null(_sink.Stored[0].ResolvedCutOffRow);
+
+        File.AppendAllText(path, RestOfRow2); // the till woke up and finished the row
+        var entry = Assert.Single(PollTwice());
+
+        var reread = _sink.Stored[1];
+        Assert.Equal(2, reread.ResolvedCutOffRow);
+        Assert.Equal(2, reread.Lines.Count); // row 1 again (its key makes that harmless) and row 2
+        Assert.Empty(reread.Quarantined);
+        Assert.Contains("row 2 no longer cut off", entry.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_cut_off_row_is_still_resolved_after_a_restart()
+    {
+        var path = DropAndReadCutOff();
+        _ledger.Dispose();
+        _ledger = new FileLedger(LedgerPath);
+        _connector = NewConnector(_drop.FullName);
+
+        File.AppendAllText(path, RestOfRow2);
+        PollTwice();
+
+        Assert.Equal(2, _sink.Stored[1].ResolvedCutOffRow);
+    }
+
+    [Fact]
+    public void A_different_export_reusing_the_name_does_not_resolve_the_old_cut_row()
+    {
+        var path = DropAndReadCutOff();
+
+        File.WriteAllText(path, Csv(Row2, Row1)); // new content, same name, enough complete rows
+        PollTwice();
+
+        Assert.Null(_sink.Stored[1].ResolvedCutOffRow);
+    }
+
+    [Fact]
+    public void A_row_still_cut_off_is_not_resolved()
+    {
+        var path = DropAndReadCutOff();
+
+        File.AppendAllText(path, "LK,1,2026-11"); // grew, but the row is still unfinished
+        _connector.Poll();
+        _time.Advance(UnterminatedAfter);
+        _connector.Poll();
+
+        var reread = _sink.Stored[1];
+        Assert.Null(reread.ResolvedCutOffRow);
+        Assert.Equal(2, Assert.Single(reread.Quarantined).Row);
+    }
+
+    [Fact]
+    public void A_duplicate_file_under_a_new_name_is_recorded_but_not_read_again()
+    {
+        Drop("pos_0730.csv", Csv(Row1, Row2));
+        PollTwice();
+
+        Drop("pos_0730_resend.csv", Csv(Row1, Row2));
+        var duplicate = Assert.Single(PollTwice());
+
+        Assert.Equal(FileOutcome.Duplicate, duplicate.Outcome);
+        Assert.Contains("same bytes as pos_0730.csv", duplicate.Detail, StringComparison.Ordinal);
+        Assert.Single(_sink.Stored);
+    }
+
+    [Fact]
+    public void A_bad_row_is_quarantined_and_the_rest_of_the_file_goes_through()
+    {
+        Drop("pos_0730.csv", Csv(Row1, "00132700009,4087,TOMATOES,two,2026-11-23 08:00:00,3.27,,United Kingdom", Row2));
+
+        Assert.Equal("2 lines, 1 quarantined", Assert.Single(PollTwice()).Detail);
+        var stored = Assert.Single(_sink.Stored);
+        Assert.Equal(2, stored.Lines.Count);
+        Assert.Contains("is not a whole number", Assert.Single(stored.Quarantined).Reason, StringComparison.Ordinal);
+        // Row contents go to the quarantine store, never to the logs.
+        Assert.DoesNotContain(_logger.Entries, e => e.Contains("00132700009", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_file_the_parser_rejects_is_recorded_with_its_reason_and_nothing_is_stored()
+    {
+        Drop("pos_0730.csv", Csv(Row1).Replace(",Price,", ",UnitPrice,", StringComparison.Ordinal));
+
+        var entry = Assert.Single(PollTwice());
+
+        Assert.Equal(FileOutcome.Rejected, entry.Outcome);
+        Assert.Contains("column 'Price' (for UnitPrice) is not in the header", entry.Detail, StringComparison.Ordinal);
+        Assert.Empty(_sink.Stored);
+    }
+
+    [Fact]
+    public void If_storing_fails_the_file_is_not_marked_done_and_is_read_on_the_next_pass()
+    {
+        Drop("pos_0730.csv", Csv(Row1, Row2));
+        _connector.Poll();
+        _time.Advance(Settle);
+
+        _sink.Fail = true; // e.g. the disk is full
+        Assert.Throws<InvalidOperationException>(() => _connector.Poll());
+
+        _sink.Fail = false;
+        Assert.Equal(FileOutcome.Processed, Assert.Single(_connector.Poll()).Outcome);
+        Assert.Single(_sink.Stored);
+    }
+
+    [Fact]
+    public void After_a_restart_files_already_done_are_not_read_again()
+    {
+        Drop("pos_0730.csv", Csv(Row1, Row2));
+        PollTwice();
+
+        _ledger.Dispose();
+        _ledger = new FileLedger(LedgerPath);
+        _connector = NewConnector(_drop.FullName); // a fresh scanner too, as after a real restart
+
+        Assert.Empty(PollTwice());
+        Assert.Single(_sink.Stored);
+    }
+
+    [Fact]
+    public void A_link_is_recorded_as_refused_once_not_on_every_pass()
+    {
+        var target = Path.Combine(_state.FullName, "incidents.csv");
+        File.WriteAllText(target, Csv(Row1));
+        File.CreateSymbolicLink(Path.Combine(_drop.FullName, "pos_0730.csv"), target);
+
+        Assert.Equal(FileOutcome.Refused, Assert.Single(PollTwice()).Outcome);
+        _time.Advance(Settle);
+        Assert.Empty(_connector.Poll());
+
+        Assert.Empty(_sink.Stored);
+        Assert.Single(_logger.Entries, e => e.Contains("Refused", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A whole simulated store-day through the real connector. Skipped when the simulator output is
+    /// absent (data/out is git-ignored), so CI never depends on it.
+    /// </summary>
+    [Fact]
+    public void A_simulated_store_day_is_read_with_every_row_accounted_for()
+    {
+        var pos = Path.Combine(RepoPaths.Root(), "data", "out", "feeds", "2026-11-23", "STORE-001", "pos");
+        if (!Directory.Exists(pos)) Assert.Skip("no simulator output; run: python -m sim.run --seed 1 --date 2026-11-23");
+
+        // Counted without the CSV parser: newline-terminated lines minus the header, per file.
+        var files = Directory.GetFiles(pos, "*.csv");
+        var expectedRows = files.Sum(f => File.ReadAllBytes(f).Count(b => b == (byte)'\n') - 1);
+        _connector = NewConnector(pos);
+
+        var entries = PollTwice();
+
+        Assert.Equal(files.Length, entries.Count);
+        Assert.All(entries, e => Assert.Equal(FileOutcome.Processed, e.Outcome));
+        var lines = _sink.Stored.Sum(s => s.Lines.Count);
+        var quarantined = _sink.Stored.Sum(s => s.Quarantined.Count);
+        Assert.Equal(expectedRows, lines + quarantined);
+        _output.WriteLine($"{files.Length} files, {expectedRows:N0} rows: {lines:N0} lines, {quarantined:N0} quarantined");
+    }
+
+    private sealed class FakeSink : IPosSink
+    {
+        public List<PosFileRead> Stored { get; } = [];
+
+        public bool Fail { get; set; }
+
+        public void Store(PosFileRead read)
+        {
+            if (Fail) throw new InvalidOperationException("disk full");
+            Stored.Add(read);
+        }
+    }
+}

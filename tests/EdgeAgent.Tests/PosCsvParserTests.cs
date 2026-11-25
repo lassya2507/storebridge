@@ -225,7 +225,7 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
     [Fact]
     public void Real_uci_export_every_row_is_accounted_for()
     {
-        var root = RepoRoot();
+        var root = RepoPaths.Root();
         var file = Path.Combine(root, "data", "raw", "online-retail-ii", "online_retail_II.cache.csv");
         if (!File.Exists(file)) Assert.Skip("raw UCI export not present (data/raw is git-ignored)");
 
@@ -248,12 +248,5 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
             output.WriteLine($"{group.Count(),8:N0}  {group.Key}");
         }
         output.WriteLine($"{result.Lines.Count,8:N0}  accepted");
-    }
-
-    private static string RepoRoot()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "StoreBridge.slnx"))) dir = dir.Parent;
-        return dir?.FullName ?? throw new InvalidOperationException("StoreBridge.slnx not found above the test binaries");
     }
 }
