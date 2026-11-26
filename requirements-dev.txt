@@ -1,0 +1,6 @@
+# Python packages for this repo, pinned to the versions in use (2026-11-26).
+# Install: python -m pip install -r requirements-dev.txt
+# The simulator itself uses only the standard library.
+pytest==9.2.0      # sim/tests
+pandas==3.1.1      # sim/profiles/*.py: fitting profiles from the raw datasets (not needed in CI)
+openpyxl==3.1.5    # pandas reading the UCI .xlsx

@@ -1,0 +1,58 @@
+# Continuous integration: GitHub runs this on its own machines on every push to main and every
+# pull request. Results: the repo's Actions tab, or `gh run list` / `gh run watch`.
+# Actions are pinned to exact commits (the tag is in the comment) so a moved tag cannot change
+# what runs here.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.404
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install Python test dependencies
+        run: python -m pip install pytest==9.2.0
+      - name: Python tests
+        run: python -m pytest sim/tests/ -q
+      - name: Generate a simulated store-day (read by the connector's end-to-end test)
+        run: python -m sim.run --seed 1 --date 2026-11-23 --stores 1
+      - name: .NET build and tests
+        run: dotnet test
+      - name: No vulnerable NuGet packages
+        run: |
+          dotnet list package --vulnerable --include-transitive | tee vulnerable.txt
+          ! grep -q "has the following vulnerable packages" vulnerable.txt
+
+  container:
+    name: Container checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Generate a simulated store-day
+        run: python -m sim.run --seed 1 --date 2026-11-23 --stores 1
+      # Builds the image for linux/amd64 (this machine's type) and runs the 13 container checks.
+      - name: Container checks
+        run: python3 -I tools/docker_check.py "$PWD"
