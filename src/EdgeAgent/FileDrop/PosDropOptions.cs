@@ -32,8 +32,13 @@ public sealed class PosDropOptions
     [Range(typeof(long), "1", "1073741824")]
     public long MaxFileBytes { get; set; } = 16 * 1024 * 1024;
 
-    /// <summary>How long a file must stay unchanged before it is read. Real tills: [fill in].</summary>
-    [Range(1, 3600)] public int SettleSeconds { get; set; } = 30;
+    /// <summary>
+    /// How long a file must stay unchanged before it is read. Real tills: [fill in]. Kept below
+    /// the 30 s heartbeat, so a finished file is read on the second tick that sees it. Equal to
+    /// the tick, a tick a few milliseconds early made files wait a third tick (seen in Docker,
+    /// 2026-11-25).
+    /// </summary>
+    [Range(1, 3600)] public int SettleSeconds { get; set; } = 20;
 
     /// <summary>How long a file without a final newline waits before it is read anyway.</summary>
     [Range(1, 86400)] public int UnterminatedAfterSeconds { get; set; } = 300;

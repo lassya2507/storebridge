@@ -312,6 +312,29 @@ This matters beyond tidiness: at item 4 the agent holds unsent events in a SQLit
 "nothing lost or duplicated" is only achievable if the process stops *between* units of work. A
 process SIGKILLed mid-write is how you corrupt an outbox.
 
+### Bind mounts, named volumes, and `:ro`
+
+A **bind mount** shows a folder from the host inside the container (`./data/out/feeds:/feeds`);
+adding `:ro` makes it read-only, even for root. A **named volume** is storage Docker manages
+(`agent-state:/var/lib/storebridge`); it survives restarts and rebuilds and behaves the same on any
+host. A fresh named volume copies the owner of the folder it is mounted over, which is why the
+Dockerfile creates the state folder owned by the app user. Python analogy: a bind mount is reading
+someone else's directory; a volume is the app's own data directory.
+
+### Locking a container down
+
+`read_only: true` makes the image's own files unwritable; `tmpfs: /tmp` gives a small in-memory
+scratch area. `cap_drop: [ALL]` removes Linux *capabilities*, the slices of root power (changing
+file owners, binding low ports) a process might otherwise have. `no-new-privileges` stops a process
+gaining privileges later, for example through a setuid program. No `ports:` means nothing outside
+can connect in. Each is checked by `tools/docker_check.py`, and each check was seen failing.
+
+### Compose
+
+`compose.yaml` describes the containers, their settings, mounts and volumes in one reviewed file;
+`docker compose up --build` builds and starts them, `docker compose exec` runs a command inside,
+`docker compose down -v` removes them and their volumes. Item 4 adds Kafka to the same file.
+
 ---
 
 ## Part 3 — Git

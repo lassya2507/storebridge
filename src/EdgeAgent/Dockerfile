@@ -36,6 +36,12 @@ FROM mcr.microsoft.com/dotnet/runtime:10.0.15-noble AS final
 WORKDIR /app
 COPY --from=build /app/publish .
 
+# The agent's own state (ledger, lines, quarantine) lives here, on a volume.
+# Created now, owned by the app user: a fresh named volume copies this
+# directory's owner, so the non-root agent can write to it. Created by root
+# at build time, it would be root's, and the first write would fail.
+RUN mkdir -p /var/lib/storebridge && chown "$APP_UID" /var/lib/storebridge
+
 # Microsoft's base images ship a non-root "app" user and expose its id as
 # $APP_UID. Running as it now catches "worked because it was root" bugs here
 # rather than at a customer site.

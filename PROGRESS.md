@@ -2,13 +2,47 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** item 3c — run the agent in Docker with only `data/out/feeds/` mounted, read-only,
-and a writable volume for its state folder (non-root user); check the image has time-zone data.
+**Next step:** a small CI workflow (GitHub Actions: build and both test suites on every push).
 Then, in order: **3d** cooler-sensor CSV parser through the same file-drop connector (item 5's
 cooler rule needs it); **3e** scheduling API in the simulator (paging, 429s, expiring tokens) and a
 REST connector with retries; **item 4** SQLite outbox + Kafka, where the ledger and store share one
 transaction, quarantine keys get a uniqueness rule, and a kill-mid-send test checks the `fsync`
-durability no unit test can see; items 5 → 7. Re-plan after 3c.
+durability no unit test can see; items 5 → 7. Re-plan now that 3c is done.
+
+---
+
+## Wed Nov 25, 2026 (evening) — item 3c: the agent in Docker, locked down
+
+### Built
+
+- `compose.yaml`: the agent with `data/out/feeds` read-only at `/feeds` (`truth/` not mounted), a
+  named state volume, a read-only image filesystem, no capabilities, no new privileges, no ports.
+  The Dockerfile creates the state folder owned by the non-root user. ADR 007.
+- `tools/docker_check.py`: 13 checks from a clean volume.
+- Default settle time 30 s → 20 s.
+
+### Numbers measured (and how)
+
+- `python3 -I tools/docker_check.py "$PWD"`: **13/13 pass**. 29 files and 9,214 rows read ~65 s
+  after start; uid 1654; exit code 0 on stop; a restart read nothing. Memory 41–84 MiB
+  (`docker stats`). Docker Desktop has 4,093,980,672 bytes of memory (`docker info`).
+- Each of the three main guarantees broken on purpose with a Compose override (answer key mounted,
+  feeds writable, image writable): **3/3 caught**; the unmodified file holds all three.
+
+### Learned
+
+- Absent beats hidden: a folder that is not mounted cannot leak, whatever the agent's settings say.
+- A non-root user already cannot write root's folders, so "is the image read-only?" must be probed
+  where that user normally can write (its home), or the check proves nothing.
+
+### Broke, and how I fixed it
+
+1. **Files waited a third tick** in Docker: the settle time equalled the tick, and a tick a few
+   milliseconds early did not count. Default settle lowered below the tick.
+2. **The read-only-image check passed with the protection off** (it probed `/app`). Now probes
+   `/home/app`, and was seen failing when `read_only` was switched off.
+3. **My first wait for the container was too short**: it included the image build, so I looked
+   after two ticks and briefly suspected a hang. The ledger showed the files read on tick 3.
 
 ---
 

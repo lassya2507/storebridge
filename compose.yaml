@@ -1,0 +1,33 @@
+# StoreBridge, one command: `docker compose up --build`.
+# For now one service, the edge agent as it would run in a store. Item 4 adds Kafka here.
+#
+# Before the first run, generate a store-day (simulated data):
+#   .venv/bin/python -m sim.run --seed 1 --date 2026-11-23 --stores 1
+
+services:
+  edge-agent:
+    build:
+      context: .
+      dockerfile: src/EdgeAgent/Dockerfile
+    image: storebridge-edge-agent:dev
+    environment:
+      EdgeAgent__PosDrop__DropFolder: /feeds/2026-11-23/STORE-001/pos
+      EdgeAgent__PosDrop__StateFolder: /var/lib/storebridge
+    volumes:
+      # The simulator's feeds only, read-only: the agent cannot change them, and the answer
+      # key in data/out/truth/ is not mounted, so it does not exist inside the container.
+      - ./data/out/feeds:/feeds:ro
+      # The agent's own state, kept across restarts and rebuilds.
+      - agent-state:/var/lib/storebridge
+    # Hardening. The image's filesystem is read-only; only the state volume and /tmp are writable.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # No `ports:` on purpose: the agent only makes outbound connections.
+    restart: unless-stopped
+
+volumes:
+  agent-state:
