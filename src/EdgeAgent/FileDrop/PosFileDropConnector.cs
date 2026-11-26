@@ -152,7 +152,8 @@ public sealed class PosFileDropConnector
             // Lenient decoding on purpose: the cut can fall inside a multi-byte character, and this
             // text is only for people to read.
             var tail = Encoding.UTF8.GetString(bytes, parseLength, bytes.Length - parseLength);
-            quarantined = [.. result.Quarantined, new QuarantinedRow(row, tail, UnterminatedReason)];
+            quarantined = [.. result.Quarantined,
+                PosCsvParser.Quarantine(_storeId, Path.GetFileName(file.Path), row, tail, UnterminatedReason)];
             cutOff = new CutOffRow(row, parseLength, Sha256Hex(bytes.AsSpan(0, parseLength)));
         }
 

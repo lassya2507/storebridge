@@ -1,10 +1,11 @@
+using EdgeAgent.FileDrop;
 using Microsoft.Extensions.Options;
 
 namespace EdgeAgent;
 
 /// <summary>
-/// The agent's long-running loop. For now it only proves the process is alive; later steps
-/// add connectors, mapping, quarantine and the SQLite outbox inside this same host.
+/// The agent's long-running loop: on every tick it checks the POS drop folder, then logs a
+/// heartbeat. Later items add more connectors and the outbox drain inside this same host.
 /// Python equivalent: a `while True:` daemon run under systemd, except the host hands us a
 /// cancellation token so shutdown is orderly rather than a kill.
 /// </summary>
@@ -13,14 +14,18 @@ public sealed class Worker : BackgroundService
     private readonly ILogger<Worker> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly TimeSpan _heartbeatInterval;
+    private readonly PosFileDropConnector _posDrop;
 
-    public Worker(ILogger<Worker> logger, IOptions<EdgeAgentOptions> options, TimeProvider timeProvider)
+    public Worker(
+        ILogger<Worker> logger, IOptions<EdgeAgentOptions> options, TimeProvider timeProvider,
+        PosFileDropConnector posDrop)
     {
         ArgumentNullException.ThrowIfNull(options);
 
         _logger = logger;
         _timeProvider = timeProvider;
         _heartbeatInterval = TimeSpan.FromSeconds(options.Value.HeartbeatSeconds);
+        _posDrop = posDrop ?? throw new ArgumentNullException(nameof(posDrop));
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -42,6 +47,9 @@ public sealed class Worker : BackgroundService
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
             {
                 sequence++;
+                // Before the heartbeat line, so "heartbeat N" also means "poll N has finished".
+                // A file in progress is finished before shutdown is noticed: never stop mid-file.
+                PollPosDrop();
                 _logger.LogInformation(
                     "EdgeAgent heartbeat {Sequence} at {Timestamp:O}",
                     sequence,
@@ -55,5 +63,21 @@ public sealed class Worker : BackgroundService
         }
 
         _logger.LogInformation("EdgeAgent stopping after {Sequence} heartbeat(s).", sequence);
+    }
+
+    /// <summary>
+    /// A failed poll (folder unreachable, disk full) is logged and retried on the next tick. It
+    /// never stops the agent: the ledger was not updated, so nothing is lost by trying again.
+    /// </summary>
+    private void PollPosDrop()
+    {
+        try
+        {
+            _posDrop.Poll();
+        }
+        catch (Exception e)
+        {
+            _logger.LogError(e, "POS drop: poll failed ({Error}); trying again next tick", e.GetType().Name);
+        }
     }
 }

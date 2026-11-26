@@ -1,4 +1,5 @@
 using EdgeAgent;
+using EdgeAgent.FileDrop;
 
 // Host.CreateApplicationBuilder sets up configuration, logging, dependency injection and the
 // console lifetime (which is what turns SIGTERM into orderly shutdown).
@@ -17,6 +18,10 @@ builder.Services
 // The real system clock. Tests substitute a fake one. Registering the clock as a dependency
 // is what makes time-based behaviour testable without sleeping.
 builder.Services.AddSingleton(TimeProvider.System);
+
+// The POS file-drop connector, its ledger and the stand-in store, all configured from
+// EdgeAgent:PosDrop and validated at startup.
+builder.Services.AddPosFileDrop(builder.Configuration);
 
 builder.Services.AddHostedService<Worker>();
 

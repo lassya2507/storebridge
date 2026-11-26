@@ -184,6 +184,19 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void A_bad_row_gets_the_same_quarantine_key_on_a_re_read_and_a_different_one_elsewhere()
+    {
+        const string Bad = "00132700009,4087,TOMATOES,two,2026-11-23 08:00:00,3.27,,United Kingdom";
+        string Key(string text, string file = "pos_0730.csv") => Assert.Single(Parse(text, file: file).Quarantined).Key;
+
+        // The file grew and was read again: same problem, same key, so the store keeps one copy.
+        Assert.Equal(Key(Csv(Row1, Bad)), Key(Csv(Row1, Bad, Row2)));
+        Assert.NotEqual(Key(Csv(Row1, Bad)), Key(Csv(Row1, Bad), file: "pos_0800.csv")); // another file
+        Assert.NotEqual(Key(Csv(Row1, Bad)), Key(Csv(Row2, Row1, Bad)));                   // another row
+        Assert.NotEqual(Key(Csv(Row1, Bad)), Key(Csv(Row1, Bad.Replace("two", "three", StringComparison.Ordinal))));
+    }
+
+    [Fact]
     public void Rejects_a_file_that_is_not_utf8()
     {
         // £ written by a Windows-1252 till is the single byte 0xA3, which is not valid UTF-8.

@@ -26,7 +26,12 @@ public sealed record PosLine(
 
 /// <summary>A row we could not trust, kept with the reason instead of being dropped.</summary>
 /// <param name="Content">The row as read, so store IT can see exactly what the till wrote.</param>
-public sealed record QuarantinedRow(int Row, string Content, string Reason);
+/// <param name="Key">
+/// Same problem, same key: re-reading a grown file reports its bad rows again, and the store keeps
+/// one copy per key. Unlike a sale's key it includes the file name and row, because a quarantine
+/// entry is a problem found at one place in one file. Built by <see cref="PosCsvParser.Quarantine"/>.
+/// </param>
+public sealed record QuarantinedRow(int Row, string Content, string Reason, string Key);
 
 /// <summary>
 /// The outcome of reading one file. Every data row ends up in exactly one of

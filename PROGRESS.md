@@ -2,10 +2,57 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** item 3b — the file-drop connector around the parser: watch a drop folder, wait
-until a file stops growing before reading it (half-written files), skip a file already processed
-(duplicate files), move each file to archive or quarantine, size limits, and wire it into the
-Worker. Then 3c: run it in Docker with only `feeds/` mounted, read-only.
+**Next step:** item 3c — run the agent in Docker with only `data/out/feeds/` mounted, read-only,
+and a writable volume for its state folder (non-root user); check the image has time-zone data.
+Then, in order: **3d** cooler-sensor CSV parser through the same file-drop connector (item 5's
+cooler rule needs it); **3e** scheduling API in the simulator (paging, 429s, expiring tokens) and a
+REST connector with retries; **item 4** SQLite outbox + Kafka, where the ledger and store share one
+transaction, quarantine keys get a uniqueness rule, and a kill-mid-send test checks the `fsync`
+durability no unit test can see; items 5 → 7. Re-plan after 3c.
+
+---
+
+## Tue–Wed Nov 24–25, 2026 — item 3b: the file-drop connector, wired into the Worker
+
+### Built
+
+- `src/EdgeAgent/FileDrop/`: `DropFolderScanner` (ready = unchanged for the settle time and ending
+  in a newline; links refused; zero-byte entries never opened), `FileLedger` (append-only record of
+  each file's outcome), `PosFileDropConnector` (read once → fingerprint → parse → store → ledger),
+  `JsonLinesPosSink` (stand-in store until item 4), `PosDropOptions` (settings, checked at startup).
+- The Worker polls the drop folder on every tick; a failed poll is logged and retried.
+- Quarantined rows now carry a key. ADR 006. `tools/mutate.py` and `tools/run_agent.py`.
+- Tests 25 → 81 (.NET). Python unchanged at 25.
+
+### Numbers measured (and how)
+
+- The real agent on the seed-1 store-day (`python3 -I tools/run_agent.py "$PWD"`): **29 files,
+  9,214 lines, 0 quarantined**, exit code 0 on SIGTERM; a restart read nothing again. The 9,214
+  matches a newline count that does not use the parser.
+- Mutation testing (`python3 -I tools/mutate.py "$PWD"`): **50 injected bugs, 50 caught**.
+- Probes on this Mac (`dotnet run` on small programs): a link to a file is listed with its target's
+  size; a named pipe and `/dev/null` both report `Normal`, 0 bytes; a dangling link reports the
+  length of its own path. A second open of a `FileShare.None` file fails.
+- All 31 simulator CSVs and the UCI file end with a newline (`tail -c 1 | xxd`).
+
+### Learned
+
+- "Move to archive" and "mount read-only" cannot both hold; a ledger in the agent's own folder
+  replaces moving.
+- A row cut inside its last field can still parse. Only "ends with a newline" catches it.
+- The ledger saves work; the idempotency keys prevent double counting. When unsure, re-read.
+
+### Broke, and how I fixed it
+
+1. **The mutation harness reported every bug as surviving**: its regex read the runner's output
+   wrongly (twice: name order, then theory names with spaces). Fixed by checking one mutation by
+   hand first.
+2. **A script edit was refused while the run that needed it went ahead** in the same batch, so the
+   ledger mutations silently did not run. Now: re-read, write, confirm, then run.
+3. **A privacy scan passed because it scanned nothing** (zsh does not split `$files`). Re-run with
+   a check that every file was read.
+4. **`if (false)` mutations did not compile** (warnings are errors), and CA1416 rejected a
+   Unix-only test call until it was marked `[UnsupportedOSPlatform("windows")]`.
 
 ---
 

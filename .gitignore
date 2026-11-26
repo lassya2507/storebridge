@@ -29,6 +29,8 @@ build/
 *.db
 *.sqlite
 data/out/
+# The edge agent's own state when run locally: ledger, lines, quarantine.
+data/agent-state/
 # Raw downloaded datasets: never committed. Only fitted aggregate
 # parameters in sim/profiles/ go into git (see ADR 003).
 data/raw/

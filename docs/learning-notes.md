@@ -196,6 +196,23 @@ Migrating cost three package references and no test-code changes: `[Fact]`, `Ass
 harmless; the receiver keeps the first and ignores repeats. Ours hashes the sale's content, never
 the file name, so a resent file produces the same keys.
 
+### C# met in the file-drop connector
+
+| C# | Python | Why it is used here |
+| --- | --- | --- |
+| `enum Readiness { NotReady, Ready, ... }` | `class Readiness(enum.Enum)` | A fixed set of outcomes the compiler can check |
+| `interface IPosSink` | `typing.Protocol` | The connector needs "something that stores"; tests pass a fake, item 4 the outbox |
+| `x switch { A => ..., B => ... }` | `match x:` returning a value | One line per readiness; a missing case is caught |
+| `if (d.TryGetValue(k, out var v))` | `v = d.get(k)` then `if v is not None` | Look up without an exception |
+| `if (f() is { } v)` | `if (v := f()) is not None:` | Test and name a result in one step |
+| `catch (Exception e) when (...)` | `except (OSError, PermissionError) as e:` | Catch only the failures we can handle |
+| `record with { Field = x }` | `dataclasses.replace(r, field=x)` | A copy with one field changed |
+| `IDisposable` + `using` | `with open(...)` | Files are closed and unlocked on every path |
+| `FileShare.None` | an exclusive `fcntl.flock` | One agent per ledger; a second fails at startup |
+| `Flush(flushToDisk: true)` | `f.flush(); os.fsync(f.fileno())` | On disk, not just in memory, before we say "done" |
+| `services.AddPosFileDrop(config)` | a helper taking the container first | An *extension method*: wiring kept out of `Program.cs` |
+| `.Validate(...).ValidateOnStart()` | pydantic validators run at import | A wrong setting stops startup with a clear message |
+
 ## Part 2 — Containers
 
 ### Docker daemon, image, container
@@ -444,3 +461,37 @@ A test proves little until you have seen it fail.
 **p90**, the 90th percentile, is the value 90% of the data sits at or below; the median is p50.
 A **percentage point (pp)** is the plain difference between two percentages: 2% to 3% is 1 pp,
 which is also a 50% relative increase.
+
+## Part 5 — Integrating with store systems
+
+### When is a dropped file finished?
+
+The writer never says. From outside we can only see size, modified time and content, so the agent
+waits until size and time stop changing for a while (the **settle time**) **and** the file ends with
+a newline. A row cut inside its last field can still have the right number of fields (`United Kin`),
+so the newline rule is what stops a wrong value being accepted. Only a writer signal (write
+`file.tmp`, then rename) makes it certain. ADR 006.
+
+### Things in a folder that are not files
+
+A **symbolic link** points elsewhere, possibly at the answer key, so it is refused. A **named pipe**
+(`mkfifo`) looks like an empty file to .NET, but opening it blocks until something writes to it,
+which would freeze the agent; so zero-byte entries are never opened. Measured on this Mac.
+
+### Ledger, fingerprint, idempotency key: three different jobs
+
+The **ledger** remembers which files were dealt with, to save work. The **fingerprint** (SHA-256 of
+the bytes) spots the same file under a new name. The **idempotency key** on each line is what
+actually prevents double counting. So when the ledger is unsure, it forgets and re-reads.
+
+### Append-only logs and `fsync`
+
+Appending a line never touches what is already written, so a crash can damage only the last line;
+rewriting a file can lose all of it. Databases rely on the same idea (a write-ahead log). `fsync`
+asks the operating system to put the bytes on the disk, not just in memory. A unit test cannot see
+the disk, so crash durability is tested by killing the process (item 4).
+
+### Fail fast at startup
+
+A wrong time zone or a missing mount is checked when the agent starts, so it stops with a clear
+message at installation time rather than failing quietly on the first file at 03:00.

@@ -99,7 +99,7 @@ public static class PosCsvParser
             catch (MalformedLineException)
             {
                 // Typically a quote that never closes: a file cut off mid-field.
-                quarantined.Add(new QuarantinedRow(row, parser.ErrorLine, "malformed quoting"));
+                quarantined.Add(Quarantine(storeId, sourceFile, row, parser.ErrorLine, "malformed quoting"));
                 continue;
             }
             if (fields is null)
@@ -109,7 +109,7 @@ public static class PosCsvParser
 
             if (fields.Length != header.Length)
             {
-                quarantined.Add(new QuarantinedRow(row, ToCsv(fields),
+                quarantined.Add(Quarantine(storeId, sourceFile, row, ToCsv(fields),
                     $"row has {fields.Length} fields; the header has {header.Length}"));
                 continue;
             }
@@ -117,7 +117,7 @@ public static class PosCsvParser
             var reason = TryMap(fields, columns, map, storeId, sourceFile, row, zone, seen, out var line);
             if (line is null)
             {
-                quarantined.Add(new QuarantinedRow(row, ToCsv(fields), reason!));
+                quarantined.Add(Quarantine(storeId, sourceFile, row, ToCsv(fields), reason!));
             }
             else
             {
@@ -186,16 +186,23 @@ public static class PosCsvParser
     /// written without trailing zeros, so 3.27 and 3.270 are the same price.
     /// </remarks>
     private static string Identity(
-        string storeId, string invoice, string sku, int quantity, decimal price, DateTimeOffset at)
+        string storeId, string invoice, string sku, int quantity, decimal price, DateTimeOffset at) =>
+        LengthPrefixed(
+            storeId, invoice, sku,
+            quantity.ToString(CultureInfo.InvariantCulture),
+            price.ToString("0.############################", CultureInfo.InvariantCulture),
+            at.ToString("O", CultureInfo.InvariantCulture));
+
+    /// <summary>A quarantined row with its key. Public so the connector keys its own entries the same way.</summary>
+    public static QuarantinedRow Quarantine(string storeId, string sourceFile, int row, string content, string reason) =>
+        new(row, content, reason, Sha256Hex(LengthPrefixed(
+            storeId, sourceFile, row.ToString(CultureInfo.InvariantCulture), content, reason)));
+
+    // `params` lets callers pass any number of strings. Python equivalent: def f(*parts).
+    private static string LengthPrefixed(params string[] parts)
     {
         var sb = new StringBuilder();
-        foreach (var part in new[]
-                 {
-                     storeId, invoice, sku,
-                     quantity.ToString(CultureInfo.InvariantCulture),
-                     price.ToString("0.############################", CultureInfo.InvariantCulture),
-                     at.ToString("O", CultureInfo.InvariantCulture),
-                 })
+        foreach (var part in parts)
         {
             sb.Append(part.Length).Append(':').Append(part).Append('|');
         }

@@ -1,12 +1,26 @@
+using EdgeAgent.FileDrop;
+using EdgeAgent.Pos;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
 
 namespace EdgeAgent.Tests;
 
-public sealed class WorkerTests
+/// <summary>The real worker with a real connector, ledger and stand-in store on temporary folders.</summary>
+public sealed class WorkerTests : IDisposable
 {
     private const int HeartbeatSeconds = 30;
     private const string StartedLine = "EdgeAgent started";
+
+    private readonly DirectoryInfo _drop = Directory.CreateTempSubdirectory("storebridge-drop-");
+    private readonly DirectoryInfo _state = Directory.CreateTempSubdirectory("storebridge-state-");
+    private readonly List<IDisposable> _owned = [];
+
+    public void Dispose()
+    {
+        _owned.ForEach(d => d.Dispose());
+        if (_drop.Exists) _drop.Delete(recursive: true);
+        _state.Delete(recursive: true);
+    }
 
     /// <summary>How long a test waits for a background continuation before giving up.</summary>
     private static readonly TimeSpan SyncTimeout = TimeSpan.FromSeconds(5);
@@ -67,8 +81,65 @@ public sealed class WorkerTests
             entry => entry.Contains("stopping after 1 heartbeat", StringComparison.Ordinal));
     }
 
-    private static Worker NewWorker(ListLogger<Worker> logger, TimeProvider time) =>
-        new(logger, Options.Create(new EdgeAgentOptions { HeartbeatSeconds = HeartbeatSeconds }), time);
+    [Fact]
+    public async Task Reads_a_dropped_file_on_its_ticks_and_stores_it_in_the_state_folder()
+    {
+        File.WriteAllText(Path.Combine(_drop.FullName, "pos_0730.csv"),
+            "Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country\n" +
+            "00132700001,4087,TOMATOES,2,2026-11-23 07:03:00,3.27,,United Kingdom\n" +
+            "00132700002,5012,MILK,1,2026-11-23 07:05:00,1.45,12345,United Kingdom\n");
+        var time = new FakeTimeProvider(StartOfDay);
+        var logger = new ListLogger<Worker>();
+        var worker = NewWorker(logger, time);
+
+        await worker.StartAsync(CancellationToken.None);
+        await WaitForStartupAsync(logger);
+        for (var tick = 1; tick <= 2; tick++) // first sighting, then unchanged for longer than the settle time
+        {
+            time.Advance(TimeSpan.FromSeconds(HeartbeatSeconds));
+            await WaitForHeartbeatsAsync(logger, tick);
+        }
+        await worker.StopAsync(CancellationToken.None);
+        _owned.ForEach(d => d.Dispose());
+        _owned.Clear();
+
+        var stored = File.ReadAllLines(Path.Combine(_state.FullName, JsonLinesPosSink.LinesFile));
+        Assert.Equal(2, stored.Length);
+        Assert.Contains("\"Invoice\":\"00132700002\"", stored[1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_failed_poll_is_logged_and_the_agent_keeps_ticking()
+    {
+        var time = new FakeTimeProvider(StartOfDay);
+        var logger = new ListLogger<Worker>();
+        var worker = NewWorker(logger, time);
+        _drop.Delete(recursive: true); // the drop folder's network share went away
+
+        await worker.StartAsync(CancellationToken.None);
+        await WaitForStartupAsync(logger);
+        for (var tick = 1; tick <= 2; tick++)
+        {
+            time.Advance(TimeSpan.FromSeconds(HeartbeatSeconds));
+            await WaitForHeartbeatsAsync(logger, tick);
+        }
+        await worker.StopAsync(CancellationToken.None);
+
+        Assert.True(worker.ExecuteTask!.IsCompletedSuccessfully);
+        Assert.Equal(2, logger.Entries.Count(e => e.Contains("POS drop: poll failed (DirectoryNotFoundException)", StringComparison.Ordinal)));
+    }
+
+    private Worker NewWorker(ListLogger<Worker> logger, TimeProvider time)
+    {
+        var ledger = new FileLedger(Path.Combine(_state.FullName, PosFileDropSetup.LedgerFile));
+        var sink = new JsonLinesPosSink(_state.FullName);
+        _owned.AddRange([ledger, sink]);
+        var connector = new PosFileDropConnector(
+            new DropFolderScanner(_drop.FullName, "*.csv", 1_000_000, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(100), time),
+            ledger, sink, new PosColumnMap(), "STORE-001", TimeZoneInfo.FindSystemTimeZoneById("Europe/London"), time,
+            new ListLogger<PosFileDropConnector>());
+        return new(logger, Options.Create(new EdgeAgentOptions { HeartbeatSeconds = HeartbeatSeconds }), time, connector);
+    }
 
     private static List<string> Heartbeats(ListLogger<Worker> logger) =>
         logger.Entries.Where(e => e.Contains("heartbeat ", StringComparison.Ordinal)).ToList();
