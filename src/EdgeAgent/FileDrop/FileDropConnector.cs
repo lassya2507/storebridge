@@ -1,6 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
-using EdgeAgent.Pos;
+using EdgeAgent.Csv;
 
 namespace EdgeAgent.FileDrop;
 
@@ -9,61 +9,69 @@ namespace EdgeAgent.FileDrop;
 /// A row that an earlier read of this same file quarantined as cut off, and that this read found
 /// complete. The store marks that quarantine entry resolved. Null when there is none.
 /// </param>
-public sealed record PosFileRead(
+public sealed record FileRead<T>(
     string SourcePath,
-    IReadOnlyList<PosLine> Lines,
+    IReadOnlyList<T> Records,
     IReadOnlyList<QuarantinedRow> Quarantined,
     int? ResolvedCutOffRow);
 
 /// <summary>
-/// Where the connector puts what it read. Item 4's SQLite outbox will implement this.
+/// Where a connector puts what it read. Item 4's SQLite outbox will implement this.
 /// Python equivalent: a <c>typing.Protocol</c> with one method.
 /// </summary>
-public interface IPosSink
+public interface IRecordSink<T>
 {
     /// <summary>
     /// Stores one read. Must be durable when it returns, because the file is marked done in the
     /// ledger straight afterwards. Throws if it cannot store.
     /// </summary>
-    void Store(PosFileRead read);
+    void Store(FileRead<T> read);
 }
 
+/// <summary>Reads one file's bytes into records. The connector passes the file name for keys and logs.</summary>
+public delegate CsvParseResult<T> FileParser<T>(Stream csv, string sourceFile);
+
 /// <summary>
-/// Connects a till's export folder to the agent: finds finished files, skips ones already dealt
-/// with, reads each new one, stores its lines and quarantined rows, and only then marks it done.
+/// Connects one export folder to the agent: finds finished files, skips ones already dealt with,
+/// reads each new one, stores its records and quarantined rows, and only then marks it done. The
+/// same class serves every CSV feed; only the parser and the record type differ.
 /// </summary>
 /// <remarks>
 /// Order matters. If the agent dies after storing but before the ledger entry, the file is read
 /// again on restart and the idempotency keys make the repeat harmless. The reverse order would
-/// mark a file done whose lines were never stored.
+/// mark a file done whose records were never stored. `T` is a type parameter: Python's
+/// <c>Generic[T]</c>, checked by the compiler.
 /// </remarks>
-public sealed class PosFileDropConnector
+public sealed class FileDropConnector<T> : IConnector
 {
-    public const string UnterminatedReason = "no newline at the end of the file: the last row may be cut off";
+    public const string UnterminatedReason = FileDropConnector.UnterminatedReason;
 
     private readonly DropFolderScanner _scanner;
     private readonly FileLedger _ledger;
-    private readonly IPosSink _sink;
-    private readonly PosColumnMap _map;
+    private readonly IRecordSink<T> _sink;
+    private readonly FileParser<T> _parse;
     private readonly string _storeId;
-    private readonly TimeZoneInfo _storeTimeZone;
     private readonly TimeProvider _time;
-    private readonly ILogger<PosFileDropConnector> _logger;
+    private readonly ILogger _logger;
 
-    public PosFileDropConnector(
-        DropFolderScanner scanner, FileLedger ledger, IPosSink sink, PosColumnMap map, string storeId,
-        TimeZoneInfo storeTimeZone, TimeProvider time, ILogger<PosFileDropConnector> logger)
+    /// <param name="name">Shown in logs, e.g. "POS" or "Cooler".</param>
+    public FileDropConnector(
+        string name, DropFolderScanner scanner, FileLedger ledger, IRecordSink<T> sink, FileParser<T> parse,
+        string storeId, TimeProvider time, ILogger logger)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
+        Name = name;
         _scanner = scanner ?? throw new ArgumentNullException(nameof(scanner));
         _ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));
         _sink = sink ?? throw new ArgumentNullException(nameof(sink));
-        _map = map ?? throw new ArgumentNullException(nameof(map));
+        _parse = parse ?? throw new ArgumentNullException(nameof(parse));
         _storeId = storeId;
-        _storeTimeZone = storeTimeZone ?? throw new ArgumentNullException(nameof(storeTimeZone));
         _time = time ?? throw new ArgumentNullException(nameof(time));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
+
+    public string Name { get; }
 
     /// <summary>One pass over the drop folder. Returns what was recorded in the ledger this pass.</summary>
     /// <exception cref="Exception">Whatever the sink throws; the file is not marked done.</exception>
@@ -97,7 +105,7 @@ public sealed class PosFileDropConnector
             recorded.Add(entry);
             if (entry.Outcome is not (FileOutcome.Processed or FileOutcome.Duplicate))
             {
-                _logger.LogWarning("POS file {File}: {Outcome}, {Detail}", Path.GetFileName(entry.Path), entry.Outcome, entry.Detail);
+                _logger.LogWarning("{Name} file {File}: {Outcome}, {Detail}", Name, Path.GetFileName(entry.Path), entry.Outcome, entry.Detail);
             }
         }
 
@@ -113,7 +121,7 @@ public sealed class PosFileDropConnector
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            _logger.LogWarning("POS file {File}: could not read it ({Error}); will try again", Path.GetFileName(file.Path), e.GetType().Name);
+            _logger.LogWarning("{Name} file {File}: could not read it ({Error}); will try again", Name, Path.GetFileName(file.Path), e.GetType().Name);
             return null;
         }
 
@@ -121,7 +129,7 @@ public sealed class PosFileDropConnector
         if (_ledger.FindProcessed(sha) is { } original)
         {
             var duplicate = Entry(file, sha, FileOutcome.Duplicate, $"same bytes as {Path.GetFileName(original.Path)}; not read again");
-            _logger.LogInformation("POS file {File}: {Detail}", Path.GetFileName(file.Path), duplicate.Detail);
+            _logger.LogInformation("{Name} file {File}: {Detail}", Name, Path.GetFileName(file.Path), duplicate.Detail);
             return duplicate;
         }
 
@@ -132,10 +140,10 @@ public sealed class PosFileDropConnector
             return Entry(file, sha, FileOutcome.Rejected, "no complete line: not even the header ends with a newline");
         }
 
-        PosParseResult result;
+        CsvParseResult<T> result;
         using (var stream = new MemoryStream(bytes, 0, parseLength, writable: false))
         {
-            result = PosCsvParser.Parse(stream, _map, _storeId, Path.GetFileName(file.Path), _storeTimeZone);
+            result = _parse(stream, Path.GetFileName(file.Path));
         }
 
         if (result.FileRejected)
@@ -144,7 +152,7 @@ public sealed class PosFileDropConnector
         }
 
         var quarantined = result.Quarantined;
-        var completeRows = result.Lines.Count + result.Quarantined.Count;
+        var completeRows = result.Records.Count + result.Quarantined.Count;
         CutOffRow? cutOff = null;
         if (unterminated)
         {
@@ -153,20 +161,20 @@ public sealed class PosFileDropConnector
             // text is only for people to read.
             var tail = Encoding.UTF8.GetString(bytes, parseLength, bytes.Length - parseLength);
             quarantined = [.. result.Quarantined,
-                PosCsvParser.Quarantine(_storeId, Path.GetFileName(file.Path), row, tail, UnterminatedReason)];
+                CsvFile.Quarantine(_storeId, Path.GetFileName(file.Path), row, tail, UnterminatedReason)];
             cutOff = new CutOffRow(row, parseLength, Sha256Hex(bytes.AsSpan(0, parseLength)));
         }
 
         var resolved = ResolvedCutOff(file, bytes, completeRows);
-        _sink.Store(new PosFileRead(file.Path, result.Lines, quarantined, resolved));
+        _sink.Store(new FileRead<T>(file.Path, result.Records, quarantined, resolved));
 
         // `with` copies the record changing one field. Python equivalent: dataclasses.replace.
         var processed = Entry(file, sha, FileOutcome.Processed,
-            $"{result.Lines.Count} lines, {quarantined.Count} quarantined"
+            $"{result.Records.Count} lines, {quarantined.Count} quarantined"
             + (resolved is null ? "" : $", row {resolved} no longer cut off")) with { CutOff = cutOff };
         // Row contents stay out of the logs; they are in the quarantine store.
         _logger.Log(quarantined.Count == 0 ? LogLevel.Information : LogLevel.Warning,
-            "POS file {File}: {Detail}", Path.GetFileName(file.Path), processed.Detail);
+            "{Name} file {File}: {Detail}", Name, Path.GetFileName(file.Path), processed.Detail);
         return processed;
     }
 
@@ -204,4 +212,10 @@ public sealed class PosFileDropConnector
 
     private LedgerEntry Entry(ScannedFile file, string? sha256, FileOutcome outcome, string? detail) =>
         new(file.Path, file.SizeBytes, file.LastWriteUtc, sha256, outcome, detail, _time.GetUtcNow());
+}
+
+/// <summary>What all file-drop connectors share, whatever their record type.</summary>
+public static class FileDropConnector
+{
+    public const string UnterminatedReason = "no newline at the end of the file: the last row may be cut off";
 }

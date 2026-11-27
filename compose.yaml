@@ -11,8 +11,9 @@ services:
       dockerfile: src/EdgeAgent/Dockerfile
     image: storebridge-edge-agent:dev
     environment:
+      EdgeAgent__StateFolder: /var/lib/storebridge
       EdgeAgent__PosDrop__DropFolder: /feeds/2026-11-23/STORE-001/pos
-      EdgeAgent__PosDrop__StateFolder: /var/lib/storebridge
+      EdgeAgent__CoolerDrop__DropFolder: /feeds/2026-11-23/STORE-001/sensors
     volumes:
       # The simulator's feeds only, read-only: the agent cannot change them, and the answer
       # key in data/out/truth/ is not mounted, so it does not exist inside the container.

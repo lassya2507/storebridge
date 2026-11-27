@@ -201,7 +201,7 @@ the file name, so a resent file produces the same keys.
 | C# | Python | Why it is used here |
 | --- | --- | --- |
 | `enum Readiness { NotReady, Ready, ... }` | `class Readiness(enum.Enum)` | A fixed set of outcomes the compiler can check |
-| `interface IPosSink` | `typing.Protocol` | The connector needs "something that stores"; tests pass a fake, item 4 the outbox |
+| `interface IRecordSink<T>` | `typing.Protocol` | The connector needs "something that stores"; tests pass a fake, item 4 the outbox |
 | `x switch { A => ..., B => ... }` | `match x:` returning a value | One line per readiness; a missing case is caught |
 | `if (d.TryGetValue(k, out var v))` | `v = d.get(k)` then `if v is not None` | Look up without an exception |
 | `if (f() is { } v)` | `if (v := f()) is not None:` | Test and name a result in one step |
@@ -210,8 +210,13 @@ the file name, so a resent file produces the same keys.
 | `IDisposable` + `using` | `with open(...)` | Files are closed and unlocked on every path |
 | `FileShare.None` | an exclusive `fcntl.flock` | One agent per ledger; a second fails at startup |
 | `Flush(flushToDisk: true)` | `f.flush(); os.fsync(f.fileno())` | On disk, not just in memory, before we say "done" |
-| `services.AddPosFileDrop(config)` | a helper taking the container first | An *extension method*: wiring kept out of `Program.cs` |
+| `services.AddEdgeAgent(config)` | a helper taking the container first | An *extension method*: wiring kept out of `Program.cs` |
 | `.Validate(...).ValidateOnStart()` | pydantic validators run at import | A wrong setting stops startup with a clear message |
+| `FileDropConnector<T>` | `class FileDropConnector(Generic[T])` | One connector class for every feed; `T` is the record type, checked by the compiler |
+| `delegate CsvParseResult<T> FileParser<T>(...)` | `Callable[[IO, str], ParseResult[T]]` | Each feed passes in its parser as a function |
+| `where TOptions : FileDropOptions` | `TypeVar("T", bound=FileDropOptions)` | A generic that only accepts feed settings |
+| `IEnumerable<IConnector>` in a constructor | a list of every registered plugin | The container hands the Worker all connectors |
+| `AddKeyedSingleton(key, ...)` | a dict of singletons by name | Each feed gets its own ledger and store |
 
 ## Part 2 — Containers
 
@@ -518,3 +523,23 @@ the disk, so crash durability is tested by killing the process (item 4).
 
 A wrong time zone or a missing mount is checked when the agent starts, so it stops with a clear
 message at installation time rather than failing quietly on the first file at 03:00.
+
+### Sensor data: an extreme value is news, not noise
+
+For a till, a strange row is suspect. For a sensor, a strange value is often the event itself: a
+cooler at 22 °C is what the alert rule must see. So the sensor parser quarantines only what cannot
+be a reading (no number, no time zone, another store's ID) and passes every real reading on.
+Duplicates differ too: two identical POS rows can be two items, but one sensor gives one value per
+moment, so an identical row is the same reading and gets the same key. ADR 008.
+
+### Two times that are "equal" but not the same
+
+`12:00+01:00` and `11:00Z` are the same instant, and .NET's `DateTimeOffset` equality says they are
+equal. A test that checks a time "was converted to UTC" by comparing with a UTC value therefore
+passes without any conversion; it must check the offset too. A mutation found this.
+
+### Invisible characters in source code
+
+The byte-order mark (U+FEFF) is invisible in an editor. Typed into code as the character itself,
+nobody reviewing can see it; written as the escape `'﻿'`, everyone can. Prefer escapes for any
+invisible or look-alike character.

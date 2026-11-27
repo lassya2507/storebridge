@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using EdgeAgent.Csv;
 using EdgeAgent.Pos;
 
 namespace EdgeAgent.Tests;
@@ -12,20 +13,20 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
 
     private static readonly TimeZoneInfo London = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");
 
-    private static PosParseResult Parse(string text, PosColumnMap? map = null, string file = "pos_test.csv") =>
+    private static CsvParseResult<PosLine> Parse(string text, PosColumnMap? map = null, string file = "pos_test.csv") =>
         Parse(Encoding.UTF8.GetBytes(text), map, file);
 
-    private static PosParseResult Parse(byte[] bytes, PosColumnMap? map = null, string file = "pos_test.csv")
+    private static CsvParseResult<PosLine> Parse(byte[] bytes, PosColumnMap? map = null, string file = "pos_test.csv")
     {
         using var stream = new MemoryStream(bytes);
         return PosCsvParser.Parse(stream, map ?? new PosColumnMap(), "STORE-001", file, London);
     }
 
     /// <summary>Never drop silently: every data row is either a line or quarantined.</summary>
-    private static void AssertNothingLost(PosParseResult result, int dataRows)
+    private static void AssertNothingLost(CsvParseResult<PosLine> result, int dataRows)
     {
         Assert.False(result.FileRejected, result.RejectedReason);
-        Assert.Equal(dataRows, result.Lines.Count + result.Quarantined.Count);
+        Assert.Equal(dataRows, result.Records.Count + result.Quarantined.Count);
     }
 
     private static string Csv(params string[] rows) => string.Join("\n", [Header, .. rows]) + "\n";
@@ -37,7 +38,7 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
 
         AssertNothingLost(result, 2);
         Assert.Empty(result.Quarantined);
-        var (tomatoes, milk) = (result.Lines[0], result.Lines[1]);
+        var (tomatoes, milk) = (result.Records[0], result.Records[1]);
         Assert.Equal("4087", tomatoes.Sku);
         Assert.Equal(2, tomatoes.Quantity);
         Assert.Equal(3.27m, tomatoes.UnitPrice);
@@ -63,8 +64,8 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
 
         AssertNothingLost(result, 6);
         Assert.Empty(result.Quarantined);
-        Assert.True(result.Lines[1].IsCancellation);
-        Assert.False(result.Lines[0].IsCancellation);
+        Assert.True(result.Records[1].IsCancellation);
+        Assert.False(result.Records[0].IsCancellation);
     }
 
     [Fact]
@@ -77,7 +78,7 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
         Assert.Equal(2, bad.Row);
         Assert.Contains("'Quantity' value 'two' is not a whole number", bad.Reason, StringComparison.Ordinal);
         Assert.Contains(",two,", bad.Content, StringComparison.Ordinal); // kept exactly as the till wrote it
-        Assert.Equal(2, result.Lines.Count);
+        Assert.Equal(2, result.Records.Count);
     }
 
     [Fact]
@@ -96,7 +97,7 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
         var result = Parse($"{Header}\n{Row1}\n00132700003,5012,\"MILK, SEMI");
 
         AssertNothingLost(result, 2);
-        Assert.Single(result.Lines);
+        Assert.Single(result.Records);
         Assert.Equal("malformed quoting", Assert.Single(result.Quarantined).Reason);
     }
 
@@ -111,7 +112,7 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
         Assert.True(result.FileRejected);
         Assert.Contains("column 'Price' (for UnitPrice) is not in the header", result.RejectedReason, StringComparison.Ordinal);
         Assert.Contains("UnitPrice", result.RejectedReason, StringComparison.Ordinal); // shows what the header does have
-        Assert.Empty(result.Lines); // never half a file of prices quietly missing
+        Assert.Empty(result.Records); // never half a file of prices quietly missing
     }
 
     [Fact]
@@ -122,7 +123,7 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
         var result = Parse(renamed, new PosColumnMap { UnitPrice = "UnitPrice" });
 
         AssertNothingLost(result, 1);
-        Assert.Equal(3.27m, Assert.Single(result.Lines).UnitPrice);
+        Assert.Equal(3.27m, Assert.Single(result.Records).UnitPrice);
     }
 
     [Theory]
@@ -144,7 +145,7 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
     [Fact]
     public void Converts_british_summer_time_to_utc()
     {
-        var line = Assert.Single(Parse(Csv(Row1.Replace("2026-11-23 07:03:00", "2026-07-01 12:00:00", StringComparison.Ordinal))).Lines);
+        var line = Assert.Single(Parse(Csv(Row1.Replace("2026-11-23 07:03:00", "2026-07-01 12:00:00", StringComparison.Ordinal))).Records);
 
         Assert.Equal(new DateTimeOffset(2026, 7, 1, 11, 0, 0, TimeSpan.Zero), line.OccurredAtUtc);
     }
@@ -156,7 +157,7 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
         var first = Parse(Csv(Row1, Row2), file: "pos_0730.csv");
         var resent = Parse(Csv(Row1, Row2), file: "pos_0730_resend.csv");
 
-        Assert.Equal(first.Lines.Select(l => l.IdempotencyKey), resent.Lines.Select(l => l.IdempotencyKey));
+        Assert.Equal(first.Records.Select(l => l.IdempotencyKey), resent.Records.Select(l => l.IdempotencyKey));
     }
 
     [Fact]
@@ -166,13 +167,13 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
         var result = Parse(Csv(Row1, Row1));
 
         AssertNothingLost(result, 2);
-        Assert.NotEqual(result.Lines[0].IdempotencyKey, result.Lines[1].IdempotencyKey);
+        Assert.NotEqual(result.Records[0].IdempotencyKey, result.Records[1].IdempotencyKey);
     }
 
     [Fact]
     public void The_key_changes_when_the_sale_changes_but_not_when_only_formatting_does()
     {
-        string Key(string row) => Assert.Single(Parse(Csv(row)).Lines).IdempotencyKey;
+        string Key(string row) => Assert.Single(Parse(Csv(row)).Records).IdempotencyKey;
 
         Assert.NotEqual(Key(Row1), Key(Row1.Replace(",2,", ",3,", StringComparison.Ordinal)));      // quantity
         Assert.Equal(Key(Row1), Key(Row1.Replace(",3.27,", ",3.270,", StringComparison.Ordinal)));  // same price
@@ -217,7 +218,7 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
         var result = Parse(bytes);
 
         AssertNothingLost(result, 1);
-        Assert.Equal("00132700001", Assert.Single(result.Lines).Invoice);
+        Assert.Equal("00132700001", Assert.Single(result.Records).Invoice);
     }
 
     [Theory]
@@ -260,6 +261,6 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
         {
             output.WriteLine($"{group.Count(),8:N0}  {group.Key}");
         }
-        output.WriteLine($"{result.Lines.Count,8:N0}  accepted");
+        output.WriteLine($"{result.Records.Count,8:N0}  accepted");
     }
 }

@@ -16,22 +16,33 @@ from pathlib import Path
 root = Path(sys.argv[1])
 out = root / "src/EdgeAgent/bin/Debug/net10.0"
 state = root / "data/agent-state"
-drop = root / "data/out/feeds/2026-11-23/STORE-001/pos"
+day = root / "data/out/feeds/2026-11-23/STORE-001"
 
 subprocess.run(["dotnet", "build", str(root / "src/EdgeAgent"), "-v", "q", "-nologo"], check=True, capture_output=True)
 shutil.rmtree(state, ignore_errors=True)  # start from a clean state folder
 
 env = dict(os.environ,
            EdgeAgent__HeartbeatSeconds="2",
+           EdgeAgent__StateFolder=str(state),
+           EdgeAgent__PosDrop__DropFolder=str(day / "pos"),
            EdgeAgent__PosDrop__SettleSeconds="1",
            EdgeAgent__PosDrop__UnterminatedAfterSeconds="10",
-           EdgeAgent__PosDrop__DropFolder=str(drop),
-           EdgeAgent__PosDrop__StateFolder=str(state))
+           EdgeAgent__CoolerDrop__DropFolder=str(day / "sensors"),
+           EdgeAgent__CoolerDrop__SettleSeconds="1",
+           EdgeAgent__CoolerDrop__UnterminatedAfterSeconds="10")
 
 
 def count(name):
     p = state / name
     return sum(1 for _ in p.open()) if p.exists() else 0
+
+
+def outcomes(ledger):
+    tally = {}
+    for line in (state / ledger).open():
+        o = json.loads(line)["Outcome"]
+        tally[o] = tally.get(o, 0) + 1
+    return tally
 
 
 for run in (1, 2):
@@ -40,11 +51,11 @@ for run in (1, 2):
     time.sleep(8)  # four 2-second ticks: first sighting, then ready
     agent.send_signal(signal.SIGTERM)  # what `docker stop` sends
     log, _ = agent.communicate(timeout=30)
-    outcomes = {}
-    for line in (state / "pos-ledger.jsonl").open():
-        o = json.loads(line)["Outcome"]
-        outcomes[o] = outcomes.get(o, 0) + 1
-    print(f"run {run}: exit code {agent.returncode}; ledger {outcomes}; "
-          f"lines file {count('pos-lines.jsonl'):,}; quarantine file {count('pos-quarantine.jsonl'):,}")
-    print("   log:", " | ".join(l.strip() for l in log.splitlines()
-                                 if "POS file" in l or "heartbeat" in l or "fail" in l.lower())[:300], "...")
+    print(f"run {run}: exit code {agent.returncode}")
+    print(f"   POS:    ledger {outcomes('pos-ledger.jsonl')}; lines {count('pos-lines.jsonl'):,}; "
+          f"quarantine {count('pos-quarantine.jsonl'):,}")
+    print(f"   Cooler: ledger {outcomes('cooler-ledger.jsonl')}; readings {count('cooler-readings.jsonl'):,}; "
+          f"quarantine {count('cooler-quarantine.jsonl'):,}")
+    errors = [l for l in log.splitlines() if "fail" in l.lower() or "error" in l.lower()]
+    print(f"   log: {len(errors)} error lines; started with: "
+          + next((l.strip() for l in log.splitlines() if "Connectors:" in l), "?"))

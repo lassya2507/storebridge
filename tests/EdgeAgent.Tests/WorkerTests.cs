@@ -103,9 +103,41 @@ public sealed class WorkerTests : IDisposable
         _owned.ForEach(d => d.Dispose());
         _owned.Clear();
 
-        var stored = File.ReadAllLines(Path.Combine(_state.FullName, JsonLinesPosSink.LinesFile));
+        var stored = File.ReadAllLines(Path.Combine(_state.FullName, FileDropSetup.PosLinesFile));
         Assert.Equal(2, stored.Length);
         Assert.Contains("\"Invoice\":\"00132700002\"", stored[1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_connector_that_keeps_failing_does_not_stop_the_others()
+    {
+        File.WriteAllText(Path.Combine(_drop.FullName, "pos_0730.csv"),
+            "Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country\n" +
+            "00132700001,4087,TOMATOES,2,2026-11-23 07:03:00,3.27,,United Kingdom\n");
+        var time = new FakeTimeProvider(StartOfDay);
+        var logger = new ListLogger<Worker>();
+        var worker = NewWorker(logger, time, first: new BrokenConnector()); // polled before POS on every tick
+
+        await worker.StartAsync(CancellationToken.None);
+        await WaitForStartupAsync(logger);
+        for (var tick = 1; tick <= 2; tick++)
+        {
+            time.Advance(TimeSpan.FromSeconds(HeartbeatSeconds));
+            await WaitForHeartbeatsAsync(logger, tick);
+        }
+        await worker.StopAsync(CancellationToken.None);
+        _owned.ForEach(d => d.Dispose());
+        _owned.Clear();
+
+        Assert.Equal(2, logger.Entries.Count(e => e.Contains("Broken drop: poll failed", StringComparison.Ordinal)));
+        Assert.Single(File.ReadAllLines(Path.Combine(_state.FullName, FileDropSetup.PosLinesFile)));
+    }
+
+    private sealed class BrokenConnector : IConnector
+    {
+        public string Name => "Broken";
+
+        public IReadOnlyList<LedgerEntry> Poll() => throw new IOException("sensor gateway share unreachable");
     }
 
     [Fact]
@@ -129,16 +161,19 @@ public sealed class WorkerTests : IDisposable
         Assert.Equal(2, logger.Entries.Count(e => e.Contains("POS drop: poll failed (DirectoryNotFoundException)", StringComparison.Ordinal)));
     }
 
-    private Worker NewWorker(ListLogger<Worker> logger, TimeProvider time)
+    /// <param name="first">An extra connector polled before the POS one, if given.</param>
+    private Worker NewWorker(ListLogger<Worker> logger, TimeProvider time, IConnector? first = null)
     {
-        var ledger = new FileLedger(Path.Combine(_state.FullName, PosFileDropSetup.LedgerFile));
-        var sink = new JsonLinesPosSink(_state.FullName);
+        var ledger = new FileLedger(Path.Combine(_state.FullName, FileDropSetup.PosLedgerFile));
+        var sink = new JsonLinesSink<PosLine>(_state.FullName, FileDropSetup.PosLinesFile, FileDropSetup.PosQuarantineFile);
         _owned.AddRange([ledger, sink]);
-        var connector = new PosFileDropConnector(
-            new DropFolderScanner(_drop.FullName, "*.csv", 1_000_000, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(100), time),
-            ledger, sink, new PosColumnMap(), "STORE-001", TimeZoneInfo.FindSystemTimeZoneById("Europe/London"), time,
-            new ListLogger<PosFileDropConnector>());
-        return new(logger, Options.Create(new EdgeAgentOptions { HeartbeatSeconds = HeartbeatSeconds }), time, connector);
+        var london = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");
+        var pos = new FileDropConnector<PosLine>(
+            "POS", new DropFolderScanner(_drop.FullName, "*.csv", 1_000_000, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(100), time),
+            ledger, sink, (csv, file) => PosCsvParser.Parse(csv, new PosColumnMap(), "STORE-001", file, london),
+            "STORE-001", time, new ListLogger<FileDropConnector<PosLine>>());
+        IConnector[] connectors = first is null ? [pos] : [first, pos];
+        return new(logger, Options.Create(new EdgeAgentOptions { HeartbeatSeconds = HeartbeatSeconds }), time, connectors);
     }
 
     private static List<string> Heartbeats(ListLogger<Worker> logger) =>

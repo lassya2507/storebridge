@@ -1,5 +1,6 @@
 using EdgeAgent.FileDrop;
 using EdgeAgent.Pos;
+using EdgeAgent.Sensors;
 using Microsoft.Extensions.Time.Testing;
 
 namespace EdgeAgent.Tests;
@@ -8,7 +9,7 @@ namespace EdgeAgent.Tests;
 /// The real scanner, ledger and parser on real files in temporary folders; only the sink (item 4's
 /// outbox) and the clock are fakes.
 /// </summary>
-public sealed class PosFileDropConnectorTests : IDisposable
+public sealed class FileDropConnectorTests : IDisposable
 {
     private const string Header = "Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country";
     private const string Row1 = "00132700001,4087,TOMATOES ON THE VINE 500G,2,2026-11-23 07:03:00,3.27,,United Kingdom";
@@ -23,11 +24,11 @@ public sealed class PosFileDropConnectorTests : IDisposable
     private readonly DirectoryInfo _state = Directory.CreateTempSubdirectory("storebridge-state-");
     private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 11, 24, 9, 0, 0, TimeSpan.Zero));
     private readonly FakeSink _sink = new();
-    private readonly ListLogger<PosFileDropConnector> _logger = new();
+    private readonly ListLogger<FileDropConnector<PosLine>> _logger = new();
     private FileLedger _ledger;
-    private PosFileDropConnector _connector;
+    private FileDropConnector<PosLine> _connector;
 
-    public PosFileDropConnectorTests(ITestOutputHelper output)
+    public FileDropConnectorTests(ITestOutputHelper output)
     {
         _output = output;
         _ledger = new FileLedger(LedgerPath);
@@ -43,9 +44,10 @@ public sealed class PosFileDropConnectorTests : IDisposable
 
     private string LedgerPath => Path.Combine(_state.FullName, "ledger.jsonl");
 
-    private PosFileDropConnector NewConnector(string folder) => new(
-        new DropFolderScanner(folder, "*.csv", 10_000_000, Settle, UnterminatedAfter, _time),
-        _ledger, _sink, new PosColumnMap(), "STORE-001", London, _time, _logger);
+    private FileDropConnector<PosLine> NewConnector(string folder) => new(
+        "POS", new DropFolderScanner(folder, "*.csv", 10_000_000, Settle, UnterminatedAfter, _time),
+        _ledger, _sink, (csv, file) => PosCsvParser.Parse(csv, new PosColumnMap(), "STORE-001", file, London),
+        "STORE-001", _time, _logger);
 
     private string Drop(string name, string text)
     {
@@ -71,7 +73,7 @@ public sealed class PosFileDropConnectorTests : IDisposable
 
         Assert.Equal(FileOutcome.Processed, Assert.Single(PollTwice()).Outcome);
         var stored = Assert.Single(_sink.Stored);
-        Assert.Equal(2, stored.Lines.Count);
+        Assert.Equal(2, stored.Records.Count);
         Assert.Empty(stored.Quarantined);
 
         _time.Advance(Settle);
@@ -91,7 +93,7 @@ public sealed class PosFileDropConnectorTests : IDisposable
 
         Assert.Equal(FileOutcome.Processed, Assert.Single(PollTwice()).Outcome);
         var stored = Assert.Single(_sink.Stored);
-        Assert.Equal(2, stored.Lines.Count);
+        Assert.Equal(2, stored.Records.Count);
         Assert.Empty(stored.Quarantined); // the pause caused no false alarm
     }
 
@@ -106,11 +108,11 @@ public sealed class PosFileDropConnectorTests : IDisposable
         Assert.Equal(FileOutcome.Processed, Assert.Single(_connector.Poll()).Outcome);
 
         var stored = Assert.Single(_sink.Stored);
-        Assert.Equal("00132700001", Assert.Single(stored.Lines).Invoice); // the cut row is never accepted
+        Assert.Equal("00132700001", Assert.Single(stored.Records).Invoice); // the cut row is never accepted
         var cut = Assert.Single(stored.Quarantined);
         Assert.Equal(2, cut.Row);
         Assert.EndsWith("United Kin", cut.Content, StringComparison.Ordinal);
-        Assert.Equal(PosFileDropConnector.UnterminatedReason, cut.Reason);
+        Assert.Equal(FileDropConnector.UnterminatedReason, cut.Reason);
     }
 
     private const string CutRow2 = "00132700002,5012,MI";
@@ -124,7 +126,7 @@ public sealed class PosFileDropConnectorTests : IDisposable
         _time.Advance(UnterminatedAfter);
         _connector.Poll();
         var cut = Assert.Single(Assert.Single(_sink.Stored).Quarantined);
-        Assert.Equal((2, PosFileDropConnector.UnterminatedReason), (cut.Row, cut.Reason));
+        Assert.Equal((2, FileDropConnector.UnterminatedReason), (cut.Row, cut.Reason));
         return path;
     }
 
@@ -139,7 +141,7 @@ public sealed class PosFileDropConnectorTests : IDisposable
 
         var reread = _sink.Stored[1];
         Assert.Equal(2, reread.ResolvedCutOffRow);
-        Assert.Equal(2, reread.Lines.Count); // row 1 again (its key makes that harmless) and row 2
+        Assert.Equal(2, reread.Records.Count); // row 1 again (its key makes that harmless) and row 2
         Assert.Empty(reread.Quarantined);
         Assert.Contains("row 2 no longer cut off", entry.Detail, StringComparison.Ordinal);
     }
@@ -205,7 +207,7 @@ public sealed class PosFileDropConnectorTests : IDisposable
 
         Assert.Equal("2 lines, 1 quarantined", Assert.Single(PollTwice()).Detail);
         var stored = Assert.Single(_sink.Stored);
-        Assert.Equal(2, stored.Lines.Count);
+        Assert.Equal(2, stored.Records.Count);
         Assert.Contains("is not a whole number", Assert.Single(stored.Quarantined).Reason, StringComparison.Ordinal);
         // Row contents go to the quarantine store, never to the logs.
         Assert.DoesNotContain(_logger.Entries, e => e.Contains("00132700009", StringComparison.Ordinal));
@@ -286,19 +288,49 @@ public sealed class PosFileDropConnectorTests : IDisposable
 
         Assert.Equal(files.Length, entries.Count);
         Assert.All(entries, e => Assert.Equal(FileOutcome.Processed, e.Outcome));
-        var lines = _sink.Stored.Sum(s => s.Lines.Count);
+        var lines = _sink.Stored.Sum(s => s.Records.Count);
         var quarantined = _sink.Stored.Sum(s => s.Quarantined.Count);
         Assert.Equal(expectedRows, lines + quarantined);
         _output.WriteLine($"{files.Length} files, {expectedRows:N0} rows: {lines:N0} lines, {quarantined:N0} quarantined");
     }
 
-    private sealed class FakeSink : IPosSink
+    /// <summary>The same connector, given the sensor parser, on the simulated cooler files.</summary>
+    [Fact]
+    public void A_simulated_day_of_cooler_readings_is_read_with_every_row_accounted_for()
     {
-        public List<PosFileRead> Stored { get; } = [];
+        var folder = Path.Combine(RepoPaths.Root(), "data", "out", "feeds", "2026-11-23", "STORE-001", "sensors");
+        if (!Directory.Exists(folder)) Assert.Skip("no simulator output; run: python -m sim.run --seed 1 --date 2026-11-23");
+
+        var files = Directory.GetFiles(folder, "*.csv");
+        var expectedRows = files.Sum(f => File.ReadAllBytes(f).Count(b => b == (byte)'\n') - 1);
+        var sink = new FakeSink<SensorReading>();
+        var connector = new FileDropConnector<SensorReading>(
+            "Cooler", new DropFolderScanner(folder, "*.csv", 10_000_000, Settle, UnterminatedAfter, _time),
+            _ledger, sink, (csv, file) => SensorCsvParser.Parse(csv, new SensorColumnMap(), "STORE-001", file),
+            "STORE-001", _time, _logger);
+
+        connector.Poll();
+        _time.Advance(Settle);
+        var entries = connector.Poll();
+
+        Assert.Equal(files.Length, entries.Count);
+        Assert.All(entries, e => Assert.Equal(FileOutcome.Processed, e.Outcome));
+        var readings = sink.Stored.Sum(s => s.Records.Count);
+        var quarantined = sink.Stored.Sum(s => s.Quarantined.Count);
+        Assert.Equal(expectedRows, readings + quarantined);
+        Assert.Equal(readings, sink.Stored.SelectMany(s => s.Records).Select(r => r.IdempotencyKey).Distinct().Count());
+        _output.WriteLine($"{files.Length} files, {expectedRows:N0} rows: {readings:N0} readings, {quarantined:N0} quarantined");
+    }
+
+    private sealed class FakeSink : FakeSink<PosLine>;
+
+    private class FakeSink<T> : IRecordSink<T>
+    {
+        public List<FileRead<T>> Stored { get; } = [];
 
         public bool Fail { get; set; }
 
-        public void Store(PosFileRead read)
+        public void Store(FileRead<T> read)
         {
             if (Fail) throw new InvalidOperationException("disk full");
             Stored.Add(read);

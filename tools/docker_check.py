@@ -11,9 +11,16 @@ import time
 from pathlib import Path
 
 root = Path(sys.argv[1])
-pos = root / "data/out/feeds/2026-11-23/STORE-001/pos"
-expected_files = len(list(pos.glob("*.csv")))
-expected_rows = sum(f.read_bytes().count(b"\n") - 1 for f in pos.glob("*.csv"))  # not using the parser
+day = root / "data/out/feeds/2026-11-23/STORE-001"
+# feed name -> (folder, ledger, records file, quarantine file) inside the state volume
+FEEDS = {
+    "POS": (day / "pos", "pos-ledger.jsonl", "pos-lines.jsonl", "pos-quarantine.jsonl"),
+    "Cooler": (day / "sensors", "cooler-ledger.jsonl", "cooler-readings.jsonl", "cooler-quarantine.jsonl"),
+}
+# Counted on the host without the agent's parser: files, and newline-terminated rows minus headers.
+expected = {name: (len(list(folder.glob("*.csv"))),
+                   sum(f.read_bytes().count(b"\n") - 1 for f in folder.glob("*.csv")))
+            for name, (folder, *_) in FEEDS.items()}
 results = []
 
 
@@ -33,17 +40,24 @@ def check(name, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'}  {name}{'  (' + detail + ')' if detail else ''}")
 
 
+def lines_in(file):
+    return int(inside(f"wc -l < /var/lib/storebridge/{file} 2>/dev/null || echo 0").stdout.strip() or 0)
+
+
 def state():
-    ledger = inside("cat /var/lib/storebridge/pos-ledger.jsonl 2>/dev/null").stdout.splitlines()
-    lines = int(inside("wc -l < /var/lib/storebridge/pos-lines.jsonl 2>/dev/null || echo 0").stdout.strip() or 0)
-    quarantine = int(inside("wc -l < /var/lib/storebridge/pos-quarantine.jsonl 2>/dev/null || echo 0").stdout.strip() or 0)
-    return [json.loads(l)["Outcome"] for l in ledger], lines, quarantine
+    """Per feed: ledger outcomes, records stored, rows quarantined."""
+    out = {}
+    for name, (_, ledger, records, quarantine) in FEEDS.items():
+        entries = inside(f"cat /var/lib/storebridge/{ledger} 2>/dev/null").stdout.splitlines()
+        out[name] = ([json.loads(l)["Outcome"] for l in entries], lines_in(records), lines_in(quarantine))
+    return out
 
 
-def wait_for_ledger(n, timeout=180):
+def wait_until_all_read(timeout=180):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if len(state()[0]) >= n:
+        s = state()
+        if all(len(s[name][0]) >= expected[name][0] for name in FEEDS):
             return time.time()
         time.sleep(5)
     return None
@@ -53,12 +67,17 @@ sh("docker", "compose", "down", "-v", check=True)
 sh("docker", "compose", "build", check=True)
 started = time.time()
 sh("docker", "compose", "up", "-d", check=True)
-done = wait_for_ledger(expected_files)
-check("all files read", done is not None, f"{expected_files} expected, {round(done - started) if done else '-'} s after start")
+done = wait_until_all_read()
+check("all files read", done is not None,
+      f"{sum(f for f, _ in expected.values())} expected, {round(done - started) if done else '-'} s after start")
 
-outcomes, lines, quarantine = state()
-check("every file processed", outcomes.count("Processed") == expected_files, f"{len(outcomes)} ledger entries")
-check("every row accounted for", lines + quarantine == expected_rows, f"{lines:,} lines + {quarantine} quarantined = {expected_rows:,} rows")
+first = state()
+for name in FEEDS:
+    outcomes, records, quarantined = first[name]
+    files, rows = expected[name]
+    check(f"{name}: every file processed", outcomes.count("Processed") == files, f"{len(outcomes)} ledger entries")
+    check(f"{name}: every row accounted for", records + quarantined == rows,
+          f"{records:,} stored + {quarantined} quarantined = {rows:,} rows")
 check("runs as non-root", inside("id -u").stdout.strip() != "0", "uid " + inside("id -u").stdout.strip())
 check("no capabilities", "0000000000000000" in inside("grep CapEff /proc/1/status").stdout)
 # `test -w` asks "could I write here?" without writing, so a failure leaves nothing behind.
@@ -71,7 +90,7 @@ leak = inside("ls /truth 2>&1; find / -name 'incidents*' -not -path '/proc/*' 2>
 check("answer key not reachable", "incidents" not in leak and "No such file" in leak)
 check("no ports published", sh("docker", "compose", "port", "edge-agent", "80").stdout.strip() == "")
 mem = sh("docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", "storebridge-edge-agent-1").stdout.strip()
-print(f"      memory after reading the store-day: {mem}")
+print(f"      machine type {inside('uname -m').stdout.strip()}; memory after reading the day: {mem}")
 
 sh("docker", "compose", "stop", check=True)
 code = sh("docker", "inspect", "--format", "{{.State.ExitCode}}", "storebridge-edge-agent-1").stdout.strip()
@@ -79,8 +98,8 @@ check("docker stop exits cleanly", code == "0", f"exit code {code}")
 
 sh("docker", "compose", "start", check=True)
 time.sleep(75)  # two 30 s ticks: a restarted agent would have re-read everything by now
-after = state()
-check("restart reads nothing again", after == (outcomes, lines, quarantine), f"ledger {len(after[0])}, lines {after[1]:,}")
+check("restart reads nothing again", state() == first,
+      ", ".join(f"{n} {len(first[n][0])} files" for n in FEEDS))
 errors = [l for l in sh("docker", "compose", "logs", "edge-agent").stdout.splitlines() if "fail" in l.lower() or "error" in l.lower()]
 check("no errors in the log", not errors, f"{len(errors)} lines")
 

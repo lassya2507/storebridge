@@ -2,12 +2,52 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** a small CI workflow (GitHub Actions: build and both test suites on every push).
-Then, in order: **3d** cooler-sensor CSV parser through the same file-drop connector (item 5's
-cooler rule needs it); **3e** scheduling API in the simulator (paging, 429s, expiring tokens) and a
-REST connector with retries; **item 4** SQLite outbox + Kafka, where the ledger and store share one
-transaction, quarantine keys get a uniqueness rule, and a kill-mid-send test checks the `fsync`
-durability no unit test can see; items 5 → 7. Re-plan now that 3c is done.
+**Next step:** **3e** scheduling API in the simulator (paging, 429s, expiring tokens) and a REST
+connector with retries, as a third `IConnector`. Then **item 4** SQLite outbox + Kafka, where the
+ledgers and stores share one transaction, quarantine keys get a uniqueness rule, and a
+kill-mid-send test checks the `fsync` durability no unit test can see; items 5 → 7.
+
+---
+
+## Thu Nov 26, 2026 — CI, and item 3d: cooler sensors through the same connector
+
+### Built
+
+- `.github/workflows/ci.yml`: on every push, Python tests, a simulated store-day, `dotnet test`, a
+  vulnerable-package gate, and the container checks on a GitHub machine. `requirements-dev.txt`.
+- `src/EdgeAgent/Csv/CsvFile.cs`: the CSV handling all parsers share. `FileDropConnector<T>`,
+  `JsonLinesSink<T>`, `IConnector`: the file-drop code is no longer POS-specific.
+- `src/EdgeAgent/Sensors/`: `SensorReading`, `SensorColumnMap`, `SensorCsvParser`. ADR 008.
+- Store ID, time zone and state folder are agent settings (`EdgeAgent:*`); each feed
+  (`EdgeAgent:PosDrop`, `EdgeAgent:CoolerDrop`) has its folder and can be switched off. The Worker
+  polls every connector; one failing never stops the others.
+- Tests 81 → 103.
+
+### Numbers measured (and how)
+
+- First CI run (`gh run view 45900413266`): green in 3 min; 25 Python, 80 .NET passed + 1 skipped
+  (the raw UCI file is not in git), no vulnerable packages, 13/13 container checks.
+- `dotnet test`: 103 passed. `python3 -I tools/mutate.py "$PWD"`: **64 injected bugs, 64 caught**.
+- `python3 -I tools/run_agent.py "$PWD"`: POS 29 files / 9,214 lines; cooler 2 files / 2,880
+  readings; 0 quarantined; exit 0; a restart read nothing.
+- `python3 -I tools/docker_check.py "$PWD"`: **15/15**, all 31 files ~62 s after start, 99 MiB.
+- The faulted cooler's peak, 17.01 °C, arrived as an ordinary reading (checked from the host
+  against the answer key; the agent cannot see it).
+
+### Learned
+
+- What made file drops safe was about files, not tills, so it is shared; what "bad" means is about
+  the data, so it stays per feed. For sensors, an extreme value is the news.
+- `DateTimeOffset` equality compares instants, so a "converted to UTC" test must check the offset.
+
+### Broke, and how I fixed it
+
+1. **macOS `sed` ignored `\b`**, so a rename silently did nothing; a `grep` afterwards caught it.
+2. **The source held an invisible byte-order-mark character**, so a mutation pattern did not match;
+   the script stopped instead of skipping it. Now written as `'﻿'`.
+3. **The UTC-conversion test passed without conversion** (mutation X7 survived it). Now also
+   asserts the offset is zero.
+4. **The Docker daemon had stopped** by the time of the container check; restarted Docker Desktop.
 
 ---
 

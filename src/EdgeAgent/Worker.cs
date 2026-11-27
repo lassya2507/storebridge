@@ -1,11 +1,10 @@
-using EdgeAgent.FileDrop;
 using Microsoft.Extensions.Options;
 
 namespace EdgeAgent;
 
 /// <summary>
-/// The agent's long-running loop: on every tick it checks the POS drop folder, then logs a
-/// heartbeat. Later items add more connectors and the outbox drain inside this same host.
+/// The agent's long-running loop: on every tick it polls each connector (POS exports, cooler
+/// sensors), then logs a heartbeat. Later items add the outbox drain inside this same host.
 /// Python equivalent: a `while True:` daemon run under systemd, except the host hands us a
 /// cancellation token so shutdown is orderly rather than a kill.
 /// </summary>
@@ -14,18 +13,20 @@ public sealed class Worker : BackgroundService
     private readonly ILogger<Worker> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly TimeSpan _heartbeatInterval;
-    private readonly PosFileDropConnector _posDrop;
+    private readonly IReadOnlyList<IConnector> _connectors;
 
+    /// <param name="connectors">Every registered connector; the container passes them all.</param>
     public Worker(
         ILogger<Worker> logger, IOptions<EdgeAgentOptions> options, TimeProvider timeProvider,
-        PosFileDropConnector posDrop)
+        IEnumerable<IConnector> connectors)
     {
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(connectors);
 
         _logger = logger;
         _timeProvider = timeProvider;
         _heartbeatInterval = TimeSpan.FromSeconds(options.Value.HeartbeatSeconds);
-        _posDrop = posDrop ?? throw new ArgumentNullException(nameof(posDrop));
+        _connectors = [.. connectors];
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -39,8 +40,8 @@ public sealed class Worker : BackgroundService
         // rather than "the agent is about to try". Tests rely on that ordering as a barrier
         // before they drive the clock.
         _logger.LogInformation(
-            "EdgeAgent started. Heartbeat every {HeartbeatSeconds}s.",
-            _heartbeatInterval.TotalSeconds);
+            "EdgeAgent started. Heartbeat every {HeartbeatSeconds}s. Connectors: {Connectors}.",
+            _heartbeatInterval.TotalSeconds, string.Join(", ", _connectors.Select(c => c.Name)));
 
         try
         {
@@ -49,7 +50,7 @@ public sealed class Worker : BackgroundService
                 sequence++;
                 // Before the heartbeat line, so "heartbeat N" also means "poll N has finished".
                 // A file in progress is finished before shutdown is noticed: never stop mid-file.
-                PollPosDrop();
+                PollAll();
                 _logger.LogInformation(
                     "EdgeAgent heartbeat {Sequence} at {Timestamp:O}",
                     sequence,
@@ -67,17 +68,21 @@ public sealed class Worker : BackgroundService
 
     /// <summary>
     /// A failed poll (folder unreachable, disk full) is logged and retried on the next tick. It
-    /// never stops the agent: the ledger was not updated, so nothing is lost by trying again.
+    /// never stops the agent or the other connectors: the ledger was not updated, so nothing is
+    /// lost by trying again.
     /// </summary>
-    private void PollPosDrop()
+    private void PollAll()
     {
-        try
+        foreach (var connector in _connectors)
         {
-            _posDrop.Poll();
-        }
-        catch (Exception e)
-        {
-            _logger.LogError(e, "POS drop: poll failed ({Error}); trying again next tick", e.GetType().Name);
+            try
+            {
+                connector.Poll();
+            }
+            catch (Exception e)
+            {
+                _logger.LogError(e, "{Name} drop: poll failed ({Error}); trying again next tick", connector.Name, e.GetType().Name);
+            }
         }
     }
 }

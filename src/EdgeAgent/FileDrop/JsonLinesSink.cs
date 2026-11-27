@@ -1,5 +1,4 @@
 using System.Text.Json;
-using EdgeAgent.Pos;
 
 namespace EdgeAgent.FileDrop;
 
@@ -8,43 +7,41 @@ namespace EdgeAgent.FileDrop;
 /// files in the agent's state folder and forces them to disk. Nothing leaves the store PC yet.
 /// </summary>
 /// <remarks>
-/// A log, not a database. A re-read file's lines and bad rows are appended again; their keys are
+/// A log, not a database. A re-read file's records and bad rows are appended again; their keys are
 /// what let the outbox keep one copy of each. Quarantine entries and resolutions are both events,
 /// so the open problems are the quarantine entries with no later resolution for the same file,
 /// row and reason.
 /// </remarks>
-public sealed class JsonLinesPosSink : IPosSink, IDisposable
+public sealed class JsonLinesSink<T> : IRecordSink<T>, IDisposable
 {
-    public const string LinesFile = "pos-lines.jsonl";
-    public const string QuarantineFile = "pos-quarantine.jsonl";
-
-    private readonly FileStream _lines;
+    private readonly FileStream _records;
     private readonly FileStream _quarantine;
 
-    public JsonLinesPosSink(string stateFolder)
+    /// <param name="recordsFile">e.g. <c>pos-lines.jsonl</c>; the quarantine file is named alongside.</param>
+    public JsonLinesSink(string stateFolder, string recordsFile, string quarantineFile)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(stateFolder);
         Directory.CreateDirectory(stateFolder);
-        _lines = OpenForAppend(Path.Combine(stateFolder, LinesFile));
+        _records = OpenForAppend(Path.Combine(stateFolder, recordsFile));
         try
         {
-            _quarantine = OpenForAppend(Path.Combine(stateFolder, QuarantineFile));
+            _quarantine = OpenForAppend(Path.Combine(stateFolder, quarantineFile));
         }
         catch
         {
-            _lines.Dispose();
+            _records.Dispose();
             throw;
         }
     }
 
-    public void Store(PosFileRead read)
+    public void Store(FileRead<T> read)
     {
         ArgumentNullException.ThrowIfNull(read);
         var source = Path.GetFileName(read.SourcePath);
 
-        foreach (var line in read.Lines)
+        foreach (var record in read.Records)
         {
-            Append(_lines, line);
+            Append(_records, record);
         }
         foreach (var row in read.Quarantined)
         {
@@ -53,17 +50,17 @@ public sealed class JsonLinesPosSink : IPosSink, IDisposable
         if (read.ResolvedCutOffRow is { } resolved)
         {
             Append(_quarantine, new QuarantineEvent(
-                "resolved", source, resolved, PosFileDropConnector.UnterminatedReason, Key: null, Content: null));
+                "resolved", source, resolved, FileDropConnector.UnterminatedReason, Key: null, Content: null));
         }
 
         // Durable before returning: the connector marks the file done straight after this.
-        _lines.Flush(flushToDisk: true);
+        _records.Flush(flushToDisk: true);
         _quarantine.Flush(flushToDisk: true);
     }
 
     public void Dispose()
     {
-        _lines.Dispose();
+        _records.Dispose();
         _quarantine.Dispose();
     }
 
@@ -71,12 +68,12 @@ public sealed class JsonLinesPosSink : IPosSink, IDisposable
     private static FileStream OpenForAppend(string path) =>
         new(path, FileMode.Append, FileAccess.Write, FileShare.Read);
 
-    private static void Append<T>(FileStream stream, T value)
+    private static void Append<TValue>(FileStream stream, TValue value)
     {
         stream.Write(JsonSerializer.SerializeToUtf8Bytes(value));
         stream.WriteByte((byte)'\n');
     }
-
-    /// <param name="Event">"quarantined", or "resolved" when a re-read found a cut-off row complete.</param>
-    internal sealed record QuarantineEvent(string Event, string Source, int Row, string Reason, string? Key, string? Content);
 }
+
+/// <param name="Event">"quarantined", or "resolved" when a re-read found a cut-off row complete.</param>
+internal sealed record QuarantineEvent(string Event, string Source, int Row, string Reason, string? Key, string? Content);

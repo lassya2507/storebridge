@@ -1,7 +1,7 @@
 """Break the code on purpose, one bug at a time, and check a test catches each.
 
 Usage (from the repo root):  python3 -I tools/mutate.py "$PWD" [target ...]
-Targets: scanner, ledger, connector, quarantine-key, sink, options, worker (default: all).
+Targets: scanner, ledger, connector, csv, sink, options, worker, sensor-parser (default: all).
 Each mutation is applied to the original source, the tests for that class are run, and the
 original file is always restored, even if the script is interrupted. A pattern that no longer
 matches stops the run: update it rather than let a mutation go untested.
@@ -52,10 +52,10 @@ TARGETS = {
         "L9 torn write not counted": ("end < bytes.Length ? 1 : 0", "0"),
     }),
     # A mutation is one (old, new) pair, or a list of pairs applied together.
-    "connector": ("src/EdgeAgent/FileDrop/PosFileDropConnector.cs", "PosFileDropConnectorTests", {
+    "connector": ("src/EdgeAgent/FileDrop/FileDropConnector.cs", "FileDropConnectorTests", {
         "C1 a storage failure is swallowed": (
-            "_sink.Store(new PosFileRead(file.Path, result.Lines, quarantined, resolved));",
-            "try { _sink.Store(new PosFileRead(file.Path, result.Lines, quarantined, resolved)); } catch (InvalidOperationException) { }"),
+            "_sink.Store(new FileRead<T>(file.Path, result.Records, quarantined, resolved));",
+            "try { _sink.Store(new FileRead<T>(file.Path, result.Records, quarantined, resolved)); } catch (InvalidOperationException) { }"),
         "C2 no cheap ledger check": (
             "if (file.Readiness == Readiness.NotReady || _ledger.IsKnown(file))",
             "if (file.Readiness == Readiness.NotReady)"),
@@ -70,13 +70,13 @@ TARGETS = {
             "new MemoryStream(bytes, 0, parseLength, writable: false)",
             "new MemoryStream(bytes, 0, bytes.Length, writable: false)"),
         "C6 rejected file treated as processed": (
-            "if (result.FileRejected)", "if (result.FileRejected && result.Lines.Count > 0)"),
+            "if (result.FileRejected)", "if (result.FileRejected && result.Records.Count > 0)"),
         "C7 refused link not recorded, so re-reported every pass": (
             'Readiness.Refused => Entry(file, null, FileOutcome.Refused, "a link, or a file the agent may not open; not opened")',
             "Readiness.Refused => null"),
         "C8 cut-off last row silently dropped": (
             "quarantined = [.. result.Quarantined,\n"
-            "                PosCsvParser.Quarantine(_storeId, Path.GetFileName(file.Path), row, tail, UnterminatedReason)];",
+            "                CsvFile.Quarantine(_storeId, Path.GetFileName(file.Path), row, tail, UnterminatedReason)];",
             "quarantined = result.Quarantined; _ = (row, tail);"),
         "R1 no check that it is the same file, grown": (
             "var grown = bytes.Length >= earlier.PrefixLength\n"
@@ -86,8 +86,8 @@ TARGETS = {
         "R3 cut-off point not recorded in the ledger": (
             "with { CutOff = cutOff }", "with { CutOff = cutOff is null ? null : null }"),
         "R4 resolution never passed to the store": (
-            "_sink.Store(new PosFileRead(file.Path, result.Lines, quarantined, resolved));",
-            "_sink.Store(new PosFileRead(file.Path, result.Lines, quarantined, null));"),
+            "_sink.Store(new FileRead<T>(file.Path, result.Records, quarantined, resolved));",
+            "_sink.Store(new FileRead<T>(file.Path, result.Records, quarantined, null));"),
         "R5 prefix compared one byte short": (
             "Sha256Hex(bytes.AsSpan(0, (int)earlier.PrefixLength))",
             "Sha256Hex(bytes.AsSpan(0, (int)earlier.PrefixLength - 1))"),
@@ -97,7 +97,13 @@ TARGETS = {
             "return grown && completeRows >= earlier.Row ? earlier.Row : null;",
             "return grown ? earlier.Row : null;"),
     }),
-    "quarantine-key": ("src/EdgeAgent/Pos/PosCsvParser.cs", "PosCsvParserTests", {
+    "csv": ("src/EdgeAgent/Csv/CsvFile.cs", "PosCsvParserTests", {
+        "K1 byte-order mark kept in the first column name": ("header[0] = header[0].TrimStart('\\uFEFF');", "_ = header;"),
+        "K2 lenient UTF-8": ("new(false, throwOnInvalidBytes: true)", "new(false, throwOnInvalidBytes: false)"),
+        "K3 a column may appear twice": ("if (!position.TryAdd(header[i], i))", "if (!position.TryAdd(header[i], i) && i < 0)"),
+        "K4 a bad row silently dropped": (
+            "quarantined.Add(Quarantine(storeId, sourceFile, row, ToCsv(fields), reason ?? \"row rejected\"));",
+            "_ = reason;"),
         "P1 quarantine key ignores the row": (
             "storeId, sourceFile, row.ToString(CultureInfo.InvariantCulture), content, reason)",
             "storeId, sourceFile, content, reason)"),
@@ -105,13 +111,15 @@ TARGETS = {
             "storeId, sourceFile, row.ToString(CultureInfo.InvariantCulture), content, reason)",
             "storeId, row.ToString(CultureInfo.InvariantCulture), content, reason)"),
     }),
-    "sink": ("src/EdgeAgent/FileDrop/JsonLinesPosSink.cs", "JsonLinesPosSinkTests", {
+    "sink": ("src/EdgeAgent/FileDrop/JsonLinesSink.cs", "JsonLinesSinkTests", {
         "S1 resolution never written": (
             "if (read.ResolvedCutOffRow is { } resolved)", "if (read.ResolvedCutOffRow is { } resolved && resolved < 0)"),
         "S2 quarantine key not written": ("row.Row, row.Reason, row.Key, row.Content", "row.Row, row.Reason, null, row.Content"),
         "S3 a restart overwrites the files": ("FileMode.Append", "FileMode.Create"),
     }),
-    "options": ("src/EdgeAgent/FileDrop/PosDropOptions.cs", "PosDropOptionsTests", {
+    "options": ("src/EdgeAgent/FileDrop/FileDropSetup.cs", "FileDropSetupTests", {
+        "O4 a switched-off feed is still registered": (
+            'if (!configuration.GetSection(section).GetValue("Enabled", true))', "if (section.Length < 0)"),
         "O1 time zone not checked": (
             "TimeZoneInfo.TryFindSystemTimeZoneById(o.StoreTimeZone, out _)", "o.StoreTimeZone.Length >= 0"),
         "O2 wait order not checked": (
@@ -120,7 +128,26 @@ TARGETS = {
     }),
     "worker": ("src/EdgeAgent/Worker.cs", "WorkerTests", {
         "W1 a failed poll stops the agent": ("catch (Exception e)", "catch (Exception e) when (e is OperationCanceledException)"),
-        "W2 the worker never polls": ("                PollPosDrop();\n", ""),
+        "W2 the worker never polls": ("                PollAll();\n", ""),
+        "W3 one failing connector stops the rest": (
+            "connector.Name, e.GetType().Name);\n            }",
+            "connector.Name, e.GetType().Name);\n                break;\n            }"),
+    }),
+    "sensor-parser": ("src/EdgeAgent/Sensors/SensorCsvParser.cs", "SensorCsvParserTests", {
+        "X1 another store's reading accepted": ("if (store != storeId) return", "if (store != storeId && store.Length < 0) return"),
+        "X2 a time without a zone accepted": (
+            "\"yyyy-MM-dd'T'HH:mm:ss'Z'\", ", "\"yyyy-MM-dd'T'HH:mm:ss\", \"yyyy-MM-dd'T'HH:mm:ss'Z'\", "),
+        "X3 a conflicting value accepted": ("&& first.Value != value)", "&& first.Value != value && row < 0)"),
+        "X4 key ignores the value": (
+            "CsvFile.Sha256Hex(moment + CsvFile.LengthPrefixed(CsvFile.Canonical(value)))", "CsvFile.Sha256Hex(moment)"),
+        "X5 key and conflict check ignore the time": (
+            'CsvFile.LengthPrefixed(storeId, asset, metric, at.ToString("O", CultureInfo.InvariantCulture))',
+            "CsvFile.LengthPrefixed(storeId, asset, metric)"),
+        "X6 extreme values quarantined": (
+            "is not a number\";\n",
+            "is not a number\";\n        if (value > 15m || value < -10m) return \"out of range\";\n"),
+        "X7 offset not converted to UTC": ("at = at.ToUniversalTime();", "at = at.ToOffset(at.Offset);"),
+        "X8 blank asset accepted": ("if (string.IsNullOrWhiteSpace(asset)) return", "if (asset.Length < 0) return"),
     }),
 }
 
