@@ -58,7 +58,6 @@ cooler's peak, 17.01 °C, came through as an ordinary reading.
 **Easier:** a new CSV feed is a parser and a few lines of setup. A store without sensors sets
 `EdgeAgent:CoolerDrop:Enabled=false`.
 
-**Harder:** a sensor file that grows all day (one row a minute) is re-read whole on each change;
-the keys make that harmless but wasteful. Reading only the new bytes of a grown file, or MQTT
-(Should tier), fixes it. No public cooler telemetry was found, so these rules come from the data's
-shape, not a real export.
+**Harder:** a sensor file that grows all day (one row a minute) was stored whole on each change;
+ADR 009 now stores only its new rows. No public cooler telemetry was found, so these rules come
+from the data's shape, not a real export.

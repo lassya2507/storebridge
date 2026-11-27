@@ -1,3 +1,5 @@
+using EdgeAgent.Csv;
+
 namespace EdgeAgent.Pos;
 
 /// <summary>
@@ -18,7 +20,7 @@ public sealed record PosLine(
     string? CustomerId,
     string? Country,
     string SourceFile,
-    int SourceRow)
+    int SourceRow) : IFileRecord
 {
     /// <summary>A cancellation reverses a whole invoice; the export marks it with a leading C.</summary>
     public bool IsCancellation => Invoice.StartsWith('C');

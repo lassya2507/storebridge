@@ -1,5 +1,7 @@
 using System.ComponentModel.DataAnnotations;
+using EdgeAgent.Csv;
 using EdgeAgent.Pos;
+using EdgeAgent.Scheduling;
 using EdgeAgent.Sensors;
 using Microsoft.Extensions.Options;
 
@@ -88,6 +90,7 @@ public static class FileDropSetup
         AddFileDrop<CoolerDropOptions, SensorReading>(services, configuration, CoolerDropOptions.SectionName, "Cooler",
             CoolerLedgerFile, CoolerReadingsFile, CoolerQuarantineFile,
             (o, agent) => (csv, file) => SensorCsvParser.Parse(csv, o.Columns, agent.StoreId, file));
+        SchedulingSetup.AddSchedulingApi(services, configuration);
         return services;
     }
 
@@ -96,6 +99,7 @@ public static class FileDropSetup
         string ledgerFile, string recordsFile, string quarantineFile,
         Func<TOptions, EdgeAgentOptions, FileParser<T>> parser)
         where TOptions : FileDropOptions // `where`: TOptions must be a FileDropOptions.
+        where T : IFileRecord
     {
         if (!configuration.GetSection(section).GetValue("Enabled", true))
         {

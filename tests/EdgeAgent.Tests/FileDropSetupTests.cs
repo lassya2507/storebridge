@@ -48,7 +48,7 @@ public sealed class FileDropSetupTests : IDisposable
         var connectors = services.GetServices<IConnector>().ToList();
 
         Assert.Equal(["POS", "Cooler"], connectors.Select(c => c.Name));
-        Assert.All(connectors, c => Assert.Empty(c.Poll())); // empty folders: nothing to record yet
+        Assert.All(connectors, c => Assert.True(c.PollAsync(CancellationToken.None).IsCompletedSuccessfully));
     }
 
     [Fact]

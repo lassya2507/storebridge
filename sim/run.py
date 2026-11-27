@@ -7,6 +7,8 @@ Writes two separate trees, and the separation is deliberate:
 
     data/out/feeds/<date>/<store>/pos/*.csv       the edge agent reads these
     data/out/feeds/<date>/<store>/sensors/*.csv   the edge agent reads these
+    data/out/systems/<date>/<store>/shifts.json   the scheduling API serves this; the agent
+                                                  reaches it only through that API
     data/out/truth/<date>/incidents.json          only the evaluation reads this
     data/out/truth/<date>/manifest.json           run metadata, for people and the evaluation
 
@@ -37,6 +39,7 @@ from sim.incidents import (
     Incident,
     write_truth_file,
 )
+from sim.schedule import build_shifts, write_shifts
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PROFILE_DIR = REPO_ROOT / "sim" / "profiles"
@@ -508,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Day to simulate, YYYY-MM-DD.")
     parser.add_argument("--stores", type=int, default=1, help="Number of stores.")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "data" / "out",
-                        help="Output root. feeds/ and truth/ are created beneath it.")
+                        help="Output root. feeds/, systems/ and truth/ are created beneath it.")
     args = parser.parse_args(argv)
 
     feeds_root = args.out / "feeds" / args.date.isoformat()
@@ -520,6 +523,11 @@ def main(argv: list[str] | None = None) -> int:
         generate_store_day(args.seed, args.date, f"STORE-{n:03d}", feeds_root)
         for n in range(1, args.stores + 1)
     ]
+    systems_root = args.out / "systems" / args.date.isoformat()
+    for r in results:
+        shifts = build_shifts(stream(args.seed, f"{r['store_id']}:schedule"), args.date, r["store_id"])
+        write_shifts(systems_root / r["store_id"] / "shifts.json", args.date, r["store_id"], shifts)
+        r["shifts"] = len(shifts)
 
     all_incidents = [i for r in results for i in r["incidents"]]
     all_benign = [b for r in results for b in r["benign"]]
@@ -542,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
         "pos_files": sum(r["pos_files"] for r in results),
         "pos_rows": sum(r["pos_rows"] for r in results),
         "sensor_readings": sum(r["sensor_readings"] for r in results),
+        "shifts": sum(r["shifts"] for r in results),
         "fitted_from": [
             f"sim/profiles/{BASKET_PROFILE}",
             "sim/profiles/online_retail_ii.profile.json",
@@ -557,15 +566,17 @@ def main(argv: list[str] | None = None) -> int:
             "prices standing in for grocery prices.",
             "Cooler thermal model (baseline, cycling, defrost, fault ramp) is MODELLED, "
             "not fitted: no public supermarket cooler telemetry was found.",
+            "Staff rota, headcount and call-outs (sim/schedule.py): not measured.",
         ],
     }, indent=2) + "\n")
 
     print(f"seed={args.seed} date={args.date.isoformat()}")
     for r in results:
         print(f"  {r['store_id']}: {r['pos_files']} POS files, {r['pos_rows']} rows, "
-              f"{r['sensor_readings']} sensor readings")
+              f"{r['sensor_readings']} sensor readings, {r['shifts']} shifts")
     print(f"  incidents: {len(all_incidents)}  benign excursions: {len(all_benign)}")
     print(f"  feeds: {feeds_root}")
+    print(f"  systems: {systems_root}")
     print(f"  truth: {truth_root / 'incidents.json'}")
     return 0
 

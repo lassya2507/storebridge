@@ -2,10 +2,61 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** **3e** scheduling API in the simulator (paging, 429s, expiring tokens) and a REST
-connector with retries, as a third `IConnector`. Then **item 4** SQLite outbox + Kafka, where the
+**Next step:** **item 4** SQLite outbox + Kafka: the three connectors' sinks become one outbox,
 ledgers and stores share one transaction, quarantine keys get a uniqueness rule, and a
-kill-mid-send test checks the `fsync` durability no unit test can see; items 5 → 7.
+kill-mid-send test checks the `fsync` durability no unit test can see. Then items 5 → 7, and the
+demo in `docs/demo-plan.md`.
+
+---
+
+## Fri Nov 27, 2026 — grown files, and item 3e: the scheduling API and a REST connector
+
+### Built
+
+- Grown files store only their new rows: the ledger keeps a fingerprint of the part already stored
+  (`StoredPrefix`). ADR 009.
+- `sim/schedule.py` (a store's rota with call-outs) and `sim/scheduling_api.py`: a standard-library
+  REST API with expiring tokens, keyset paging, `updated_since`, 429s with `Retry-After`, injected
+  503s, and a re-read of its data when it changes. `sim.run` now writes `data/out/systems/`.
+- `src/EdgeAgent/Scheduling/`: `Shift` and `ShiftMapper`, `SchedulingTokens` and
+  `BearerTokenHandler`, `SchedulingConnector` (watermark, lookback, resumable cursor),
+  `SchedulingSetup` (Microsoft's resilience handler, https only, no redirects, size limit). ADR 010.
+- `IConnector.PollAsync`; the Worker no longer waits for a connector still busy. `Timestamps`
+  shared by every source. `compose.yaml` runs the API beside the agent; `.env.example`.
+- Tests: .NET 103 → 164, Python 25 → 62. `tools/mutate.py` also runs pytest targets.
+- `docs/demo-plan.md`: the dashboard, the "break it" panel, API docs and an evals page, for later.
+
+### Numbers measured (and how)
+
+- Grown cooler log, 60 passes (`A_sensor_log_that_grows_all_day_…`): **119** readings stored;
+  with the change undone for one run, **1,830**.
+- `SchedulingSetupTests`: a 429 with `Retry-After: 1` waited ≥ 0.9 s while retries were set 10 ms
+  apart, so `Retry-After` is honoured.
+- `python3 -I tools/run_agent.py "$PWD"` (01:49 EST): the API answered 401 ×1, 429 ×3, 503 ×3; the
+  agent stored 17 shifts, then exactly 1 new version after a call-out; 0 failed polls; POS 29
+  files / 9,214 lines and cooler 2 files / 2,880 readings as before.
+- `python3 -I tools/docker_check.py "$PWD"` (01:53 EST): **16/16**, 111 MiB, aarch64.
+- CI for the 3d commit (`gh run view 45950225648`): green, 102 .NET + 1 skipped, 15/15 container
+  checks on **x86_64**: the arm64/amd64 question is closed.
+- `python3 -I tools/mutate.py "$PWD" <target>`, every target run against its file's final code
+  (01:16–01:56 EST): **104 injected bugs, 104 caught**, the 7 mock-API ones through pytest.
+
+### Learned
+
+- What grew with the day was storing and sending, not reading; fingerprint the part already stored.
+- Ask an API only for what changed, with an overlap for late writes, and let keys absorb the
+  overlap. Keyset cursors survive edits; offsets do not.
+- One slow source must not stall the others (bulkhead).
+
+### Broke, and how it was fixed
+
+- A page limit plus the lookback could re-read the same overlap forever (a whole rota published
+  at one instant). Found by a test; fixed by saving the cursor and resuming there.
+- The real run: the agent aborted at startup, because the retry-settings overload throws when its
+  section is missing, and every test had supplied one. Fixed, with a test of the production shape.
+- The real run: POS and cooler read **0 files**, because the Worker waited for the API's retries
+  before polling the next connector. Fixed by not waiting for a busy connector.
+- The docs contained a literal invisible byte-order mark where the escape was meant; replaced.
 
 ---
 
@@ -44,7 +95,7 @@ kill-mid-send test checks the `fsync` durability no unit test can see; items 5 �
 
 1. **macOS `sed` ignored `\b`**, so a rename silently did nothing; a `grep` afterwards caught it.
 2. **The source held an invisible byte-order-mark character**, so a mutation pattern did not match;
-   the script stopped instead of skipping it. Now written as `'﻿'`.
+   the script stopped instead of skipping it. Now written as `'\uFEFF'`.
 3. **The UTC-conversion test passed without conversion** (mutation X7 survived it). Now also
    asserts the offset is zero.
 4. **The Docker daemon had stopped** by the time of the container check; restarted Docker Desktop.

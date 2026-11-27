@@ -1,3 +1,5 @@
+using EdgeAgent.Csv;
+
 namespace EdgeAgent.Sensors;
 
 /// <summary>
@@ -17,7 +19,7 @@ public sealed record SensorReading(
     decimal Value,
     DateTimeOffset OccurredAtUtc,
     string SourceFile,
-    int SourceRow);
+    int SourceRow) : IFileRecord;
 
 /// <summary>
 /// Which column of a sensor export holds each field. The defaults are the simulator's shape (long

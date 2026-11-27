@@ -186,6 +186,96 @@ public sealed class FileDropConnectorTests : IDisposable
         Assert.Equal(2, Assert.Single(reread.Quarantined).Row);
     }
 
+    private const string Row3 = "00132700003,6020,BREAD,1,2026-11-23 07:09:00,1.10,,United Kingdom";
+    private const string BadRow = "00132700009,4087,TOMATOES,two,2026-11-23 08:00:00,3.27,,United Kingdom";
+
+    [Fact]
+    public void A_grown_file_stores_its_new_rows_and_its_last_row_again_not_the_rest()
+    {
+        var path = Drop("pos_0730.csv", Csv(Row1, BadRow, Row2));
+        PollTwice();
+
+        File.AppendAllText(path, Row3 + "\n");
+        var entry = Assert.Single(PollTwice());
+
+        var grown = _sink.Stored[1];
+        Assert.Equal(new[] { 3, 4 }, grown.Records.Select(r => r.SourceRow)); // row 3 again, and the new row 4
+        Assert.Empty(grown.Quarantined); // the bad row 2 is not reported a second time
+        Assert.Equal(_sink.Stored[0].Records[^1].IdempotencyKey, grown.Records[0].IdempotencyKey); // same key: harmless
+        Assert.Equal("2 lines, 0 quarantined, 2 stored earlier", entry.Detail);
+    }
+
+    [Fact]
+    public void A_file_rewritten_under_the_same_name_is_read_in_full()
+    {
+        var path = Drop("pos_0730.csv", Csv(Row1, Row2));
+        PollTwice();
+
+        File.WriteAllText(path, Csv(Row2, Row1, Row3)); // longer, but it does not start with the old bytes
+        PollTwice();
+
+        Assert.Equal(3, _sink.Stored[1].Records.Count);
+    }
+
+    [Fact]
+    public void The_last_row_is_read_again_because_bytes_appended_after_it_can_finish_it()
+    {
+        // A quoted description spanning two lines; the till paused after the first one.
+        var path = Drop("pos_0730.csv", $"{Header}\n{Row1}\n00132700002,5012,\"MILK\n");
+        PollTwice();
+        var open = Assert.Single(_sink.Stored[0].Quarantined);
+        Assert.Equal((2, "malformed quoting"), (open.Row, open.Reason));
+
+        File.AppendAllText(path, "SEMI-SKIMMED\",1,2026-11-23 07:05:00,1.45,12345,United Kingdom\n");
+        PollTwice();
+
+        Assert.Equal("MILK\nSEMI-SKIMMED", Assert.Single(_sink.Stored[1].Records).Description);
+    }
+
+    [Fact]
+    public void A_file_that_grows_after_a_restart_still_stores_only_its_new_rows()
+    {
+        var path = Drop("pos_0730.csv", Csv(Row1, Row2));
+        PollTwice();
+        _ledger.Dispose();
+        _ledger = new FileLedger(LedgerPath);
+        _connector = NewConnector(_drop.FullName);
+
+        File.AppendAllText(path, Row3 + "\n");
+        PollTwice();
+
+        Assert.Equal(new[] { 2, 3 }, _sink.Stored[1].Records.Select(r => r.SourceRow));
+    }
+
+    /// <summary>
+    /// A cooler log that gains one reading between passes, as a live sensor export does. Storing
+    /// the whole file each time would store 1 + 2 + … + n readings: the square of the passes.
+    /// </summary>
+    [Fact]
+    public void A_sensor_log_that_grows_all_day_stores_each_reading_at_most_twice()
+    {
+        const int passes = 60;
+        var sink = new FakeSink<SensorReading>();
+        var connector = new FileDropConnector<SensorReading>(
+            "Cooler", new DropFolderScanner(_drop.FullName, "*.csv", 10_000_000, Settle, UnterminatedAfter, _time),
+            _ledger, sink, (csv, file) => SensorCsvParser.Parse(csv, new SensorColumnMap(), "STORE-001", file),
+            "STORE-001", _time, _logger);
+        var path = Drop("cooler_COOLER-01.csv", "timestamp,store_id,asset_id,metric,value\n");
+
+        for (var minute = 0; minute < passes; minute++)
+        {
+            File.AppendAllText(path, $"2026-11-23T08:{minute:00}:00Z,STORE-001,COOLER-01,air_temperature_c,3.{minute % 10}\n");
+            connector.Poll();
+            _time.Advance(Settle);
+            connector.Poll();
+        }
+
+        var stored = sink.Stored.SelectMany(s => s.Records).ToList();
+        Assert.Equal(passes, stored.Select(r => r.IdempotencyKey).Distinct().Count()); // every reading arrived
+        Assert.Equal(2 * passes - 1, stored.Count); // each new reading, and the one before it again
+        _output.WriteLine($"{passes} passes: {stored.Count} readings stored; whole-file reads would store {passes * (passes + 1) / 2}");
+    }
+
     [Fact]
     public void A_duplicate_file_under_a_new_name_is_recorded_but_not_read_again()
     {
@@ -323,17 +413,4 @@ public sealed class FileDropConnectorTests : IDisposable
     }
 
     private sealed class FakeSink : FakeSink<PosLine>;
-
-    private class FakeSink<T> : IRecordSink<T>
-    {
-        public List<FileRead<T>> Stored { get; } = [];
-
-        public bool Fail { get; set; }
-
-        public void Store(FileRead<T> read)
-        {
-            if (Fail) throw new InvalidOperationException("disk full");
-            Stored.Add(read);
-        }
-    }
 }

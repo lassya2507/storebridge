@@ -4,30 +4,6 @@ using EdgeAgent.Csv;
 
 namespace EdgeAgent.FileDrop;
 
-/// <summary>Everything one pass read from one file.</summary>
-/// <param name="ResolvedCutOffRow">
-/// A row that an earlier read of this same file quarantined as cut off, and that this read found
-/// complete. The store marks that quarantine entry resolved. Null when there is none.
-/// </param>
-public sealed record FileRead<T>(
-    string SourcePath,
-    IReadOnlyList<T> Records,
-    IReadOnlyList<QuarantinedRow> Quarantined,
-    int? ResolvedCutOffRow);
-
-/// <summary>
-/// Where a connector puts what it read. Item 4's SQLite outbox will implement this.
-/// Python equivalent: a <c>typing.Protocol</c> with one method.
-/// </summary>
-public interface IRecordSink<T>
-{
-    /// <summary>
-    /// Stores one read. Must be durable when it returns, because the file is marked done in the
-    /// ledger straight afterwards. Throws if it cannot store.
-    /// </summary>
-    void Store(FileRead<T> read);
-}
-
 /// <summary>Reads one file's bytes into records. The connector passes the file name for keys and logs.</summary>
 public delegate CsvParseResult<T> FileParser<T>(Stream csv, string sourceFile);
 
@@ -40,9 +16,10 @@ public delegate CsvParseResult<T> FileParser<T>(Stream csv, string sourceFile);
 /// Order matters. If the agent dies after storing but before the ledger entry, the file is read
 /// again on restart and the idempotency keys make the repeat harmless. The reverse order would
 /// mark a file done whose records were never stored. `T` is a type parameter: Python's
-/// <c>Generic[T]</c>, checked by the compiler.
+/// <c>Generic[T]</c>, checked by the compiler; `where` says it must be a record with a row number.
 /// </remarks>
 public sealed class FileDropConnector<T> : IConnector
+    where T : IFileRecord
 {
     public const string UnterminatedReason = FileDropConnector.UnterminatedReason;
 
@@ -72,6 +49,16 @@ public sealed class FileDropConnector<T> : IConnector
     }
 
     public string Name { get; }
+
+    /// <summary>
+    /// File reads are local and short, so a pass runs to the end once started: a file is never
+    /// left half stored because the agent was asked to stop.
+    /// </summary>
+    public Task PollAsync(CancellationToken cancellationToken)
+    {
+        Poll();
+        return Task.CompletedTask;
+    }
 
     /// <summary>One pass over the drop folder. Returns what was recorded in the ledger this pass.</summary>
     /// <exception cref="Exception">Whatever the sink throws; the file is not marked done.</exception>
@@ -151,27 +138,37 @@ public sealed class FileDropConnector<T> : IConnector
             return Entry(file, sha, FileOutcome.Rejected, result.RejectedReason);
         }
 
-        var quarantined = result.Quarantined;
         var completeRows = result.Records.Count + result.Quarantined.Count;
-        CutOffRow? cutOff = null;
+        var earlier = EarlierReadOfThisFile(file, bytes);
+
+        // A file that grew since an earlier pass (a sensor log gains a row a minute) has its old
+        // rows stored already. They are skipped, except the last one: bytes appended after it can
+        // still change it, for example a quoted field that had not closed yet. Its key makes
+        // storing it twice harmless. Python equivalent: a list comprehension with an `if`.
+        var from = earlier?.Stored?.Rows ?? 0;
+        IReadOnlyList<T> records = [.. result.Records.Where(r => r.SourceRow >= from)];
+        IReadOnlyList<QuarantinedRow> quarantined = [.. result.Quarantined.Where(q => q.Row >= from)];
+        var storedEarlier = completeRows - records.Count - quarantined.Count;
+
         if (unterminated)
         {
-            var row = completeRows + 1;
             // Lenient decoding on purpose: the cut can fall inside a multi-byte character, and this
             // text is only for people to read.
             var tail = Encoding.UTF8.GetString(bytes, parseLength, bytes.Length - parseLength);
-            quarantined = [.. result.Quarantined,
-                CsvFile.Quarantine(_storeId, Path.GetFileName(file.Path), row, tail, UnterminatedReason)];
-            cutOff = new CutOffRow(row, parseLength, Sha256Hex(bytes.AsSpan(0, parseLength)));
+            quarantined = [.. quarantined,
+                CsvFile.Quarantine(_storeId, Path.GetFileName(file.Path), completeRows + 1, tail, UnterminatedReason)];
         }
 
-        var resolved = ResolvedCutOff(file, bytes, completeRows);
-        _sink.Store(new FileRead<T>(file.Path, result.Records, quarantined, resolved));
+        int? resolved = earlier?.CutOffRow is { } cut && completeRows >= cut ? cut : null;
+        _sink.Store(new SourceRead<T>(file.Path, records, quarantined, resolved));
 
+        var stored = new StoredPrefix(parseLength, completeRows,
+            parseLength == bytes.Length ? sha : Sha256Hex(bytes.AsSpan(0, parseLength)));
         // `with` copies the record changing one field. Python equivalent: dataclasses.replace.
         var processed = Entry(file, sha, FileOutcome.Processed,
-            $"{result.Records.Count} lines, {quarantined.Count} quarantined"
-            + (resolved is null ? "" : $", row {resolved} no longer cut off")) with { CutOff = cutOff };
+            $"{records.Count} lines, {quarantined.Count} quarantined"
+            + (storedEarlier == 0 ? "" : $", {storedEarlier} stored earlier")
+            + (resolved is null ? "" : $", row {resolved} no longer cut off")) with { Stored = stored };
         // Row contents stay out of the logs; they are in the quarantine store.
         _logger.Log(quarantined.Count == 0 ? LogLevel.Information : LogLevel.Warning,
             "{Name} file {File}: {Detail}", Name, Path.GetFileName(file.Path), processed.Detail);
@@ -192,21 +189,16 @@ public sealed class FileDropConnector<T> : IConnector
     }
 
     /// <summary>
-    /// The row an earlier read of this file set aside as cut off, if this read has it complete.
-    /// Only when this file starts with exactly the bytes that came before the cut: a different
-    /// export reusing the same name must never resolve the old row.
+    /// The ledger entry of an earlier pass that processed this same file, if the file still starts
+    /// with exactly the bytes that pass stored: the same file, grown. A different export reusing
+    /// the name gets null, so it is read in full and never resolves the old file's cut row.
     /// </summary>
-    private int? ResolvedCutOff(ScannedFile file, byte[] bytes, int completeRows)
-    {
-        if (_ledger.LastFor(file.Path)?.CutOff is not { } earlier)
-        {
-            return null;
-        }
-
-        var grown = bytes.Length >= earlier.PrefixLength
-            && Sha256Hex(bytes.AsSpan(0, (int)earlier.PrefixLength)) == earlier.PrefixSha256;
-        return grown && completeRows >= earlier.Row ? earlier.Row : null;
-    }
+    private LedgerEntry? EarlierReadOfThisFile(ScannedFile file, byte[] bytes) =>
+        _ledger.LastFor(file.Path) is { Outcome: FileOutcome.Processed, Stored: { } stored } earlier
+        && bytes.Length >= stored.Length
+        && Sha256Hex(bytes.AsSpan(0, (int)stored.Length)) == stored.Sha256
+            ? earlier
+            : null;
 
     private static string Sha256Hex(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 

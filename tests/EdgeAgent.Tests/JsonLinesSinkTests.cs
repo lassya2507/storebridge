@@ -25,7 +25,7 @@ public sealed class JsonLinesSinkTests : IDisposable
     {
         using (var sink = new JsonLinesSink<PosLine>(_state.FullName, FileDropSetup.PosLinesFile, FileDropSetup.PosQuarantineFile))
         {
-            sink.Store(new FileRead<PosLine>("/drop/pos_0730.csv", [Line("A1"), Line("A2")], [Bad], ResolvedCutOffRow: null));
+            sink.Store(new SourceRead<PosLine>("/drop/pos_0730.csv", [Line("A1"), Line("A2")], [Bad], ResolvedCutOffRow: null));
         }
 
         var lines = Read(FileDropSetup.PosLinesFile);
@@ -44,7 +44,7 @@ public sealed class JsonLinesSinkTests : IDisposable
     {
         using (var sink = new JsonLinesSink<PosLine>(_state.FullName, FileDropSetup.PosLinesFile, FileDropSetup.PosQuarantineFile))
         {
-            sink.Store(new FileRead<PosLine>("/drop/pos_0730.csv", [Line("A1")], [], ResolvedCutOffRow: 2));
+            sink.Store(new SourceRead<PosLine>("/drop/pos_0730.csv", [Line("A1")], [], ResolvedCutOffRow: 2));
         }
 
         var e = JsonDocument.Parse(Assert.Single(Read(FileDropSetup.PosQuarantineFile))).RootElement;
@@ -59,7 +59,7 @@ public sealed class JsonLinesSinkTests : IDisposable
         for (var run = 1; run <= 2; run++)
         {
             using var sink = new JsonLinesSink<PosLine>(_state.FullName, FileDropSetup.PosLinesFile, FileDropSetup.PosQuarantineFile);
-            sink.Store(new FileRead<PosLine>("/drop/pos_0730.csv", [Line($"A{run}")], [], ResolvedCutOffRow: null));
+            sink.Store(new SourceRead<PosLine>("/drop/pos_0730.csv", [Line($"A{run}")], [], ResolvedCutOffRow: null));
         }
 
         Assert.Equal(2, Read(FileDropSetup.PosLinesFile).Length);

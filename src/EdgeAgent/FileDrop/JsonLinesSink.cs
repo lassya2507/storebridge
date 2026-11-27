@@ -34,10 +34,10 @@ public sealed class JsonLinesSink<T> : IRecordSink<T>, IDisposable
         }
     }
 
-    public void Store(FileRead<T> read)
+    public void Store(SourceRead<T> read)
     {
         ArgumentNullException.ThrowIfNull(read);
-        var source = Path.GetFileName(read.SourcePath);
+        var source = Path.GetFileName(read.Source);
 
         foreach (var record in read.Records)
         {

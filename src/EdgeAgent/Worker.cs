@@ -4,7 +4,7 @@ namespace EdgeAgent;
 
 /// <summary>
 /// The agent's long-running loop: on every tick it polls each connector (POS exports, cooler
-/// sensors), then logs a heartbeat. Later items add the outbox drain inside this same host.
+/// sensors, the scheduling API), then logs a heartbeat. Later items add the outbox drain inside this same host.
 /// Python equivalent: a `while True:` daemon run under systemd, except the host hands us a
 /// cancellation token so shutdown is orderly rather than a kill.
 /// </summary>
@@ -14,6 +14,7 @@ public sealed class Worker : BackgroundService
     private readonly TimeProvider _timeProvider;
     private readonly TimeSpan _heartbeatInterval;
     private readonly IReadOnlyList<IConnector> _connectors;
+    private readonly Dictionary<IConnector, Task> _running = [];
 
     /// <param name="connectors">Every registered connector; the container passes them all.</param>
     public Worker(
@@ -48,9 +49,9 @@ public sealed class Worker : BackgroundService
             while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
             {
                 sequence++;
-                // Before the heartbeat line, so "heartbeat N" also means "poll N has finished".
-                // A file in progress is finished before shutdown is noticed: never stop mid-file.
-                PollAll();
+                // File connectors finish within this call, so "heartbeat N" also means "file poll
+                // N has finished", and a file in progress is finished before shutdown is noticed.
+                StartPolls(stoppingToken);
                 _logger.LogInformation(
                     "EdgeAgent heartbeat {Sequence} at {Timestamp:O}",
                     sequence,
@@ -63,26 +64,50 @@ public sealed class Worker : BackgroundService
             // Swallowing it here is what makes shutdown exit 0 instead of faulting.
         }
 
+        try
+        {
+            // A poll still running (an API request) was cancelled with the token: let it finish
+            // cleanly, so nothing is half stored when the process exits.
+            await Task.WhenAll(_running.Values).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
         _logger.LogInformation("EdgeAgent stopping after {Sequence} heartbeat(s).", sequence);
     }
 
     /// <summary>
-    /// A failed poll (folder unreachable, disk full) is logged and retried on the next tick. It
-    /// never stops the agent or the other connectors: the ledger was not updated, so nothing is
-    /// lost by trying again.
+    /// Starts a poll of every connector that is not still busy from an earlier tick. A slow source
+    /// (an API backing off after 429s) is left to finish in the background while the others poll
+    /// on time: one slow source never holds up the rest. This is the bulkhead pattern.
     /// </summary>
-    private void PollAll()
+    private void StartPolls(CancellationToken stoppingToken)
     {
         foreach (var connector in _connectors)
         {
-            try
+            if (_running.TryGetValue(connector, out var busy) && !busy.IsCompleted)
             {
-                connector.Poll();
+                continue;
             }
-            catch (Exception e)
-            {
-                _logger.LogError(e, "{Name} drop: poll failed ({Error}); trying again next tick", connector.Name, e.GetType().Name);
-            }
+            _running[connector] = PollAsync(connector, stoppingToken);
+        }
+    }
+
+    /// <summary>
+    /// A failed poll (folder unreachable, API down, disk full) is logged and retried on a later
+    /// tick. Nothing was marked done, so nothing is lost by trying again. Stopping is not a
+    /// failure: a cancellation when the agent is asked to stop is passed on, not logged.
+    /// </summary>
+    private async Task PollAsync(IConnector connector, CancellationToken stoppingToken)
+    {
+        try
+        {
+            await connector.PollAsync(stoppingToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (!(e is OperationCanceledException && stoppingToken.IsCancellationRequested))
+        {
+            _logger.LogError(e, "{Name}: poll failed ({Error}); trying again next tick", connector.Name, e.GetType().Name);
         }
     }
 }

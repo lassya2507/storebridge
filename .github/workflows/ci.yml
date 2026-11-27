@@ -53,6 +53,6 @@ jobs:
           python-version: "3.14"
       - name: Generate a simulated store-day
         run: python -m sim.run --seed 1 --date 2026-11-23 --stores 1
-      # Builds the image for linux/amd64 (this machine's type) and runs the 13 container checks.
+      # Builds the image for linux/amd64 (this machine's type) and runs every check in tools/docker_check.py.
       - name: Container checks
         run: python3 -I tools/docker_check.py "$PWD"

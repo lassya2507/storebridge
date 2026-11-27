@@ -21,18 +21,20 @@ public enum FileOutcome
     Empty,
 }
 
-/// <summary>Where a read of an unterminated file stopped.</summary>
-/// <param name="Row">The unfinished last row, which was quarantined.</param>
-/// <param name="PrefixSha256">
-/// Fingerprint of the first <paramref name="PrefixLength"/> bytes, everything before that row. A
-/// later read that starts with the same bytes is the same file, grown, not a new export reusing
-/// the name.
+/// <summary>How far one read of a file got. Everything in that part was stored.</summary>
+/// <param name="Length">
+/// Bytes parsed: the whole file, or up to its last newline when the last row was cut off.
 /// </param>
-public sealed record CutOffRow(int Row, long PrefixLength, string PrefixSha256);
+/// <param name="Rows">Complete rows in those bytes, stored or quarantined.</param>
+/// <param name="Sha256">
+/// Fingerprint of those bytes. A later read that starts with the same bytes is the same file,
+/// grown, not a new export reusing the name.
+/// </param>
+public sealed record StoredPrefix(long Length, int Rows, string Sha256);
 
 /// <summary>One line of the ledger. Python equivalent: a frozen dataclass written with json.dumps.</summary>
 /// <param name="Sha256">The file's fingerprint; null when it was never opened (too large, refused, empty).</param>
-/// <param name="CutOff">Set when the file was read without a final newline; null otherwise.</param>
+/// <param name="Stored">How much of a processed file was read and stored; null for other outcomes.</param>
 public sealed record LedgerEntry(
     string Path,
     long SizeBytes,
@@ -41,13 +43,21 @@ public sealed record LedgerEntry(
     FileOutcome Outcome,
     string? Detail,
     DateTimeOffset RecordedAtUtc,
-    CutOffRow? CutOff = null)
+    StoredPrefix? Stored = null)
 {
     /// <summary>
     /// Processed and Duplicate are final. Every other outcome depends on configuration or
     /// permissions, which only change across a restart, so those files are tried again then.
     /// </summary>
+    [JsonIgnore]
     public bool IsFinal => Outcome is FileOutcome.Processed or FileOutcome.Duplicate;
+
+    /// <summary>
+    /// The row quarantined as cut off when the file was read without a final newline: the one
+    /// after the stored part. Null when nothing was cut off.
+    /// </summary>
+    [JsonIgnore]
+    public int? CutOffRow => Stored is { } s && s.Length < SizeBytes ? s.Rows + 1 : null;
 }
 
 /// <summary>

@@ -16,13 +16,6 @@ namespace EdgeAgent.Sensors;
 /// </remarks>
 public static class SensorCsvParser
 {
-    // A time must say which zone it is in: "Z" (UTC) or an offset such as +01:00.
-    private static readonly string[] TimestampFormats =
-    [
-        "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'",
-        "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz",
-    ];
-
     public static CsvParseResult<SensorReading> Parse(Stream csv, SensorColumnMap map, string storeId, string sourceFile)
     {
         ArgumentNullException.ThrowIfNull(map);
@@ -66,10 +59,8 @@ public static class SensorCsvParser
         if (string.IsNullOrWhiteSpace(asset)) return $"'{map.AssetId}' is blank";
         if (string.IsNullOrWhiteSpace(metric)) return $"'{map.Metric}' is blank";
 
-        if (!DateTimeOffset.TryParseExact(f[c.Timestamp], TimestampFormats, CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal, out var at))
+        if (!Timestamps.TryParseUtc(f[c.Timestamp], out var at))
             return $"'{map.Timestamp}' value '{f[c.Timestamp]}' is not a time with a zone (…Z or …+01:00)";
-        at = at.ToUniversalTime();
 
         // decimal rejects "NaN" and "Infinity", which a float parser would accept.
         if (!decimal.TryParse(f[c.Value], NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,

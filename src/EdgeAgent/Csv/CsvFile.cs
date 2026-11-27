@@ -15,6 +15,16 @@ namespace EdgeAgent.Csv;
 public sealed record QuarantinedRow(int Row, string Content, string Reason, string Key);
 
 /// <summary>
+/// A record read from one row of a file. Python equivalent: a <c>typing.Protocol</c> with a
+/// <c>source_row</c> attribute.
+/// </summary>
+public interface IFileRecord
+{
+    /// <summary>Data row in the source file (1 = first row after the header).</summary>
+    int SourceRow { get; }
+}
+
+/// <summary>
 /// The outcome of reading one file. Every data row ends up in exactly one of
 /// <see cref="Records"/> or <see cref="Quarantined"/>, unless the whole file is rejected.
 /// </summary>

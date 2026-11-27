@@ -1,7 +1,8 @@
 """Break the code on purpose, one bug at a time, and check a test catches each.
 
 Usage (from the repo root):  python3 -I tools/mutate.py "$PWD" [target ...]
-Targets: scanner, ledger, connector, csv, sink, options, worker, sensor-parser (default: all).
+Targets: scanner, ledger, connector, csv, sink, options, worker, sensor-parser, timestamps,
+shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all).
 Each mutation is applied to the original source, the tests for that class are run, and the
 original file is always restored, even if the script is interrupted. A pattern that no longer
 matches stops the run: update it rather than let a mutation go untested.
@@ -54,8 +55,8 @@ TARGETS = {
     # A mutation is one (old, new) pair, or a list of pairs applied together.
     "connector": ("src/EdgeAgent/FileDrop/FileDropConnector.cs", "FileDropConnectorTests", {
         "C1 a storage failure is swallowed": (
-            "_sink.Store(new FileRead<T>(file.Path, result.Records, quarantined, resolved));",
-            "try { _sink.Store(new FileRead<T>(file.Path, result.Records, quarantined, resolved)); } catch (InvalidOperationException) { }"),
+            "_sink.Store(new SourceRead<T>(file.Path, records, quarantined, resolved));",
+            "try { _sink.Store(new SourceRead<T>(file.Path, records, quarantined, resolved)); } catch (InvalidOperationException) { }"),
         "C2 no cheap ledger check": (
             "if (file.Readiness == Readiness.NotReady || _ledger.IsKnown(file))",
             "if (file.Readiness == Readiness.NotReady)"),
@@ -75,27 +76,31 @@ TARGETS = {
             'Readiness.Refused => Entry(file, null, FileOutcome.Refused, "a link, or a file the agent may not open; not opened")',
             "Readiness.Refused => null"),
         "C8 cut-off last row silently dropped": (
-            "quarantined = [.. result.Quarantined,\n"
-            "                CsvFile.Quarantine(_storeId, Path.GetFileName(file.Path), row, tail, UnterminatedReason)];",
-            "quarantined = result.Quarantined; _ = (row, tail);"),
+            "quarantined = [.. quarantined,\n"
+            "                CsvFile.Quarantine(_storeId, Path.GetFileName(file.Path), completeRows + 1, tail, UnterminatedReason)];",
+            "_ = tail;"),
         "R1 no check that it is the same file, grown": (
-            "var grown = bytes.Length >= earlier.PrefixLength\n"
-            "            && Sha256Hex(bytes.AsSpan(0, (int)earlier.PrefixLength)) == earlier.PrefixSha256;",
-            "var grown = true;"),
-        "R2 > instead of >= on complete rows": ("completeRows >= earlier.Row", "completeRows > earlier.Row"),
-        "R3 cut-off point not recorded in the ledger": (
-            "with { CutOff = cutOff }", "with { CutOff = cutOff is null ? null : null }"),
+            "\n        && Sha256Hex(bytes.AsSpan(0, (int)stored.Length)) == stored.Sha256", ""),
+        "R2 > instead of >= on complete rows": ("completeRows >= cut ? cut", "completeRows > cut ? cut"),
+        "R3 stored part not recorded in the ledger": (
+            "with { Stored = stored }", "with { Stored = stored.Rows < 0 ? stored : null }"),
         "R4 resolution never passed to the store": (
-            "_sink.Store(new FileRead<T>(file.Path, result.Records, quarantined, resolved));",
-            "_sink.Store(new FileRead<T>(file.Path, result.Records, quarantined, null));"),
+            "_sink.Store(new SourceRead<T>(file.Path, records, quarantined, resolved));",
+            "_sink.Store(new SourceRead<T>(file.Path, records, quarantined, null));"),
         "R5 prefix compared one byte short": (
-            "Sha256Hex(bytes.AsSpan(0, (int)earlier.PrefixLength))",
-            "Sha256Hex(bytes.AsSpan(0, (int)earlier.PrefixLength - 1))"),
+            "Sha256Hex(bytes.AsSpan(0, (int)stored.Length))",
+            "Sha256Hex(bytes.AsSpan(0, (int)stored.Length - 1))"),
         "R6 fingerprint taken over the whole file, not the part before the cut": (
-            "Sha256Hex(bytes.AsSpan(0, parseLength))", "Sha256Hex(bytes)"),
+            "parseLength == bytes.Length ? sha : Sha256Hex(bytes.AsSpan(0, parseLength))", "sha"),
         "R7 resolves even when the row is still cut off": (
-            "return grown && completeRows >= earlier.Row ? earlier.Row : null;",
-            "return grown ? earlier.Row : null;"),
+            "earlier?.CutOffRow is { } cut && completeRows >= cut ? cut : null",
+            "earlier?.CutOffRow"),
+        "G1 a grown file is stored in full again": ("var from = earlier?.Stored?.Rows ?? 0;", "var from = 0;"),
+        "G2 the last row read is not read again": [
+            ("r => r.SourceRow >= from", "r => r.SourceRow > from"),
+            ("q => q.Row >= from", "q => q.Row > from")],
+        "G3 rows counted from the wrong read": (
+            "var from = earlier?.Stored?.Rows ?? 0;", "var from = earlier is null ? 0 : completeRows;"),
     }),
     "csv": ("src/EdgeAgent/Csv/CsvFile.cs", "PosCsvParserTests", {
         "K1 byte-order mark kept in the first column name": ("header[0] = header[0].TrimStart('\\uFEFF');", "_ = header;"),
@@ -127,16 +132,19 @@ TARGETS = {
         "O3 drop folder not checked": ("Directory.Exists(o.DropFolder)", "o.DropFolder.Length >= 0"),
     }),
     "worker": ("src/EdgeAgent/Worker.cs", "WorkerTests", {
-        "W1 a failed poll stops the agent": ("catch (Exception e)", "catch (Exception e) when (e is OperationCanceledException)"),
-        "W2 the worker never polls": ("                PollAll();\n", ""),
-        "W3 one failing connector stops the rest": (
-            "connector.Name, e.GetType().Name);\n            }",
-            "connector.Name, e.GetType().Name);\n                break;\n            }"),
+        "W1 a failed poll stops the agent": (
+            "catch (Exception e) when (!(e is OperationCanceledException && stoppingToken.IsCancellationRequested))",
+            "catch (Exception e) when (e is OperationCanceledException)"),
+        "W2 the worker never polls": ("                StartPolls(stoppingToken);\n", ""),
+        "W3 a slow connector holds up the rest": (
+            "                StartPolls(stoppingToken);\n",
+            "                StartPolls(stoppingToken);\n                await Task.WhenAll(_running.Values).ConfigureAwait(false);\n"),
+        "W4 a busy connector started again": (
+            "if (_running.TryGetValue(connector, out var busy) && !busy.IsCompleted)",
+            "if (_running.TryGetValue(connector, out var busy) && busy.IsCompleted && !busy.IsCompleted)"),
     }),
     "sensor-parser": ("src/EdgeAgent/Sensors/SensorCsvParser.cs", "SensorCsvParserTests", {
         "X1 another store's reading accepted": ("if (store != storeId) return", "if (store != storeId && store.Length < 0) return"),
-        "X2 a time without a zone accepted": (
-            "\"yyyy-MM-dd'T'HH:mm:ss'Z'\", ", "\"yyyy-MM-dd'T'HH:mm:ss\", \"yyyy-MM-dd'T'HH:mm:ss'Z'\", "),
         "X3 a conflicting value accepted": ("&& first.Value != value)", "&& first.Value != value && row < 0)"),
         "X4 key ignores the value": (
             "CsvFile.Sha256Hex(moment + CsvFile.LengthPrefixed(CsvFile.Canonical(value)))", "CsvFile.Sha256Hex(moment)"),
@@ -146,8 +154,84 @@ TARGETS = {
         "X6 extreme values quarantined": (
             "is not a number\";\n",
             "is not a number\";\n        if (value > 15m || value < -10m) return \"out of range\";\n"),
-        "X7 offset not converted to UTC": ("at = at.ToUniversalTime();", "at = at.ToOffset(at.Offset);"),
         "X8 blank asset accepted": ("if (string.IsNullOrWhiteSpace(asset)) return", "if (asset.Length < 0) return"),
+    }),
+    # Shared by every source; the sensor tests exercise it.
+    "timestamps": ("src/EdgeAgent/Timestamps.cs", "SensorCsvParserTests", {
+        "X2 a time without a zone accepted": (
+            "\"yyyy-MM-dd'T'HH:mm:ss'Z'\", ", "\"yyyy-MM-dd'T'HH:mm:ss\", \"yyyy-MM-dd'T'HH:mm:ss'Z'\", "),
+        "X7 offset not converted to UTC": ("utc = at.ToUniversalTime();", "utc = at.ToOffset(at.Offset);"),
+    }),
+    "shift-mapper": ("src/EdgeAgent/Scheduling/Shift.cs", "ShiftMapperTests", {
+        "F1 another store's shift accepted": ('if (Text("store_id") != storeId) return', "if (storeId.Length < 0) return"),
+        "F2 key ignores the status": ("storeId, id!, employee!, role!, status, Iso(starts)", "storeId, id!, employee!, role!, Iso(starts)"),
+        "F3 a shift ending before it starts accepted": (
+            "if (ends <= starts || ends - starts > TimeSpan.FromHours(24))", "if (ends - starts > TimeSpan.FromHours(24))"),
+        "F4 a number accepted where text belongs": (
+            "value.ValueKind == JsonValueKind.String ? value.GetString() : null",
+            "value.ValueKind == JsonValueKind.String ? value.GetString() : value.ToString()"),
+        "F5 an unknown status accepted": ('if (status is not ("scheduled" or "cancelled")) return', "if (status is null) return"),
+    }),
+    "tokens": ("src/EdgeAgent/Scheduling/SchedulingTokens.cs", "SchedulingTokensTests", {
+        "T1 a token never reused": ("&& _time.GetUtcNow() < _renewAt)", "&& _time.GetUtcNow() < DateTimeOffset.MinValue)"),
+        "T2 no early renewal": ("_renewAt = _time.GetUtcNow() + lifetime - margin;", "_renewAt = _time.GetUtcNow() + lifetime + (margin - margin);"),
+        "T3 a refused token handed out again": ("_token is not null && _token != rejected &&", "_token is not null &&"),
+        "T4 a refused token request not failing closed": (
+            "if (!response.IsSuccessStatusCode)\n            {\n                // The status",
+            "if (!response.IsSuccessStatusCode && response.Content is null)\n            {\n                // The status"),
+        "T5 no new token after a 401": (
+            "if (response.StatusCode != HttpStatusCode.Unauthorized)",
+            "if (response.StatusCode != HttpStatusCode.Unauthorized || request.Method == HttpMethod.Get)"),
+        "T6 a second 401 retried again": (
+            "        return await base.SendAsync(request, cancellationToken).ConfigureAwait(false);\n    }\n}",
+            "        var again = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);\n"
+            "        if (again.StatusCode != HttpStatusCode.Unauthorized) return again;\n"
+            "        again.Dispose();\n        return await base.SendAsync(request, cancellationToken).ConfigureAwait(false);\n    }\n}"),
+    }),
+    "scheduling": ("src/EdgeAgent/Scheduling/SchedulingConnector.cs", "SchedulingConnectorTests", {
+        "H1 no lookback": ("var since = resuming ? _state.CursorSince : _state.Watermark - Lookback;",
+                           "var since = resuming ? _state.CursorSince : _state.Watermark;"),
+        "H2 the overlap stored again": (
+            "if (_state.Recent.ContainsKey(shift.IdempotencyKey)) skipped++;\n            else shifts.Add(shift);", "shifts.Add(shift);"),
+        "H3 the overlap quarantined again": (
+            "if (_state.Recent.ContainsKey(key)) skipped++;\n                else bad.Add(", "bad.Add("),
+        "H4 state saved before the page is stored": [
+            ("            _sink.Store(new SourceRead<Shift>(Source, page.Shifts, page.Quarantined, ResolvedCutOffRow: null));\n", ""),
+            ("Save(_statePath, _state); // only after the page is stored: the same order as the file ledger",
+             "Save(_statePath, _state); _sink.Store(new SourceRead<Shift>(Source, page.Shifts, page.Quarantined, ResolvedCutOffRow: null));")],
+        "H5 order not checked": (
+            'throw new InvalidDataException("the scheduling API returned shifts out of (updated_at, shift_id) order");',
+            "_ = previous;"),
+        "H6 the cursor not saved at the page limit": ("_state = _state with { Cursor = cursor, CursorSince = since };", "_ = cursor;"),
+        "H7 a stale cursor never forgotten": ("_state = _state with { Cursor = null, CursorSince = null };", "_ = e;"),
+        "H8 polled on every tick": ("if (now < _nextPollAt)", "if (now < DateTimeOffset.MinValue)"),
+        "H9 the same cursor followed again": ("if (next is not null && next == cursor)", "if (next is not null && next.Length < 0)"),
+        "H10 watermark from the first shift, not the last": ("last = (shift.UpdatedAtUtc, shift.ShiftId);", "last ??= (shift.UpdatedAtUtc, shift.ShiftId);"),
+        "H11 recent keys pruned too early": ("kv.Value < mark - Lookback", "kv.Value <= mark"),
+    }),
+    "scheduling-setup": ("src/EdgeAgent/Scheduling/SchedulingSetup.cs", "SchedulingSetupTests", {
+        "U1 plain http allowed": ("(o.AllowInsecureHttp && url.Scheme == Uri.UriSchemeHttp)", "url.Scheme == Uri.UriSchemeHttp"),
+        "U2 a password in the URL allowed": ("UserInfo.Length: 0 }", "UserInfo.Length: >= 0 }"),
+        "U3 no retries on the API client": ("AddResilience(api);                              // outer", "// outer"),
+        "U4 no token on API requests": ("api.AddHttpMessageHandler<BearerTokenHandler>();", ""),
+        "U5 no response size limit": ("client.MaxResponseContentBufferSize = o.MaxResponseBytes;", ""),
+        "U6 redirects followed": ("AllowAutoRedirect = false", "AllowAutoRedirect = true"),
+        "U7 startup fails without retry settings (found by tools/run_agent.py)": (
+            "if (resilience.Exists()) client.AddStandardResilienceHandler(resilience);\n"
+            "            else client.AddStandardResilienceHandler();",
+            "client.AddStandardResilienceHandler(resilience);"),
+    }),
+    # Python targets name a pytest file instead of a test class.
+    "scheduling-api": ("sim/scheduling_api.py", "sim/tests/test_scheduling.py", {
+        "A1 expired tokens accepted": ("if expires <= self._clock():", "if expires < 0:"),
+        "A2 keyset cursor repeats the last item": (
+            '(s["updated_at"], s["shift_id"]) > after', '(s["updated_at"], s["shift_id"]) >= after'),
+        "A3 rate limit never applied": (
+            "if self._rate and not self._take_from_bucket():", "if self._rate < 0 and not self._take_from_bucket():"),
+        "A4 store ID not checked (path traversal)": ("if STORE_ID.fullmatch(store_id) else None", "if store_id else None"),
+        "A5 wrong secret accepted": ("if not ok:", "if ok is None:"),
+        "A6 updated_since ignored": ('(since is None or s["updated_at"] >= since)', "True"),
+        "A7 503 never injected": ("self._calls % self._fail_every == 0", "self._calls % self._fail_every < 0"),
     }),
 }
 
@@ -171,6 +255,12 @@ for target in chosen:
                 assert original.count(old) == 1, f"{name}: pattern found {original.count(old)} times"
                 mutated = mutated.replace(old, new)
             src.write_text(mutated)
+            if test_class.endswith(".py"):
+                r = subprocess.run([str(root / ".venv/bin/python"), "-m", "pytest", test_class, "-q", "-p", "no:cacheprovider"],
+                                   cwd=root, capture_output=True, text=True, timeout=300)
+                failed = sorted(set(re.findall(r"FAILED \S+::(\w+)", r.stdout)))
+                print(f"{name}: {'CAUGHT by ' + ', '.join(failed) if failed else 'SURVIVED'}")
+                continue
             b = subprocess.run(build, capture_output=True, text=True)
             if b.returncode:
                 print(f"{name}: BUILD FAILED (mutation not tested)\n{b.stdout[-600:]}")

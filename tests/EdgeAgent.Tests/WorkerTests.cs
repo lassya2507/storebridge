@@ -129,15 +129,55 @@ public sealed class WorkerTests : IDisposable
         _owned.ForEach(d => d.Dispose());
         _owned.Clear();
 
-        Assert.Equal(2, logger.Entries.Count(e => e.Contains("Broken drop: poll failed", StringComparison.Ordinal)));
+        Assert.Equal(2, logger.Entries.Count(e => e.Contains("Broken: poll failed", StringComparison.Ordinal)));
         Assert.Single(File.ReadAllLines(Path.Combine(_state.FullName, FileDropSetup.PosLinesFile)));
+    }
+
+    [Fact]
+    public async Task A_slow_connector_does_not_hold_up_the_others()
+    {
+        File.WriteAllText(Path.Combine(_drop.FullName, "pos_0730.csv"),
+            "Invoice,StockCode,Description,Quantity,InvoiceDate,Price,Customer ID,Country\n" +
+            "00132700001,4087,TOMATOES,2,2026-11-23 07:03:00,3.27,,United Kingdom\n");
+        var time = new FakeTimeProvider(StartOfDay);
+        var logger = new ListLogger<Worker>();
+        var slow = new SlowConnector();
+        var worker = NewWorker(logger, time, first: slow); // an API that never answers
+
+        await worker.StartAsync(CancellationToken.None);
+        await WaitForStartupAsync(logger);
+        for (var tick = 1; tick <= 2; tick++)
+        {
+            time.Advance(TimeSpan.FromSeconds(HeartbeatSeconds));
+            await WaitForHeartbeatsAsync(logger, tick);
+        }
+        await worker.StopAsync(CancellationToken.None);
+        _owned.ForEach(d => d.Dispose());
+        _owned.Clear();
+
+        Assert.Single(File.ReadAllLines(Path.Combine(_state.FullName, FileDropSetup.PosLinesFile))); // POS kept to time
+        Assert.Equal(1, slow.Calls); // still busy on the second tick, so not started twice
+        Assert.True(worker.ExecuteTask!.IsCompletedSuccessfully); // its cancelled poll was awaited at shutdown
+    }
+
+    private sealed class SlowConnector : IConnector
+    {
+        public string Name => "Slow";
+
+        public int Calls { get; private set; }
+
+        public Task PollAsync(CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.Delay(Timeout.Infinite, cancellationToken);
+        }
     }
 
     private sealed class BrokenConnector : IConnector
     {
         public string Name => "Broken";
 
-        public IReadOnlyList<LedgerEntry> Poll() => throw new IOException("sensor gateway share unreachable");
+        public Task PollAsync(CancellationToken cancellationToken) => throw new IOException("sensor gateway share unreachable");
     }
 
     [Fact]
@@ -158,10 +198,10 @@ public sealed class WorkerTests : IDisposable
         await worker.StopAsync(CancellationToken.None);
 
         Assert.True(worker.ExecuteTask!.IsCompletedSuccessfully);
-        Assert.Equal(2, logger.Entries.Count(e => e.Contains("POS drop: poll failed (DirectoryNotFoundException)", StringComparison.Ordinal)));
+        Assert.Equal(2, logger.Entries.Count(e => e.Contains("POS: poll failed (DirectoryNotFoundException)", StringComparison.Ordinal)));
     }
 
-    /// <param name="first">An extra connector polled before the POS one, if given.</param>
+    /// <param name="first">An extra connector started before the POS one on every tick, if given.</param>
     private Worker NewWorker(ListLogger<Worker> logger, TimeProvider time, IConnector? first = null)
     {
         var ledger = new FileLedger(Path.Combine(_state.FullName, FileDropSetup.PosLedgerFile));

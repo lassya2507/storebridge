@@ -541,5 +541,45 @@ passes without any conversion; it must check the offset too. A mutation found th
 ### Invisible characters in source code
 
 The byte-order mark (U+FEFF) is invisible in an editor. Typed into code as the character itself,
-nobody reviewing can see it; written as the escape `'﻿'`, everyone can. Prefer escapes for any
+nobody reviewing can see it; written as the escape `'\uFEFF'`, everyone can. Prefer escapes for any
 invisible or look-alike character.
+
+### A file that grows: store only what is new
+
+A cooler log gains a row a minute. Re-storing the whole file each time stores 1 + 2 + … + n rows:
+60 passes stored 1,830 readings instead of 119 (ADR 009, measured by a test). The ledger now keeps
+a fingerprint of the part already stored; if the file still starts with exactly those bytes, only
+the new rows (and the last old one, which appended bytes can still change) are stored.
+
+### Calling a vendor's REST API (item 3e, ADR 010)
+
+- **Client-credentials token** (OAuth 2.0): the agent trades its client ID and secret for a
+  short-lived bearer token, sent on every request. Renew a little early; on a 401, renew once and
+  retry once; a second 401 means the credentials are wrong, so stop. Python: `requests` with an
+  `AuthBase` that refreshes.
+- **Retries with backoff and jitter**: wait 2 s, then about 4, then about 8, each with some random
+  spread, so a thousand stores do not all retry in the same second. A 429's `Retry-After` says how
+  long to wait; honour it. Add a per-attempt timeout, a total timeout, and a circuit breaker (stop
+  calling a service that keeps failing, for a few seconds). Python: `tenacity`, or `urllib3.Retry`.
+- **Incremental sync**: remember the latest `updated_at` stored (the *watermark*, on the API's
+  clock, never ours) and next time ask "changed since then", minus a few minutes for late writes.
+  The overlap comes back twice; the idempotency keys recognise it.
+- **Keyset paging** beats offset paging: "after (09:12, SH-002)" points at a place in the data that
+  an edit cannot move; "page 3" shifts when a row is added on page 1.
+- **Bulkhead**: one slow source must never stall the others, as compartments keep one leak from
+  sinking a ship. The Worker skips a connector still busy from an earlier tick.
+
+| C# | What it is | Python equivalent |
+| --- | --- | --- |
+| `async Task F()` / `await` | a method that can pause while it waits on I/O | `async def` / `await` |
+| `DelegatingHandler` | a step in an HttpClient's request pipeline (auth, retries) | an `httpx` transport wrapper |
+| `IHttpClientFactory` | hands out HttpClients with their pipelines, reusing connections | a shared `requests.Session` |
+| `class BearerTokenHandler(SchedulingTokens tokens)` | a primary constructor: the parameter is in scope in the whole class | `__init__` storing `self.tokens` |
+| `ref (DateTimeOffset, string)? last` | the method may change the caller's variable | return the new value instead |
+
+### Bugs only the real run found
+
+Two faults passed every unit test and appeared the first time the real agent ran against the real
+mock API: the retry-settings overload throws when its configuration section is missing (the tests
+always supplied one), and polling connectors in turn let a backing-off API stop the till files. Unit
+tests check the parts; a run of the whole thing checks the assumptions between them.
