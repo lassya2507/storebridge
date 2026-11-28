@@ -11,6 +11,48 @@ agent mid-send: every event arrives, one per key. Then items 5 → 7, and the de
 
 ---
 
+## Sat Nov 28, 2026 (night) — the outbox needs a local disk; a crash now ends the container
+
+### Built
+
+- `Outbox`: before writing anything, asks the operating system what disk the state folder is on
+  (.NET's `DriveInfo`) and starts only on a fixed disk. Refused: a network share (SQLite's file
+  locking is unreliable there and the database can be corrupted), memory (gone after a restart), a
+  filesystem .NET does not recognise, a removable disk. The startup line names it: `on ext4 (Fixed)`.
+- `compose.yaml`: `init: true`, so Docker's init is PID 1 and a crash ends the container.
+- `docker_check.py`: the durability check also wants a fixed disk; new check: the agent pointed at
+  `/tmp` (tmpfs) refuses to start and its container stops. 18 checks.
+- ADR 011: why SQLite and not a database server on the store PC, and the disk check. ADR 007:
+  decision 4, the init. Learning notes, CLAUDE.md.
+
+### Numbers measured (and how)
+
+- `outbox.db` after the real run: 7.8 MB for 12,112 events and 32 ledger entries (`ls -l`; counts
+  with Python's `sqlite3`, read-only).
+- Tests: .NET 168 → 173 (+5: four kinds of disk refused, and the real check refusing `/dev`), Python 62.
+- `python3 -I tools/mutate.py "$PWD" outbox` (00:58–00:59 EST): 15 bugs, 15 caught; B12–B15 new.
+- `python3 -I tools/docker_check.py "$PWD"` (00:59–01:01): 18/18; the tmpfs start stopped with exit
+  code 134 in 0.6 s. With `init: true` taken out (01:01–01:04): 17/18, and that check is the one failing.
+- `python3 -I tools/run_agent.py "$PWD"` (01:04–01:05): 19/19, `on apfs (Fixed)`.
+
+### Learned
+
+- SQLite is for one program keeping its own data on its own disk ("competes with fopen()"); a
+  database server is for many programs over a network, which is the cloud side (PostgreSQL).
+- .NET's list of filesystems is broad but not complete: sshfs arrives as `fuse.sshfs`, which it does
+  not recognise. Accepting only "fixed" covers what the list misses.
+- PID 1 in a container ignores signals it has no handler for, and .NET ends a crashed process with
+  one (SIGABRT). An init as PID 1 lets the crash end the container.
+
+### Broke
+
+- The first tmpfs try never ended: the container stayed "running" at 100% CPU (100.29%, `docker
+  stats`) more than 3 minutes after the exception, and was never restarted. Any startup error in
+  the container would have done the same; none had been run there before. Fixed with `init: true`,
+  and the new check fails without it.
+
+---
+
 ## Fri Nov 27, 2026 (night) — item 4a: the SQLite outbox; the real run stops at a crash
 
 ### Built

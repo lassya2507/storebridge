@@ -93,7 +93,8 @@ check("all files read", done is not None,
 
 first = state()
 startup = next((l for l in sh("docker", "compose", "logs", "edge-agent").stdout.splitlines() if "Outbox outbox.db:" in l), "")
-check("outbox commits durably on the volume (WAL, synchronous FULL)", "journal wal, synchronous FULL" in startup,
+check("outbox commits durably on a local disk (WAL, synchronous FULL, Fixed)",
+      "journal wal, synchronous FULL" in startup and "(Fixed)" in startup,
       startup.split("Outbox ", 1)[-1].strip() or "no 'Outbox' line in the log")
 for name in FEEDS:
     outcomes, records, quarantined = first[name]
@@ -131,5 +132,22 @@ errors = [l for l in sh("docker", "compose", "logs", "edge-agent").stdout.splitl
 check("no errors in the log", not errors, f"{len(errors)} lines")
 
 sh("docker", "compose", "stop")
+
+# A state folder in memory must stop the agent at startup, and its container with it: /tmp is a
+# tmpfs in compose.yaml. Without an init as PID 1 the crash never ended (the agent spun at 100% CPU).
+probe = "storebridge-state-on-tmpfs"
+sh("docker", "rm", "-f", probe)
+sh("docker", "compose", "run", "-d", "--no-deps", "--name", probe, "-e", "EdgeAgent__StateFolder=/tmp", "edge-agent", check=True)
+probe_started = time.time()
+while time.time() - probe_started < 30 and sh("docker", "inspect", "--format", "{{.State.Running}}", probe).stdout.strip() == "true":
+    time.sleep(0.5)
+probe_took = time.time() - probe_started
+running, code = sh("docker", "inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", probe).stdout.split()
+said = sh("docker", "logs", probe)
+sh("docker", "rm", "-f", probe)
+check("refuses a state folder in memory (tmpfs), and its container stops",
+      running == "false" and code != "0" and "is on tmpfs (Ram)" in said.stdout + said.stderr,
+      f"exit code {code} after {probe_took:.1f} s" if running == "false" else "still running after 30 s")
+
 print(f"\n{sum(results)}/{len(results)} checks passed. The agent is stopped; its volume is kept.")
 sys.exit(0 if all(results) else 1)

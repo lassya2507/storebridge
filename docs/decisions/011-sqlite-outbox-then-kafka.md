@@ -26,6 +26,11 @@ development Mac has about 4 GB of memory for everything, Kafka included.
    SQLite (3.53.4) already defaults to FULL (`DEFAULT_WAL_SYNCHRONOUS=2`); the agent sets it anyway,
    so another build cannot lower it, and logs the level SQLite reports. `temp_store=MEMORY`: this
    build puts temporary files on disk (`TEMP_STORE=1`), and the image's disk is read-only.
+   **And only on a local disk:** the outbox opens only where the operating system reports a fixed
+   disk (.NET's `DriveInfo`). On a network share SQLite's file locking "is buggy in many network
+   filesystem implementations" and the database can be corrupted; in memory (tmpfs) the outbox is
+   gone after a restart. Anything else stops the agent at startup, before it writes a byte, and the
+   message names the filesystem.
 3. **One transaction per read.** A file's records, its quarantined rows and its ledger entry are
    committed together, and so are an API page and the sync state. Either all of it is stored or
    none of it is. That moves the file ledgers and the scheduling state into the same database.
@@ -49,8 +54,17 @@ development Mac has about 4 GB of memory for everything, Kafka included.
   point needs its own replay logic.
 - **Send straight to Kafka, no outbox:** a Wi-Fi drop would either stop the agent reading or lose
   events. The store must keep working offline.
-- **A broker on the store PC (Kafka, RabbitMQ):** one more server to run, patch and monitor on a
-  back-office PC. SQLite is a library and one file.
+- **A server on the store PC, a broker (Kafka, RabbitMQ) or a database (PostgreSQL, SQL Server
+  Express):** one more service to run, patch, secure and monitor on a back-office PC. Database
+  servers are built for many programs writing over a network; here one program writes to its own
+  disk. SQLite is a library and one file, and its own checklist picks a server only for data across
+  a network, many writers at once, or data heading for a terabyte
+  (<https://www.sqlite.org/whentouse.html>). The cloud, where every store's events meet, uses
+  PostgreSQL (item 5).
+- **Refuse only what .NET calls a network share** (a deny list): sshfs reaches .NET as
+  `fuse.sshfs`, which it does not recognise, so a network filesystem would get through, and memory
+  too. **Or only write "use a local disk" in the install notes:** a store would find out from a
+  corrupted database.
 - **LiteDB or RocksDB:** fewer engineers know them. SQLite is on every phone, and Python reads it
   with the standard library, so the check scripts can too.
 - **`synchronous=NORMAL`:** faster, but the last commits can vanish in a power cut.
@@ -89,12 +103,23 @@ and replayed. Duplicates stop at the edge. The dashboard's "outbox depth" is one
   two commits. The unit test catches B2 every time. So the real run proves recovery from a hard
   kill; the transaction is proven by the test that fails part-way on purpose.
 - `python3 -I tools/docker_check.py "$PWD"`: 17/17, WAL and `synchronous FULL` on the Docker volume.
+- 2026-11-28, the disk check: `OutboxTests` refuse a network share, memory, an unrecognised and a
+  removable filesystem with nothing written, and the real check refuses `/dev` (a memory
+  filesystem). `mutate.py … outbox`: 15 bugs, 15 caught (B12–B15 new). `docker_check.py`: 18/18,
+  the volume is `ext4 (Fixed)`, and the agent pointed at `/tmp` (tmpfs) stops with exit code 134 in
+  0.6 s (that check needed ADR 007's decision 4). The real run: 19/19, `apfs (Fixed)`.
 
 **Harder:** a native library (SQLite) in the image, and schema changes need a version number
 (`PRAGMA user_version`) and a migration. The agent's image has no SQLite tools, so the container
-check reads the outbox through a throwaway Python container. The ledger keeps every read of a
-growing file (a cooler log read once a minute adds an entry each time), so it grows until retention
-prunes it. How long sent events and ledger entries are kept: [fill in], with the disk it costs measured.
+check reads the outbox through a throwaway Python container. SQLite takes one writer at a time, so
+the agent's writes take turns on its one connection. Accepting only a fixed disk also refuses a few
+local filesystems .NET does not recognise (Linux's newer `ntfs3`, say) and FUSE ones it calls
+network (`ntfs-3g`): the safe side, and the message names the filesystem. Windows is not run yet.
+The ledger keeps every read of a growing file (a cooler log read once a minute adds an entry each
+time), so it grows until retention prunes it. After the real run (one simulated
+store-day and run 2's changes: 12,112 events, 32 ledger entries), `outbox.db` was 7.8 MB
+(`ls -l data/agent-state/outbox.db`, 2026-11-28). How long sent events and ledger entries are
+kept: [fill in].
 
 **At 500 stores:** each store has its own outbox, so nothing here grows with the chain. The load
 moves to Kafka partitions and the consumer (items 5 and the load test).

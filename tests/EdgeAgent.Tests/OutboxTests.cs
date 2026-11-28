@@ -152,6 +152,39 @@ public sealed class OutboxTests : IDisposable
 
         var started = Assert.Single(_logger.Entries);
         Assert.Contains("journal wal, synchronous FULL", started, StringComparison.Ordinal);
+        Assert.Contains("(Fixed)", started, StringComparison.Ordinal); // the real check: a temp folder is on a local disk
+    }
+
+    /// <summary>
+    /// SQLite needs a local disk. Anything the operating system does not call one is refused
+    /// before the agent writes a byte: no lock file, no database.
+    /// </summary>
+    [Theory]
+    [InlineData("nfs4", DriveType.Network)]       // a network share: locking unreliable, the database corruptible
+    [InlineData("tmpfs", DriveType.Ram)]          // memory: the outbox gone after a restart
+    [InlineData("fuse.sshfs", DriveType.Unknown)] // a network filesystem .NET does not recognise
+    [InlineData("vfat", DriveType.Removable)]     // a USB stick, which can be pulled out
+    public void A_state_folder_not_on_a_local_disk_is_refused_before_anything_is_written(string format, DriveType kind)
+    {
+        var refused = Assert.Throws<InvalidOperationException>(
+            () => new Outbox(_state.FullName, "STORE-001", _time, _logger, _ => (format, kind)));
+
+        Assert.Contains($"is on {format} ({kind})", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(_state.EnumerateFileSystemInfos());
+    }
+
+    /// <summary>
+    /// The real check on a real filesystem in memory: /dev is devfs on macOS and devtmpfs on Linux.
+    /// Refused before any write, which would fail there anyway.
+    /// </summary>
+    [Fact]
+    public void A_folder_on_a_memory_filesystem_is_refused_by_the_real_check()
+    {
+        if (OperatingSystem.IsWindows()) Assert.Skip("/dev is a Unix folder");
+
+        var refused = Assert.Throws<InvalidOperationException>(() => new Outbox("/dev", "STORE-001", _time, _logger));
+
+        Assert.Contains("(Ram)", refused.Message, StringComparison.Ordinal);
     }
 
     [Fact]

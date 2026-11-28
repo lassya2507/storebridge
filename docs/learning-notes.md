@@ -334,6 +334,12 @@ file owners, binding low ports) a process might otherwise have. `no-new-privileg
 gaining privileges later, for example through a setuid program. No `ports:` means nothing outside
 can connect in. Each is checked by `tools/docker_check.py`, and each check was seen failing.
 
+**PID 1.** The first process in a container is PID 1, and Linux ignores any signal PID 1 has no
+handler for. .NET ends a crashed process with SIGABRT, which it does not handle, so the agent as
+PID 1 could not crash: a refused start spun at 100% CPU, still "running". `init: true` makes
+Docker's tiny init (tini) PID 1: it runs the agent as its child, passes on `docker stop`'s SIGTERM,
+and exits when the agent does, with its exit code (134 = 128 + SIGABRT's number, 6).
+
 ### Compose
 
 `compose.yaml` describes the containers, their settings, mounts and volumes in one reviewed file;
@@ -600,6 +606,13 @@ one taught three more things:
 
 ### The outbox: one SQLite file, one transaction per read (item 4a, ADR 011)
 
+- **SQLite, not a database server, on the store PC.** SQLite is a library: one program's data in
+  one file on its own disk. Its docs say it "does not compete with client/server databases. SQLite
+  competes with fopen()" (opening a file). A server such as PostgreSQL is for many programs writing
+  over a network at once: the cloud side (item 5). An SQLite file must not sit on a network share,
+  where locking is unreliable and the file can be corrupted, or in memory, where a restart loses
+  it: the agent asks the operating system what disk its folder is on, and starts only on a fixed
+  one. Python: `psutil.disk_partitions()` lists each mount's filesystem.
 - **Transaction**: a group of writes saved all together or not at all. A file's rows and its "done"
   mark are one transaction, so a crash cannot leave the rows saved and the file unmarked (it would
   be read again), or the reverse (rows lost for good). Python: `with con:` around the inserts.
@@ -623,6 +636,8 @@ one taught three more things:
 
 | C# | What it is | Python equivalent |
 | --- | --- | --- |
+| `new SqliteConnection("Data Source=outbox.db")` | opens the database file inside the agent's own process: no server, port or password | `sqlite3.connect("outbox.db")` |
+| `Func<string, (string Format, DriveType Kind)>? probeDisk = null` | an optional function parameter: the agent asks the operating system, a test passes its own answer | `probe_disk: Callable[[str], tuple[str, str]] \| None = None` |
 | `using var tx = connection.BeginTransaction(); … tx.Commit();` | leaving without `Commit` (an exception) rolls it all back | `with con:` |
 | `lock (_gate) { … }` | one thread at a time inside the block | `with lock:` (`threading.Lock()`) |
 | `"""…"""` | a raw string literal over several lines, here for SQL | a triple-quoted string |

@@ -1,7 +1,7 @@
 # 007 — Run the agent with read-only feeds, a state volume and a locked-down container
 
 - **Date:** 2026-11-25
-- **Status:** accepted
+- **Status:** accepted; decision 4 (an init as PID 1) added 2026-11-28
 
 ## Context
 
@@ -17,6 +17,10 @@ A Compose file (`compose.yaml`) runs the agent with:
 2. A named volume for `/var/lib/storebridge`, created in the image owned by the non-root user.
 3. A read-only image filesystem (`read_only`, with `/tmp` in memory), all Linux capabilities dropped,
    `no-new-privileges`, and no published ports.
+4. `init: true`: Docker's init (tini) is PID 1 and runs the agent under it. Linux ignores signals
+   that PID 1 has no handler for, and .NET ends a crashed process with one of those (SIGABRT), so
+   the agent as PID 1 could not crash. Under the init, a crash ends the container and the restart
+   policy can act.
 
 ## Alternatives considered
 
@@ -26,6 +30,10 @@ A Compose file (`compose.yaml`) runs the agent with:
   differs between macOS, Linux and Windows hosts. A named volume behaves the same everywhere.
 - **`docker run` with flags** instead of Compose: the settings would live in a shell command
   nobody can review. Compose is one reviewed file, and item 4 adds Kafka to it.
+- **Catch the crash in `Program.cs` and return an exit code** (instead of the init): covers an
+  exception that reaches `Main`, not one on another thread or a runtime failure. The init covers all.
+- **tini installed in the image:** would also work outside Compose (Kubernetes has no `init`
+  setting), but it is one more package to pin and patch. Revisit with the Kubernetes manifests.
 
 ## Why (the short version)
 
@@ -49,6 +57,13 @@ key mounted, feeds writable, image writable) made its check fail.
 **Found on the way:** with the settle time equal to the 30 s tick, files waited a third tick; the
 default settle is now 20 s. The first read-only-image check probed `/app`, which a non-root user
 cannot write anyway, so it passed with the protection off; it now probes the user's home.
+
+**Found 2026-11-28 (decision 4):** the first startup error ever run in the container (the outbox
+refusing a state folder in memory, ADR 011) never ended: the agent, PID 1, spun at 100% CPU
+(`docker stats`: 100.29%), still "running" more than 3 minutes after the exception, so the restart
+policy never fired. Any startup error would have done the same. With `init: true` the container
+exits with code 134 within 2 s. `docker_check.py` checks it; with `init` taken out, that check fails
+and the other 17 pass.
 
 **Harder:** reading the agent's output needs `docker compose exec` (or a copy out of the volume).
 The drop folder path names one simulated date; a real store has one fixed folder.

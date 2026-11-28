@@ -139,6 +139,18 @@ TARGETS = {
             "var source = Path.GetFileName(read.Source);", "var source = read.Source;"),
         "B11 a quarantined row saved without what the till wrote": (
             "row.Row, row.Reason, row.Content)", 'row.Row, row.Reason, "")'),
+        "B12 only network shares refused, not memory or a filesystem .NET does not recognise": (
+            "if (disk.Kind != DriveType.Fixed)", "if (disk.Kind == DriveType.Network)"),
+        "B13 the lock file made before the disk is checked": [
+            ("        var disk = (probeDisk ?? ProbeDisk)(stateFolder);\n",
+             "        _lock = new FileStream(Path.Combine(stateFolder, LockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);\n"
+             "        var disk = (probeDisk ?? ProbeDisk)(stateFolder);\n"),
+            ("        _lock = new FileStream(Path.Combine(stateFolder, LockFileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);\n        try\n",
+             "        try\n")],
+        "B14 the real check always answers 'fixed'": (
+            "return (drive.DriveFormat, drive.DriveType);", "return (drive.DriveFormat, DriveType.Fixed);"),
+        "B15 the real check asks about another folder": (
+            "(probeDisk ?? ProbeDisk)(stateFolder)", "(probeDisk ?? ProbeDisk)(Path.GetTempPath())"),
     }),
     "options": ("src/EdgeAgent/FileDrop/FileDropSetup.cs", "FileDropSetupTests", {
         "O4 a switched-off feed is still registered": (

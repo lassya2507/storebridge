@@ -18,6 +18,10 @@ x-hardening: &hardening
 services:
   edge-agent:
     <<: *hardening
+    # Docker's init (tini) is PID 1 and runs the agent under it. Linux ignores signals that PID 1
+    # has no handler for, so the agent as PID 1 could not crash: a refused start spun at 100% CPU,
+    # still "running", and never restarted (ADR 007).
+    init: true
     build:
       context: .
       dockerfile: src/EdgeAgent/Dockerfile

@@ -16,7 +16,8 @@ namespace EdgeAgent.Storage;
 /// Each read is one transaction: its events and the mark that says it is done are committed
 /// together, so after a crash there is either both or neither. Every event's idempotency key is
 /// unique, so the database itself refuses a repeat. Commits are durable: WAL (write-ahead log)
-/// mode with synchronous=FULL, which SQLite documents as durable across a power loss. One
+/// mode with synchronous=FULL, which SQLite documents as durable across a power loss, and only on
+/// a disk the operating system calls local. One
 /// connection, used under a lock: the connectors poll on different threads, and SQLite takes one
 /// writer at a time anyway. Python equivalent: <c>sqlite3</c> with <c>with con:</c> around each read.
 /// </remarks>
@@ -62,7 +63,9 @@ public sealed class Outbox : IDisposable
     private readonly object _gate = new();
 
     /// <param name="storeId">This store: part of the keys the outbox makes itself, and of every event it makes.</param>
-    public Outbox(string stateFolder, string storeId, TimeProvider time, ILogger logger)
+    /// <param name="probeDisk">Says what disk a folder is on. Null, the default, asks the operating system; tests pass their own.</param>
+    public Outbox(string stateFolder, string storeId, TimeProvider time, ILogger logger,
+        Func<string, (string Format, DriveType Kind)>? probeDisk = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(stateFolder);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
@@ -70,6 +73,19 @@ public sealed class Outbox : IDisposable
         _storeId = storeId;
         _time = time ?? throw new ArgumentNullException(nameof(time));
         Directory.CreateDirectory(stateFolder);
+
+        // SQLite needs a local disk, so this comes before anything is written: on a network share its
+        // file locking "is buggy in many network filesystem implementations" and the database can be
+        // corrupted (https://www.sqlite.org/whentouse.html), and in memory the outbox is gone after a
+        // restart. Only a disk the operating system calls fixed is accepted, so a filesystem .NET does
+        // not recognise is refused too (sshfs shows up as "fuse.sshfs").
+        var disk = (probeDisk ?? ProbeDisk)(stateFolder);
+        if (disk.Kind != DriveType.Fixed)
+            throw new InvalidOperationException(
+                $"The state folder {stateFolder} is on {disk.Format} ({disk.Kind}), which the operating system " +
+                "does not report as a local disk. SQLite needs one: on a network share its file locking is " +
+                "unreliable and the database can be corrupted, and in memory the outbox would be gone after " +
+                "a restart. Move the state folder to a local disk.");
 
         // A lock file of its own, not a handle on the database: SQLite's locks are POSIX locks,
         // which the operating system drops when any other handle on the same file is closed.
@@ -93,9 +109,9 @@ public sealed class Outbox : IDisposable
 
             // Read back from SQLite, not what was asked for: the log shows what the store PC really does.
             logger.LogInformation(
-                "Outbox {File}: SQLite {Version}, journal {Journal}, synchronous {Synchronous}, {Events} events stored",
+                "Outbox {File}: SQLite {Version}, journal {Journal}, synchronous {Synchronous}, on {Disk} ({DiskKind}), {Events} events stored",
                 FileName, Scalar("SELECT sqlite_version()"), journal, SynchronousName(Scalar("PRAGMA synchronous")),
-                Scalar("SELECT count(*) FROM events"));
+                disk.Format, disk.Kind, Scalar("SELECT count(*) FROM events"));
         }
         catch
         {
@@ -103,6 +119,18 @@ public sealed class Outbox : IDisposable
             _lock.Dispose();
             throw;
         }
+    }
+
+    /// <summary>
+    /// The folder's filesystem, and what kind of disk the operating system says it is: from
+    /// <c>/proc/self/mountinfo</c> on Linux, <c>statfs</c> on macOS, <c>GetDriveType</c> on Windows.
+    /// .NET 10's list: ext4, xfs, btrfs, zfs, overlay and APFS are Fixed; NFS, SMB/CIFS, 9p and plain
+    /// FUSE are Network; tmpfs is Ram. Python: <c>psutil.disk_partitions()</c> gives each mount's type.
+    /// </summary>
+    private static (string Format, DriveType Kind) ProbeDisk(string folder)
+    {
+        var drive = new DriveInfo(folder);
+        return (drive.DriveFormat, drive.DriveType);
     }
 
     /// <summary>
