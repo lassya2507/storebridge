@@ -1,11 +1,12 @@
 using EdgeAgent.FileDrop;
 using EdgeAgent.Pos;
+using EdgeAgent.Storage;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
 
 namespace EdgeAgent.Tests;
 
-/// <summary>The real worker with a real connector, ledger and stand-in store on temporary folders.</summary>
+/// <summary>The real worker with a real connector and outbox on temporary folders.</summary>
 public sealed class WorkerTests : IDisposable
 {
     private const int HeartbeatSeconds = 30;
@@ -103,9 +104,9 @@ public sealed class WorkerTests : IDisposable
         _owned.ForEach(d => d.Dispose());
         _owned.Clear();
 
-        var stored = File.ReadAllLines(Path.Combine(_state.FullName, FileDropSetup.PosLinesFile));
-        Assert.Equal(2, stored.Length);
-        Assert.Contains("\"Invoice\":\"00132700002\"", stored[1], StringComparison.Ordinal);
+        var stored = OutboxDb.Events(_state.FullName);
+        Assert.Equal(2, stored.Count);
+        Assert.Contains("\"Invoice\":\"00132700002\"", stored[1].Payload, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -129,8 +130,9 @@ public sealed class WorkerTests : IDisposable
         _owned.ForEach(d => d.Dispose());
         _owned.Clear();
 
-        Assert.Equal(2, logger.Entries.Count(e => e.Contains("Broken: poll failed", StringComparison.Ordinal)));
-        Assert.Single(File.ReadAllLines(Path.Combine(_state.FullName, FileDropSetup.PosLinesFile)));
+        Assert.Equal(2, logger.Entries.Count(e => e.Contains("Broken: poll failed (IOException)", StringComparison.Ordinal)));
+        Assert.Single(OutboxDb.Events(_state.FullName));
+        Assert.True(worker.ExecuteTask!.IsCompletedSuccessfully); // the failures never reached the host
     }
 
     [Fact]
@@ -155,7 +157,7 @@ public sealed class WorkerTests : IDisposable
         _owned.ForEach(d => d.Dispose());
         _owned.Clear();
 
-        Assert.Single(File.ReadAllLines(Path.Combine(_state.FullName, FileDropSetup.PosLinesFile))); // POS kept to time
+        Assert.Single(OutboxDb.Events(_state.FullName)); // POS kept to time
         Assert.Equal(1, slow.Calls); // still busy on the second tick, so not started twice
         Assert.True(worker.ExecuteTask!.IsCompletedSuccessfully); // its cancelled poll was awaited at shutdown
     }
@@ -180,37 +182,15 @@ public sealed class WorkerTests : IDisposable
         public Task PollAsync(CancellationToken cancellationToken) => throw new IOException("sensor gateway share unreachable");
     }
 
-    [Fact]
-    public async Task A_failed_poll_is_logged_and_the_agent_keeps_ticking()
-    {
-        var time = new FakeTimeProvider(StartOfDay);
-        var logger = new ListLogger<Worker>();
-        var worker = NewWorker(logger, time);
-        _drop.Delete(recursive: true); // the drop folder's network share went away
-
-        await worker.StartAsync(CancellationToken.None);
-        await WaitForStartupAsync(logger);
-        for (var tick = 1; tick <= 2; tick++)
-        {
-            time.Advance(TimeSpan.FromSeconds(HeartbeatSeconds));
-            await WaitForHeartbeatsAsync(logger, tick);
-        }
-        await worker.StopAsync(CancellationToken.None);
-
-        Assert.True(worker.ExecuteTask!.IsCompletedSuccessfully);
-        Assert.Equal(2, logger.Entries.Count(e => e.Contains("POS: poll failed (DirectoryNotFoundException)", StringComparison.Ordinal)));
-    }
-
     /// <param name="first">An extra connector started before the POS one on every tick, if given.</param>
     private Worker NewWorker(ListLogger<Worker> logger, TimeProvider time, IConnector? first = null)
     {
-        var ledger = new FileLedger(Path.Combine(_state.FullName, FileDropSetup.PosLedgerFile));
-        var sink = new JsonLinesSink<PosLine>(_state.FullName, FileDropSetup.PosLinesFile, FileDropSetup.PosQuarantineFile);
-        _owned.AddRange([ledger, sink]);
+        var outbox = new Outbox(_state.FullName, "STORE-001", time, new ListLogger<Outbox>());
+        _owned.Add(outbox);
         var london = TimeZoneInfo.FindSystemTimeZoneById("Europe/London");
         var pos = new FileDropConnector<PosLine>(
             "POS", new DropFolderScanner(_drop.FullName, "*.csv", 1_000_000, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(100), time),
-            ledger, sink, (csv, file) => PosCsvParser.Parse(csv, new PosColumnMap(), "STORE-001", file, london),
+            new OutboxFileStore<PosLine>(outbox, "POS"), (csv, file) => PosCsvParser.Parse(csv, new PosColumnMap(), "STORE-001", file, london),
             "STORE-001", time, new ListLogger<FileDropConnector<PosLine>>());
         IConnector[] connectors = first is null ? [pos] : [first, pos];
         return new(logger, Options.Create(new EdgeAgentOptions { HeartbeatSeconds = HeartbeatSeconds }), time, connectors);

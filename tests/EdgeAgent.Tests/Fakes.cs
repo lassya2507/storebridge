@@ -2,20 +2,50 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Web;
+using EdgeAgent.FileDrop;
 
 namespace EdgeAgent.Tests;
 
-/// <summary>Stands in for item 4's outbox: keeps every read in memory, or fails on demand.</summary>
-internal class FakeSink<T> : IRecordSink<T>
+/// <summary>
+/// Stands in for the outbox in file-connector tests: keeps every save in memory, or fails on
+/// demand. A new connector over the same fake is a restart: its ledger is rebuilt from the entries.
+/// </summary>
+internal sealed class FakeFileStore<T> : IFileStore<T> where T : IRecord
 {
+    /// <summary>Every read saved, in order. Saves with nothing read (a duplicate, a refused file) are only in <see cref="Entries"/>.</summary>
     public List<SourceRead<T>> Stored { get; } = [];
+
+    public List<LedgerEntry> Entries { get; } = [];
 
     public bool Fail { get; set; }
 
-    public void Store(SourceRead<T> read)
+    public IReadOnlyList<LedgerEntry> LedgerEntries() => [.. Entries];
+
+    public void Save(LedgerEntry entry, SourceRead<T>? read)
     {
         if (Fail) throw new InvalidOperationException("disk full");
-        Stored.Add(read);
+        Entries.Add(entry);
+        if (read is not null) Stored.Add(read);
+    }
+}
+
+/// <summary>Stands in for the outbox in scheduling tests: keeps the pages and the last state, or fails on demand.</summary>
+internal sealed class FakeSyncStore<T> : ISyncStore<T> where T : IRecord
+{
+    public List<SourceRead<T>> Stored { get; } = [];
+
+    /// <summary>The state last saved. A test may set it, as if an earlier run had saved it.</summary>
+    public string? State { get; set; }
+
+    public bool Fail { get; set; }
+
+    public string? LoadState() => State;
+
+    public void Save(string state, SourceRead<T>? page)
+    {
+        if (Fail) throw new InvalidOperationException("disk full");
+        State = state;
+        if (page is not null) Stored.Add(page);
     }
 }
 

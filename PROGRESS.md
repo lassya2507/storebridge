@@ -2,10 +2,118 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** **item 4** SQLite outbox + Kafka: the three connectors' sinks become one outbox,
-ledgers and stores share one transaction, quarantine keys get a uniqueness rule, and a
-kill-mid-send test checks the `fsync` durability no unit test can see. Then items 5 → 7, and the
-demo in `docs/demo-plan.md`.
+**Next step:** **item 4b** (ADR 011, decisions 4–5): Kafka (`apache/kafka:4.4.0`, KRaft) in
+Compose, its memory measured against Docker's ~4 GB; the sender reads unsent events in `seq` order
+into the idempotent producer (`acks=all`, store ID as the message key) and marks them sent only
+after Kafka's acknowledgement (schema version 2 adds the sending columns, with a migration), with a
+dead-letter for events Kafka refuses for good. Then 4c: the real run takes Kafka away and kills the
+agent mid-send: every event arrives, one per key. Then items 5 → 7, and the demo in `docs/demo-plan.md`.
+
+---
+
+## Fri Nov 27, 2026 (night) — item 4a: the SQLite outbox; the real run stops at a crash
+
+### Built
+
+- `tools/run_agent.py`: when the agent exits by itself, the run stops with one FAIL, its exit code
+  and the end of its log, not a FAIL for every check that needed it running.
+- `src/EdgeAgent/Storage/Outbox.cs`: `outbox.db`, one SQLite database per store. Tables: `events`
+  (every event, its key unique, in arrival order), `files` (the file ledgers) and `connector_state`
+  (the API sync state). One transaction per read; WAL with `synchronous=FULL`; `STRICT` tables;
+  schema version 1; `agent.lock` for one agent per folder. Replaces `JsonLinesSink` and the
+  ledger and sync-state files.
+- `IFileStore<T>` and `ISyncStore<T>` replace `IRecordSink<T>`: a connector saves a read and the
+  mark that it is done in one call. `FileLedger` is now an in-memory index, rebuilt from the outbox.
+- `run_agent.py` reads the outbox (Python's `sqlite3`, read-only); run 1 is killed with `SIGKILL`
+  mid-read and restarted; new check: no file's events saved without its ledger entry. 19 checks.
+- `docker_check.py` reads the outbox through a throwaway container (the API's pinned Python image,
+  the agent's volume and user, no network); new check: WAL and `synchronous FULL` in the container.
+  17 checks.
+- ADR 011 accepted; ADRs 006 and 010 marked "replaced in part by 011".
+
+### Numbers measured (and how)
+
+- Tests: .NET 163 → 168 (+10 outbox; −3 JSON Lines sink and −2 ledger-file tests, whose code is
+  gone), Python 62.
+- `python3 -I tools/mutate.py "$PWD" outbox ledger connector scheduling worker options scheduling-setup`
+  (22:03–22:06 EST): 64 injected bugs, 64 caught. B9 (two threads on one connection) depends on
+  timing: caught in 3 runs out of 3.
+- A `dotnet fsi` probe of the bundled SQLite 3.53.4: `DEFAULT_WAL_SYNCHRONOUS=2` (FULL already),
+  `TEMP_STORE=1` (temporary files on disk unless `temp_store=MEMORY`).
+- `python3 -I tools/run_agent.py "$PWD"` (22:07 EST): **19/19** in 56 s. Killed once 1 of 31 files
+  was saved; the restarted agent read the other 30 in 6.8 s, each file once; 9,214 POS and 2,880
+  cooler rows stored once each; 17 shift versions. Run 2 as before: stuck 13.5 s and failed 33.5 s
+  after the link went quiet, the resent export read 17.5 s in, the cancelled shift 5.7 s after the
+  API came back, 17 → 18 versions.
+- Bugs put back by hand in the real run: U7 → 1 FAIL showing the exception, exit 1, in 1 s; W3 →
+  2 FAIL (the export read 63.5 s in, after the poll failed at 33.5 s); B2 (two transactions) →
+  **passed 3 of 3**, a negative result: each kill landed after 2–3 files, never between the two
+  commits. The unit test catches B2.
+- `python3 -I tools/docker_check.py "$PWD"` (22:13 EST): **17/17** in 157 s on arm64; every file
+  read 65 s after start; 122.5 MiB after reading the day.
+
+### Learned
+
+- One transaction makes "stored" and "marked done" a single fact. The keys still absorb repeats,
+  but a crash no longer creates any.
+- `INSERT OR IGNORE` skips more than repeated keys; `ON CONFLICT (key) DO NOTHING` skips only those.
+- A random kill rarely lands in a window a few milliseconds wide; a test that fails part-way on
+  purpose hits it every time. The real run finds wrong assumptions; the test proves the transaction.
+
+### Broke, and how it was fixed
+
+- Nothing in the code: it built, passed and survived the mutations first time. The weak spot found
+  is the real run's blind spot for B2 (above); it is recorded in ADR 011 rather than hidden.
+
+---
+
+## Fri Nov 27, 2026 (evening) — a test clean-up, and the real run becomes a CI check
+
+### Built
+
+- Test clean-up: read every group of tests whose names suggested overlap. Two removed, their one
+  unique assertion each moved to the test that covered the rest
+  (`A_failed_poll_is_logged_and_the_agent_keeps_ticking`, `Simulated_cooler_files_are_read_with_nothing_quarantined`);
+  one renamed, because it tests a content-type check its neighbour does not
+  (`An_answer_not_labelled_as_JSON_is_refused`); one Python test cut to its half that nothing else
+  covers (`test_the_rota_depends_on_the_seed`). The rest test different branches or the two sides
+  of a boundary.
+- `tools/run_agent.py` checks instead of printing: 18 PASS/FAIL checks, exit code 1 on any FAIL,
+  waits on events rather than fixed sleeps. Run 2 now hangs the API's link (a socket that accepts
+  and never answers) past the 30 s total timeout, cancels a shift and resends a till export during
+  the hang, then brings back a fresh API.
+- CI's third job, "Real run through an API outage", runs it on every push.
+- Polly's timeout events are logged as warnings (`SchedulingSetup.TimeoutsAreWarnings`); test
+  `Timeouts_are_warnings_so_one_failed_poll_is_one_error`, mutation U8. ADR 010 updated.
+
+### Numbers measured (and how)
+
+- Tests: .NET 164 → 163 (−2 duplicates, +1 for the timeout logging), Python 62 → 62.
+- `python3 -I tools/mutate.py "$PWD" worker sensor-parser timestamps scheduling scheduling-api connector scheduling-setup`
+  (17:47–17:56 EST): every injected bug caught, U8 included, so the removed tests guarded nothing
+  the others do not.
+- `python3 -I tools/run_agent.py "$PWD"` (18:05 EST): **18/18**. Stuck 13.4 s and failed 33.5 s
+  after the link went quiet; the export dropped mid-hang read 4 s after it landed; the cancelled
+  shift arrived 6.6 s after the API came back; 1 error for 1 failed poll. Same result in a clean
+  copy of the repo (no `.venv`, no state), as CI runs it.
+- The real run's own teeth, bugs put back by hand: U7 (startup crash) → 16 FAIL, exit 1; W3 (one
+  source stalls the rest) → 2 FAIL, exit 1.
+
+### Learned
+
+- A quiet link is a different outage from a refused one: only timeouts end the wait.
+- Count errors, not just failures: one outage had logged four errors.
+- Break the check, not only the code (see Broke).
+
+### Broke, and how it was fixed
+
+- The first real run with checks failed one: 4 errors for 1 failed poll (Polly logs every timeout
+  as an error). Fixed in the agent, not by loosening the check.
+- With W3 put back, all 18 checks still passed: the resent export was dropped before the hang began
+  and read on the tick before it. Now it is dropped once a poll is visibly stuck; W3 fails.
+- With U7 put back, the script crashed with a Python traceback instead of reporting FAIL, and
+  waited 120 s for an agent already dead. It now keeps the crash log and stops waiting when the
+  agent exits.
 
 ---
 
@@ -40,6 +148,8 @@ demo in `docs/demo-plan.md`.
   checks on **x86_64**: the arm64/amd64 question is closed.
 - `python3 -I tools/mutate.py "$PWD" <target>`, every target run against its file's final code
   (01:16–01:56 EST): **104 injected bugs, 104 caught**, the 7 mock-API ones through pytest.
+- CI for the 3e commit `0731537` (`gh run view 46073031910`, 16:55 EST): green; 62 Python,
+  163 .NET + 1 skipped (the raw UCI file is not in CI); **16/16** container checks on x86_64, 122 MiB.
 
 ### Learned
 

@@ -37,7 +37,7 @@ services:
       # The simulator's feeds only, read-only: the agent cannot change them, and the answer
       # key in data/out/truth/ is not mounted, so it does not exist inside the container.
       - ./data/out/feeds:/feeds:ro
-      # The agent's own state, kept across restarts and rebuilds.
+      # The agent's own state (outbox.db), kept across restarts and rebuilds.
       - agent-state:/var/lib/storebridge
     tmpfs:
       - /tmp

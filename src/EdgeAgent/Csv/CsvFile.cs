@@ -18,7 +18,7 @@ public sealed record QuarantinedRow(int Row, string Content, string Reason, stri
 /// A record read from one row of a file. Python equivalent: a <c>typing.Protocol</c> with a
 /// <c>source_row</c> attribute.
 /// </summary>
-public interface IFileRecord
+public interface IFileRecord : IRecord
 {
     /// <summary>Data row in the source file (1 = first row after the header).</summary>
     int SourceRow { get; }

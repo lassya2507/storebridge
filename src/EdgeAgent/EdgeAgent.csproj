@@ -7,6 +7,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- SQLite for the outbox (ADR 011). Brings its own native SQLite build, so the image needs none. -->
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.15" />
     <PackageReference Include="Microsoft.Extensions.Http.Resilience" Version="11.0.1" />
     <!-- Supplies .ValidateDataAnnotations(), so [Range] on EdgeAgentOptions is enforced at startup. -->

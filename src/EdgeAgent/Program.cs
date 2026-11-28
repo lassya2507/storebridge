@@ -10,9 +10,9 @@ var builder = Host.CreateApplicationBuilder(args);
 // is what makes time-based behaviour testable without sleeping.
 builder.Services.AddSingleton(TimeProvider.System);
 
-// The agent's settings (store, time zone, state folder) and every enabled feed (POS exports,
-// cooler sensors), each with its ledger and stand-in store. All settings are validated before
-// the host starts: a wrong one crashes at boot with a clear message, not at 03:00 in a store.
+// The agent's settings (store, time zone, state folder), its outbox (outbox.db), and every
+// enabled feed (POS exports, cooler sensors, the scheduling API). All settings are validated
+// before the host starts: a wrong one crashes at boot with a clear message, not at 03:00 in a store.
 builder.Services.AddEdgeAgent(builder.Configuration);
 
 builder.Services.AddHostedService<Worker>();

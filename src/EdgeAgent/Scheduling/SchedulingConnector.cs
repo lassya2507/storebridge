@@ -5,7 +5,7 @@ using EdgeAgent.Csv;
 
 namespace EdgeAgent.Scheduling;
 
-/// <summary>What the connector remembers between polls, kept in the agent's state folder.</summary>
+/// <summary>What the connector remembers between polls, saved in the outbox as JSON.</summary>
 /// <param name="Watermark">The latest <c>updated_at</c> stored so far, on the API's clock; null before the first sync.</param>
 /// <param name="Recent">
 /// Keys stored within the lookback before the watermark, each with its <c>updated_at</c>, so what
@@ -24,7 +24,7 @@ public sealed record SyncState(
 
 /// <summary>
 /// Pulls staff shifts from the store's scheduling API: only what changed since the last poll,
-/// page by page, storing each page before remembering how far it got.
+/// page by page, saving each page with the sync state it moves to, in one transaction.
 /// </summary>
 /// <remarks>
 /// It asks for changes since the watermark minus a lookback, because a server can stamp a change
@@ -34,7 +34,7 @@ public sealed record SyncState(
 /// </remarks>
 public sealed class SchedulingConnector : IConnector
 {
-    public const string StateFile = "scheduling-sync.json";
+    public const string ConnectorName = "Scheduling";
 
     /// <summary>Named on stored shifts and quarantine entries.</summary>
     public const string Source = "scheduling-api";
@@ -43,34 +43,31 @@ public sealed class SchedulingConnector : IConnector
     private const int MaxQuarantinedContent = 2000;
 
     private readonly Func<HttpClient> _newClient;
-    private readonly IRecordSink<Shift> _sink;
+    private readonly ISyncStore<Shift> _store;
     private readonly SchedulingApiOptions _options;
     private readonly string _storeId;
-    private readonly string _statePath;
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
     private SyncState _state;
     private DateTimeOffset _nextPollAt = DateTimeOffset.MinValue;
 
     /// <param name="newClient">A client for the API, with token, retries and timeouts in its pipeline.</param>
+    /// <param name="store">Where each page and the sync state after it are saved; the state is loaded from it.</param>
     public SchedulingConnector(
-        Func<HttpClient> newClient, IRecordSink<Shift> sink, SchedulingApiOptions options, string storeId,
-        string stateFolder, TimeProvider time, ILogger logger)
+        Func<HttpClient> newClient, ISyncStore<Shift> store, SchedulingApiOptions options, string storeId,
+        TimeProvider time, ILogger logger)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
-        ArgumentException.ThrowIfNullOrWhiteSpace(stateFolder);
         _newClient = newClient ?? throw new ArgumentNullException(nameof(newClient));
-        _sink = sink ?? throw new ArgumentNullException(nameof(sink));
+        _store = store ?? throw new ArgumentNullException(nameof(store));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _storeId = storeId;
         _time = time ?? throw new ArgumentNullException(nameof(time));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
-        Directory.CreateDirectory(stateFolder);
-        _statePath = Path.Combine(stateFolder, StateFile);
-        _state = Load(_statePath, logger);
+        _state = Load(store.LoadState(), logger);
     }
 
-    public string Name => "Scheduling";
+    public string Name => ConnectorName;
 
     public SyncState State => _state;
 
@@ -100,8 +97,7 @@ public sealed class SchedulingConnector : IConnector
         {
             if (++pages > _options.MaxPagesPerPoll)
             {
-                _state = _state with { Cursor = cursor, CursorSince = since };
-                Save(_statePath, _state);
+                Save(_state with { Cursor = cursor, CursorSince = since }, page: null);
                 _logger.LogWarning("{Name}: stopped after {Pages} pages; the next poll carries on from there", Name, _options.MaxPagesPerPoll);
                 break;
             }
@@ -115,8 +111,7 @@ public sealed class SchedulingConnector : IConnector
             catch (HttpRequestException e) when (resuming && pages == 1 && e.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Gone)
             {
                 // A saved cursor can expire. Forget it; the next poll starts again from the watermark.
-                _state = _state with { Cursor = null, CursorSince = null };
-                Save(_statePath, _state);
+                Save(_state with { Cursor = null, CursorSince = null }, page: null);
                 throw;
             }
             if (next is not null && next == cursor)
@@ -125,9 +120,8 @@ public sealed class SchedulingConnector : IConnector
             }
 
             var page = Map(items, firstRow: stored + quarantined + skipped + 1, ref last);
-            _sink.Store(new SourceRead<Shift>(Source, page.Shifts, page.Quarantined, ResolvedCutOffRow: null));
-            _state = Advance(_state, page, last?.At);
-            Save(_statePath, _state); // only after the page is stored: the same order as the file ledger
+            // The page's shifts and the state they move the sync to, in one transaction.
+            Save(Advance(_state, page, last?.At), new SourceRead<Shift>(Source, page.Shifts, page.Quarantined, ResolvedCutOffRow: null));
             (stored, quarantined, skipped) = (stored + page.Shifts.Count, quarantined + page.Quarantined.Count, skipped + page.Skipped);
             cursor = next;
         }
@@ -251,37 +245,32 @@ public sealed class SchedulingConnector : IConnector
         }
     }
 
-    private static SyncState Load(string path, ILogger logger)
+    private static SyncState Load(string? json, ILogger logger)
     {
-        if (!File.Exists(path))
+        if (json is null)
         {
             return SyncState.Empty;
         }
         try
         {
-            var state = JsonSerializer.Deserialize<SyncState>(File.ReadAllBytes(path));
+            var state = JsonSerializer.Deserialize<SyncState>(json);
             return state is { Recent: not null } ? state : SyncState.Empty;
         }
         catch (JsonException)
         {
             // Unsure means start over: everything is fetched again and the keys absorb the repeats.
-            logger.LogWarning("Scheduling: {File} is unreadable; syncing from the start", StateFile);
+            logger.LogWarning("Scheduling: the saved sync state is unreadable; syncing from the start");
             return SyncState.Empty;
         }
     }
 
     /// <summary>
-    /// Writes a new file and renames it over the old one, so a crash leaves the old state or the
-    /// new, never half of one. Python equivalent: write a temp file, fsync it, os.replace.
+    /// Saves the state, with the page that moved it if there is one, then adopts it. If saving
+    /// throws, the connector keeps the state it had: memory never gets ahead of the outbox.
     /// </summary>
-    private static void Save(string path, SyncState state)
+    private void Save(SyncState state, SourceRead<Shift>? page)
     {
-        var temp = path + ".tmp";
-        using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-            JsonSerializer.Serialize(stream, state);
-            stream.Flush(flushToDisk: true);
-        }
-        File.Move(temp, path, overwrite: true);
+        _store.Save(JsonSerializer.Serialize(state), page);
+        _state = state;
     }
 }

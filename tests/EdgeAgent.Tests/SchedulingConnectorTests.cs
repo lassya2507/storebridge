@@ -11,26 +11,21 @@ public sealed class SchedulingConnectorTests : IDisposable
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private readonly DirectoryInfo _state = Directory.CreateTempSubdirectory("storebridge-schedule-");
     private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 11, 23, 12, 0, 0, TimeSpan.Zero));
     private readonly FakeSchedulingApi _api = new();
-    private readonly FakeSink<Shift> _sink = new();
+    private readonly FakeSyncStore<Shift> _store = new();
     private readonly ListLogger<SchedulingConnector> _logger = new();
     private readonly SchedulingApiOptions _options = new() { PageSize = 2, PollEverySeconds = 300, LookbackSeconds = 300 };
 
-    public void Dispose()
-    {
-        _api.Dispose();
-        _state.Delete(recursive: true);
-    }
+    public void Dispose() => _api.Dispose();
 
     private SchedulingConnector NewConnector() => new(
         () => new HttpClient(_api, disposeHandler: false) { BaseAddress = new Uri("https://scheduling.test/") },
-        _sink, _options, "STORE-001", _state.FullName, _time, _logger);
+        _store, _options, "STORE-001", _time, _logger);
 
     private static DateTimeOffset At(string utc) => DateTimeOffset.Parse(utc, CultureInfo.InvariantCulture);
 
-    private List<string> StoredIds() => [.. _sink.Stored.SelectMany(s => s.Records).Select(r => r.ShiftId)];
+    private List<string> StoredIds() => [.. _store.Stored.SelectMany(s => s.Records).Select(r => r.ShiftId)];
 
     private async Task NextPollAsync(SchedulingConnector connector)
     {
@@ -65,7 +60,7 @@ public sealed class SchedulingConnectorTests : IDisposable
 
         // The watermark, 09:12, minus the five-minute lookback.
         Assert.Contains("updated_since=2026-11-23T09%3A07%3A00Z", _api.Requests[0].Query, StringComparison.Ordinal);
-        var later = Assert.Single(_sink.Stored[1].Records); // shift 2 came back in the overlap and was skipped
+        var later = Assert.Single(_store.Stored[1].Records); // shift 2 came back in the overlap and was skipped
         Assert.Equal(("SH-001", "cancelled"), (later.ShiftId, later.Status));
     }
 
@@ -93,7 +88,7 @@ public sealed class SchedulingConnectorTests : IDisposable
         await NextPollAsync(connector); // the lookback returns all three again
 
         Assert.Equal(["SH-001", "SH-003"], StoredIds());
-        var bad = Assert.Single(_sink.Stored.SelectMany(s => s.Quarantined));
+        var bad = Assert.Single(_store.Stored.SelectMany(s => s.Quarantined));
         Assert.Contains("'store_id' is not this store", bad.Reason, StringComparison.Ordinal);
         Assert.Contains("SH-002", bad.Content, StringComparison.Ordinal); // the raw item, for store IT to see
         Assert.DoesNotContain(_logger.Entries, e => e.Contains("EMP-", StringComparison.Ordinal)); // staff IDs never logged
@@ -118,13 +113,13 @@ public sealed class SchedulingConnectorTests : IDisposable
     public async Task If_storing_fails_the_watermark_does_not_move()
     {
         _api.Shifts.Add(Shift(1, "2026-11-23T09:00:00Z"));
-        _sink.Fail = true; // e.g. the disk is full
+        _store.Fail = true; // e.g. the disk is full
         var connector = NewConnector();
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => connector.PollAsync(Ct));
 
-        Assert.Null(connector.State.Watermark);
-        Assert.False(File.Exists(Path.Combine(_state.FullName, SchedulingConnector.StateFile)));
+        Assert.Null(connector.State.Watermark); // not even in memory
+        Assert.Null(_store.State);
     }
 
     [Fact]
@@ -134,16 +129,16 @@ public sealed class SchedulingConnectorTests : IDisposable
         await NewConnector().PollAsync(Ct);
         _api.Requests.Clear();
 
-        await NewConnector().PollAsync(Ct); // a new process, the same state folder
+        await NewConnector().PollAsync(Ct); // a new process, the same outbox
 
         Assert.Contains("updated_since=", _api.Requests[0].Query, StringComparison.Ordinal);
         Assert.Equal(["SH-001", "SH-002"], StoredIds());
     }
 
     [Fact]
-    public async Task An_unreadable_state_file_means_a_full_sync_not_a_crash()
+    public async Task An_unreadable_saved_state_means_a_full_sync_not_a_crash()
     {
-        await File.WriteAllTextAsync(Path.Combine(_state.FullName, SchedulingConnector.StateFile), "{half a wri", Ct);
+        _store.State = "{half a wri"; // e.g. saved by an agent whose state had another shape
         _api.Shifts.Add(Shift(1, "2026-11-23T09:00:00Z"));
 
         await NewConnector().PollAsync(Ct);
@@ -162,7 +157,7 @@ public sealed class SchedulingConnectorTests : IDisposable
         await Assert.ThrowsAsync<InvalidDataException>(() => connector.PollAsync(Ct));
 
         Assert.Null(connector.State.Watermark);
-        Assert.Empty(_sink.Stored);
+        Assert.Empty(_store.Stored);
     }
 
     [Theory]
@@ -176,11 +171,15 @@ public sealed class SchedulingConnectorTests : IDisposable
         _api.Override = _ => Json(body);
 
         await Assert.ThrowsAsync<InvalidDataException>(() => NewConnector().PollAsync(Ct));
-        Assert.Empty(_sink.Stored);
+        Assert.Empty(_store.Stored);
     }
 
+    /// <summary>
+    /// A proxy's login page answers 200 as text/html. That is refused on its content type, before
+    /// any parsing; the "not json" case above is labelled JSON and fails to parse.
+    /// </summary>
     [Fact]
-    public async Task An_answer_that_is_not_JSON_is_refused()
+    public async Task An_answer_not_labelled_as_JSON_is_refused()
     {
         _api.Override = _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<html>login</html>") };
 

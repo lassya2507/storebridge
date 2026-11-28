@@ -1,7 +1,7 @@
 # 010 — The REST connector: tokens, retries and incremental sync for the scheduling API
 
 - **Date:** 2026-11-27
-- **Status:** accepted
+- **Status:** accepted; how the sync state is saved (decision 3) replaced by 011: with each page, in one transaction
 
 ## Context
 
@@ -17,7 +17,8 @@ to a shift, store each version once, and never let a slow API hold up the till a
    early), and once more if the API answers 401. A second 401 is returned as a failure.
 2. **Retries**: Microsoft's standard resilience handler: 3 retries with exponential backoff and
    jitter, `Retry-After` honoured, a 10 s limit per attempt and 30 s in total, and a circuit
-   breaker. Redirects are not followed, and answers over 1 MiB are refused.
+   breaker. Redirects are not followed, and answers over 1 MiB are refused. The library's timeout
+   events are logged as warnings: a poll that fails is one error, logged by the Worker.
 3. **Incremental sync**: ask for changes since the watermark (the latest `updated_at` stored, on the
    API's clock) minus a 5-minute lookback. Versions the overlap returns again are recognised by key
    and skipped. Pages are keyset-paged by (`updated_at`, `shift_id`). Each page is stored, then the
@@ -62,17 +63,20 @@ bank never freezes the rest of the app.
 
 - `SchedulingSetupTests`: with retries set 10 ms apart, a 429 carrying `Retry-After: 1` waited at
   least 0.9 s, so the header is honoured; tokens were requested twice (start, and after the 401).
-- `python3 -I tools/run_agent.py "$PWD"`: the real agent and API over HTTP, with faults on. The API
-  answered 401 once (restarted mid-run, forgetting its tokens), 429 three times and 503 three
-  times. The agent stored all 17 shifts, then exactly 1 new version after a call-out, with 0
-  failed polls.
+- `python3 -I tools/run_agent.py "$PWD"` (18:05 EST): the real agent and API over HTTP, faults on,
+  **18/18 checks**. Run 1 rode out 429 ×2 and 503 ×2 with no failed poll. In run 2 the API's link
+  went quiet: a poll was stuck after 13.4 s and failed at 33.5 s (the 30 s total timeout), a till
+  export dropped mid-hang was read 4 s later, and the shift cancelled during the outage arrived
+  6.6 s after a fresh API came back (401 once, then a new token). 17 → 18 versions, no key twice.
 - `python3 -I tools/docker_check.py "$PWD"`: 16/16, the 17 shifts arriving over the Compose network.
 
-Two faults were found only by running the real thing:
+Three faults were found only by running the real thing:
 - the retry settings overload throws when its configuration section is absent, as in production;
-- the in-turn Worker loop starved the file feeds.
+- the in-turn Worker loop starved the file feeds;
+- one outage logged four errors, because the library logs every timeout as an error.
 
-Both now have tests (mutations U7, W3).
+Each now has a unit test (mutations U7, W3, U8). The real run is a CI job too: with U7 or W3 put
+back it fails (16 and 2 checks), so a fourth such fault would turn the build red.
 
 **Harder:** the secret is an environment variable, which `docker inspect` shows; Docker secrets or
 Azure Key Vault replace it in the Should tier. A quarantined item is remembered with the watermark's

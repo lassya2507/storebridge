@@ -1,12 +1,18 @@
-"""Run the real edge agent against the simulator's store-day, twice, and stop it like `docker stop`.
+"""Run the real edge agent on the simulated store-day, three times, and check what it saved.
 
 Usage (from the repo root):  python3 -I tools/run_agent.py "$PWD"
-Needs the simulator output: .venv/bin/python -m sim.run --seed 1 --date 2026-11-23 --stores 1
-Deletes and rebuilds data/agent-state/ (git-ignored) each time.
+Needs the simulator output:  python -m sim.run --seed 1 --date 2026-11-23 --stores 1
+Prints PASS or FAIL per check and exits 1 if any fails; CI runs it on every push. If the agent
+exits by itself, the run stops there with one FAIL and the end of the agent's log: every later
+check needs it running. Rebuilds data/agent-state/ (git-ignored): the outbox and each run's log.
 
-The scheduling API runs too, over real HTTP, with faults on: every 4th call answers 503, more than
-2 calls a second answer 429, and tokens last 60 s. Between the runs one shift is cancelled; halfway
-through run 2 the API restarts, forgetting every token it issued.
+The scheduling API runs over real HTTP with its faults on: every 4th call answers 503, more than 2
+calls a second answer 429, tokens last 60 s. Run 1 is killed with SIGKILL as soon as it has saved
+its first file, as a power cut would stop it, and run 1b reads the rest of the day. Run 2 restarts
+the agent, and part-way the API's port goes quiet for longer than the agent's retries: it accepts
+connections and never answers, as a dropped Wi-Fi link does. While it is quiet a shift is
+cancelled and the till resends an export. Then a fresh API comes back, knowing none of the tokens
+it issued before. Everything is counted in the agent's outbox, data/agent-state/outbox.db.
 """
 import json
 import os
@@ -14,53 +20,48 @@ import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections import Counter
+from collections import Counter, namedtuple
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 root = Path(sys.argv[1])
 out = root / "src/EdgeAgent/bin/Debug/net10.0"
 state = root / "data/agent-state"
-day = root / "data/out/feeds/2026-11-23/STORE-001"
-# A temporary copy of the scheduling system's data, so editing a shift never touches the simulator output.
-api_data = Path(tempfile.mkdtemp(prefix="storebridge-api-")) / "systems"
+outbox = state / "outbox.db"
+# Copies of the store's feeds and the scheduling system's data: the run adds a file and cancels a
+# shift, and the simulator output must stay as generated.
+work = Path(tempfile.mkdtemp(prefix="storebridge-run-"))
+feeds, api_data = work / "feeds", work / "systems"
+FEEDS = {"POS": ("pos", "PosLine"), "Cooler": ("sensors", "SensorReading")}  # connector: (folder, event type)
 
 subprocess.run(["dotnet", "build", str(root / "src/EdgeAgent"), "-v", "q", "-nologo"], check=True, capture_output=True)
 shutil.rmtree(state, ignore_errors=True)  # start from a clean state folder
+shutil.copytree(root / "data/out/feeds/2026-11-23/STORE-001", feeds)
 shutil.copytree(root / "data/out/systems/2026-11-23", api_data)
 shifts_file = api_data / "STORE-001/shifts.json"
+# Counted from the files, not by the agent's parser: newline-terminated lines minus the header.
+expected = {name: (len(list((feeds / folder).glob("*.csv"))),
+                   sum(f.read_bytes().count(b"\n") - 1 for f in (feeds / folder).glob("*.csv")))
+            for name, (folder, _) in FEEDS.items()}
 
 with socket.socket() as s:  # a free port for the API
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
 secret = secrets.token_urlsafe(32)  # made up per run; never written to disk
-api_env = dict(os.environ, SCHEDULING_CLIENT_ID="edge-agent", SCHEDULING_CLIENT_SECRET=secret)
-served = Counter()
-
-
-def start_api():
-    return subprocess.Popen(
-        [str(root / ".venv/bin/python"), "-m", "sim.scheduling_api", "--data", str(api_data), "--port", str(port),
-         "--fail-every", "4", "--rate-limit", "2", "--token-ttl", "60", "--page-size", "5"],
-        cwd=root, env=api_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-
-
-def stop_api(api):
-    api.send_signal(signal.SIGTERM)
-    _, log = api.communicate(timeout=10)
-    served.update(line.rsplit(" ", 1)[-1] for line in log.splitlines() if line.count(" ") >= 2)
-
-
 env = dict(os.environ,
            EdgeAgent__HeartbeatSeconds="2",
            EdgeAgent__StateFolder=str(state),
-           EdgeAgent__PosDrop__DropFolder=str(day / "pos"),
+           EdgeAgent__PosDrop__DropFolder=str(feeds / "pos"),
            EdgeAgent__PosDrop__SettleSeconds="1",
            EdgeAgent__PosDrop__UnterminatedAfterSeconds="10",
-           EdgeAgent__CoolerDrop__DropFolder=str(day / "sensors"),
+           EdgeAgent__CoolerDrop__DropFolder=str(feeds / "sensors"),
            EdgeAgent__CoolerDrop__SettleSeconds="1",
            EdgeAgent__CoolerDrop__UnterminatedAfterSeconds="10",
            EdgeAgent__Scheduling__Enabled="true",
@@ -70,55 +71,303 @@ env = dict(os.environ,
            EdgeAgent__Scheduling__ClientSecret=secret,
            EdgeAgent__Scheduling__PollEverySeconds="2",
            EdgeAgent__Scheduling__PageSize="5")
+results = []
 
 
-def count(name):
-    p = state / name
-    return sum(1 for _ in p.open()) if p.exists() else 0
+def check(name, ok, detail=""):
+    results.append(bool(ok))
+    print(f"{'PASS' if ok else 'FAIL'}  {name}{'  (' + detail + ')' if detail else ''}")
 
 
-def outcomes(ledger):
-    tally = {}
-    for line in (state / ledger).open():
-        o = json.loads(line)["Outcome"]
-        tally[o] = tally.get(o, 0) + 1
-    return tally
+def wait_for(condition, timeout, unless=lambda: False, step=0.2):
+    """Seconds until condition() held; None if it did not within the timeout, or unless() held first."""
+    start = time.monotonic()
+    while time.monotonic() - start < timeout and not unless():
+        if condition():
+            return round(time.monotonic() - start, 1)
+        time.sleep(step)
+    return None
 
 
-api = start_api()
-time.sleep(1)
-for run in (1, 2):
-    if run == 2:
-        # A call-out after the first run: one more shift cancelled, stamped later than anything so far.
-        doc = json.loads(shifts_file.read_text())
-        target = next(s for s in doc["shifts"] if s["status"] == "scheduled")
-        target.update(status="cancelled", updated_at="2026-11-23T15:30:00Z")
-        shifts_file.write_text(json.dumps(doc))
-    # cwd = the build output, as WORKDIR /app is in the container, so appsettings.json is found.
-    agent = subprocess.Popen(["dotnet", "EdgeAgent.dll"], cwd=out, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if run == 2:
-        time.sleep(4)
-        stop_api(api)  # the vendor restarts its API: every token it issued is gone
-        api = start_api()
-        time.sleep(6)
-    else:
-        time.sleep(10)
-    agent.send_signal(signal.SIGTERM)  # what `docker stop` sends
-    log, _ = agent.communicate(timeout=30)
-    print(f"run {run}: exit code {agent.returncode}")
-    print(f"   POS:        ledger {outcomes('pos-ledger.jsonl')}; lines {count('pos-lines.jsonl'):,}; "
-          f"quarantine {count('pos-quarantine.jsonl'):,}")
-    print(f"   Cooler:     ledger {outcomes('cooler-ledger.jsonl')}; readings {count('cooler-readings.jsonl'):,}; "
-          f"quarantine {count('cooler-quarantine.jsonl'):,}")
-    sync = json.loads((state / "scheduling-sync.json").read_text()) if (state / "scheduling-sync.json").exists() else {}
-    print(f"   Scheduling: shift versions {count('schedule-shifts.jsonl')}; quarantine {count('schedule-quarantine.jsonl')}; "
-          f"watermark {sync.get('Watermark')}")
-    (state / f"agent-run{run}.log").write_text(log)  # git-ignored, for a closer look
-    errors = [l for l in log.splitlines() if "fail" in l.lower() or "error" in l.lower()]
-    print(f"   log: {len(errors)} error lines, {sum('poll failed' in l for l in log.splitlines())} failed polls "
-          f"(data/agent-state/agent-run{run}.log); started with: "
-          + next((l.strip() for l in log.splitlines() if "Connectors:" in l), "?"))
-stop_api(api)
-shifts = json.loads(shifts_file.read_text())["shifts"]
-shutil.rmtree(api_data.parent, ignore_errors=True)
-print(f"API answers over both runs: {dict(sorted(served.items()))}; the API holds {len(shifts)} shifts")
+Saved = namedtuple("Saved", "files counts shifts sources")
+
+
+def saved():
+    """What the agent has saved so far, read in one transaction so every part is from the same moment.
+
+    files: (connector, path, outcome) per ledger entry, oldest first. counts: events per
+    (connector, type). shifts: the stored shift versions. sources: (connector, file) with events.
+    """
+    if not outbox.exists():
+        return Saved([], Counter(), [], set())
+    with closing(sqlite3.connect(f"{outbox.as_uri()}?mode=ro", uri=True, timeout=10, autocommit=True)) as db:
+        db.execute("BEGIN")
+        if db.execute("PRAGMA user_version").fetchone()[0] == 0:  # the agent is still creating its tables
+            return Saved([], Counter(), [], set())
+        return Saved(
+            db.execute("SELECT connector, path, outcome FROM files ORDER BY seq").fetchall(),
+            Counter({(c, t): n for c, t, n in db.execute("SELECT connector, type, count(*) FROM events GROUP BY 1, 2")}),
+            [json.loads(p) for (p,) in db.execute("SELECT payload FROM events WHERE type = 'Shift'")],
+            set(db.execute("SELECT DISTINCT connector, source FROM events WHERE connector != 'Scheduling'")))
+
+
+def ledger(s, name):
+    """A file connector's ledger: (file name, outcome) per entry, oldest first."""
+    return [(Path(path).name, outcome) for connector, path, outcome in s.files if connector == name]
+
+
+def listening():
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+class Api:
+    """The simulated scheduling API as a process. Its log (method, path, status) goes to a file."""
+
+    def __init__(self, name):
+        self.log = work / f"{name}.log"
+        self._log_file = self.log.open("w")
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "sim.scheduling_api", "--data", str(api_data), "--port", str(port),
+             "--fail-every", "4", "--rate-limit", "2", "--token-ttl", "60", "--page-size", "5"],
+            cwd=root, env=dict(os.environ, SCHEDULING_CLIENT_ID="edge-agent", SCHEDULING_CLIENT_SECRET=secret),
+            stdout=subprocess.DEVNULL, stderr=self._log_file)
+        if wait_for(lambda: self.proc.poll() is not None or listening(), 15) is None or self.proc.poll() is not None:
+            # Its log is in the temporary folder, which is deleted on the way out: show it now.
+            sys.exit(f"the scheduling API did not start; its log:\n{self.log.read_text()[-2000:]}")
+
+    def stop(self):
+        """Stops it and returns its answers counted by status code."""
+        self.proc.send_signal(signal.SIGTERM)
+        self.proc.wait(timeout=10)
+        self._log_file.close()
+        return Counter(line.rsplit(" ", 1)[-1] for line in self.log.read_text().splitlines() if line.count(" ") >= 2)
+
+
+class Agent:
+    """The real agent, started from its build output as WORKDIR /app is in the container."""
+
+    def __init__(self, run):
+        self.run, self.lines, self.started = run, [], time.monotonic()
+        self.proc = subprocess.Popen(["dotnet", "EdgeAgent.dll"], cwd=out, env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            self.lines.append(line.rstrip("\n"))
+
+    def logged(self, text):
+        return sum(text in line for line in list(self.lines))
+
+    def exited(self):
+        return self.proc.poll() is not None
+
+    def stop(self):
+        """SIGTERM, which is what `docker stop` sends; nothing if it already exited. Returns the exit code."""
+        self.proc.send_signal(signal.SIGTERM)
+        return self._finish()
+
+    def kill(self):
+        """SIGKILL, as a power cut would stop it: no shutdown code runs, nothing is closed."""
+        self.proc.kill()
+        return self._finish()
+
+    def _finish(self):
+        code = self.proc.wait(timeout=30)
+        self.reader.join(timeout=10)
+        state.mkdir(parents=True, exist_ok=True)  # an agent that crashed at startup never made it
+        (state / f"agent-run{self.run}.log").write_text("\n".join(self.lines) + "\n")  # git-ignored
+        return code
+
+
+class AgentDied(Exception):
+    """The agent exited by itself. Every later check needs it running, so the run stops here."""
+
+    def __init__(self, agent):
+        super().__init__(f"agent run {agent.run} exited by itself")
+        self.agent, self.after = agent, round(time.monotonic() - agent.started, 1)
+
+
+def alive(agent):
+    """Called after every wait, because a wait also ends early when the agent has exited."""
+    if agent.exited():
+        raise AgentDied(agent)
+
+
+def describe(code):
+    """An exit code as people read it: a negative one is the signal that ended the process."""
+    return f"{code} ({signal.Signals(-code).name})" if code < 0 else str(code)
+
+
+def quiet_port():
+    """Accepts connections on the API's port and never answers: a link that has gone quiet."""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(64)
+    return s
+
+
+def shifts_missing(s):
+    """Shift versions the scheduling system holds now that the agent has not stored."""
+    want = {(x["shift_id"], x["status"], datetime.fromisoformat(x["updated_at"]))
+            for x in json.loads(shifts_file.read_text())["shifts"]}
+    have = {(x["ShiftId"], x["Status"], datetime.fromisoformat(x["UpdatedAtUtc"])) for x in s.shifts}
+    return want - have
+
+
+def errors_and_failed_polls(lines):
+    # The console logger starts an error entry with "fail:"; the message is on the next line.
+    return sum("fail: " in l for l in lines), sum("Scheduling: poll failed" in l for l in lines)
+
+
+def all_read(s):
+    return all(len(ledger(s, name)) >= files for name, (files, _) in expected.items()) and not shifts_missing(s)
+
+
+agent = api = quiet = crashed = None
+try:
+    # --- Run 1: killed hard part-way through the day, then started again ------------------------
+    api = Api("api-run1")
+    agent = Agent("1")
+    # Watched closely (every 5 ms), so the kill lands while the rest of the day's files are being read.
+    wait_for(lambda: agent.logged("POS file ") >= 1, 60, unless=agent.exited, step=0.005)
+    alive(agent)
+    killed_lines, killed_code = list(agent.lines), agent.kill()
+    after_kill = saved()
+    agent = Agent("1b")
+    read_in = wait_for(lambda: all_read(saved()), 120, unless=agent.exited)
+    alive(agent)
+    code = agent.stop()
+    lines1 = killed_lines + agent.lines  # after it stopped: shutdown messages count too
+    agent = None
+    served1 = api.stop()
+    api = None
+    print(next((l.strip() for l in lines1 if "Connectors:" in l), "no 'Connectors:' line in the log"))
+    print(next((l.strip() for l in lines1 if "Outbox outbox.db:" in l), "no 'Outbox' line in the log"))
+
+    # A file counts as done only with its ledger entry. Events whose file has none were stored
+    # without being marked done: what one transaction per read rules out.
+    done = {(c, Path(p).name) for c, p, outcome in after_kill.files if outcome == "Processed"}
+    files_total = sum(f for f, _ in expected.values())
+    check("run 1: killed mid-read, no file's events were saved without its ledger entry",
+          killed_code == -signal.SIGKILL and not after_kill.sources - done,
+          f"SIGKILL once {len(done)} of {files_total} files were saved; "
+          f"{len(after_kill.sources - done)} files had events but no ledger entry")
+    check("run 1b: the restarted agent read everything", read_in is not None,
+          f"{files_total} files and every shift in {read_in} s")
+    after1 = saved()
+    for name, (_, event_type) in FEEDS.items():
+        files, rows = expected[name]
+        entries = ledger(after1, name)
+        processed = [f for f, outcome in entries if outcome == "Processed"]
+        check(f"run 1b: {name}: every file processed exactly once, across the kill",
+              len(processed) == files == len(set(processed)), f"{len(entries)} ledger entries for {files} files")
+        stored, quarantined = after1.counts[(name, event_type)], after1.counts[(name, "Quarantined")]
+        check(f"run 1b: {name}: every row accounted for", stored + quarantined == rows,
+              f"{stored:,} stored + {quarantined:,} quarantined = {rows:,} rows")
+    api_versions = len(json.loads(shifts_file.read_text())["shifts"])
+    versions = after1.counts[("Scheduling", "Shift")]
+    check("run 1b: Scheduling: every shift stored once, none quarantined",
+          not shifts_missing(after1) and versions == api_versions and not after1.counts[("Scheduling", "Quarantined")],
+          f"{versions} versions stored, {api_versions} in the scheduling system")
+    errors, failed = errors_and_failed_polls(lines1)
+    check("run 1: retries rode out the API's faults; no poll failed",
+          served1["429"] >= 1 and served1["503"] >= 1 and failed == 0 and errors == 0,
+          f"429 x{served1['429']}, 503 x{served1['503']}, {failed} failed polls, {errors} errors")
+    check("run 1b: stops cleanly on SIGTERM, like docker stop", code == 0, f"exit code {code}")
+
+    # --- Run 2: a restart, then the API's link goes quiet for longer than the retries ------------
+    api = Api("api-run2-before")
+    agent = Agent("2")
+    first_poll = wait_for(lambda: agent.logged("shift versions stored") >= 1, 60, unless=agent.exited)
+    alive(agent)
+    served2 = api.stop()
+    api = None
+    quiet = quiet_port()
+    went_quiet = time.monotonic()
+
+    # While the agent cannot reach the API, a call-out cancels a shift, stamped later than anything so far.
+    doc = json.loads(shifts_file.read_text())
+    next(s for s in doc["shifts"] if s["status"] == "scheduled").update(status="cancelled", updated_at="2026-11-23T15:30:00Z")
+    shifts_file.write_text(json.dumps(doc))
+    # Once a poll is stuck on the quiet link (its first attempt has timed out), the till resends an
+    # export. Reading it now needs the agent to keep ticking during the hang; dropped any earlier,
+    # it was read on the tick before the hang began, and a stalled agent passed (2026-11-27).
+    stuck = wait_for(lambda: agent.logged("EventName: 'OnTimeout'") >= 1, 60, unless=agent.exited)
+    alive(agent)
+    resent = feeds / "pos" / "pos_resent.csv"
+    shutil.copyfile(sorted((feeds / "pos").glob("*.csv"))[0], resent)
+
+    file_read = poll_failed = None
+    while time.monotonic() - went_quiet < 120 and (file_read is None or poll_failed is None) and not agent.exited():
+        t = round(time.monotonic() - went_quiet, 1)
+        if file_read is None and any(f == resent.name for f, _ in ledger(saved(), "POS")):
+            file_read = t
+        if poll_failed is None and agent.logged("Scheduling: poll failed"):
+            poll_failed = t
+        time.sleep(0.2)
+    alive(agent)
+
+    quiet.close()
+    quiet = None
+    api = Api("api-run2-after")  # a fresh process: every token it issued before is forgotten
+    caught_up = wait_for(lambda: not shifts_missing(saved()), 60, unless=agent.exited)
+    alive(agent)
+    code = agent.stop()
+    lines2 = list(agent.lines)
+    errors, failed = errors_and_failed_polls(lines2)
+    agent = None
+    served2 += api.stop()
+    api = None
+
+    check("run 2: the restarted agent polled the API before the outage", first_poll is not None, f"{first_poll} s after start")
+    check("run 2: the outage was real: a poll got stuck, then failed", stuck is not None and poll_failed is not None,
+          f"stuck {stuck} s and failed {poll_failed} s after the link went quiet")
+    check("run 2: the till kept being read while the API hung", file_read is not None and poll_failed is not None
+          and file_read < poll_failed, f"export resent once the poll was stuck, read {file_read} s in; "
+          f"the API poll failed {poll_failed} s in")
+    check("run 2: the only errors are the outage's failed polls", errors == failed, f"{errors} errors, {failed} failed polls")
+    after2 = saved()
+    new_entries = ledger(after2, "POS")[len(ledger(after1, "POS")):]
+    check("run 2: the resent export was recognised, nothing stored again",
+          [outcome for _, outcome in new_entries] == ["Duplicate"] and ledger(after2, "Cooler") == ledger(after1, "Cooler")
+          and all(after2.counts[(n, t)] == after1.counts[(n, t)] for n in FEEDS for t in (FEEDS[n][1], "Quarantined")),
+          f"new POS ledger entries: {[outcome for _, outcome in new_entries]}")
+    check("run 2: the shift cancelled during the outage arrived once the API was back", caught_up is not None,
+          f"{caught_up} s after it came back")
+    check("run 2: exactly one new shift version", after2.counts[("Scheduling", "Shift")] == versions + 1,
+          f"{versions} -> {after2.counts[('Scheduling', 'Shift')]} versions")
+    check("run 2: the new API refused the old token, and the agent got a new one", served2["401"] >= 1,
+          f"401 x{served2['401']}")
+    check("run 2: stops cleanly on SIGTERM, like docker stop", code == 0, f"exit code {code}")
+
+    logs = lines1 + lines2
+    check("logs never contain a staff ID or the secret",
+          not any("EMP-" in l or secret in l for l in logs), f"{len(logs)} log lines")
+    print(f"API answers: run 1 {dict(sorted(served1.items()))}; run 2 {dict(sorted(served2.items()))}")
+except AgentDied as died:
+    # One FAIL with the cause, rather than a FAIL for every check that needed a running agent.
+    crashed = died.agent
+    code = crashed.stop()
+    check(f"run {crashed.run}: the agent kept running", False,
+          f"it exited by itself {died.after} s after starting, exit code {describe(code)}")
+    print(f"      the end of its log (all of it in {state / f'agent-run{crashed.run}.log'}):")
+    for line in crashed.lines[-15:]:
+        print(f"      | {line}")
+finally:
+    # Never leave a process behind, even when a step above fails.
+    for proc in (agent and agent.proc, api and api.proc):
+        if proc and proc.poll() is None:
+            proc.kill()
+    if quiet:
+        quiet.close()
+    shutil.rmtree(work, ignore_errors=True)
+
+print(f"{sum(results)}/{len(results)} checks passed" + ("; stopped at the crash, the later checks were not run" if crashed else ""))
+sys.exit(0 if results and all(results) else 1)

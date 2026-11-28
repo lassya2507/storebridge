@@ -1,13 +1,14 @@
 using EdgeAgent.FileDrop;
 using EdgeAgent.Pos;
 using EdgeAgent.Sensors;
+using EdgeAgent.Storage;
 using Microsoft.Extensions.Time.Testing;
 
 namespace EdgeAgent.Tests;
 
 /// <summary>
-/// The real scanner, ledger and parser on real files in temporary folders; only the sink (item 4's
-/// outbox) and the clock are fakes.
+/// The real scanner, ledger and parser on real files in temporary folders. The store and the clock
+/// are fakes, except in the simulated-day tests, which save into the real outbox.
 /// </summary>
 public sealed class FileDropConnectorTests : IDisposable
 {
@@ -23,30 +24,26 @@ public sealed class FileDropConnectorTests : IDisposable
     private readonly DirectoryInfo _drop = Directory.CreateTempSubdirectory("storebridge-drop-");
     private readonly DirectoryInfo _state = Directory.CreateTempSubdirectory("storebridge-state-");
     private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 11, 24, 9, 0, 0, TimeSpan.Zero));
-    private readonly FakeSink _sink = new();
+    private readonly FakeFileStore<PosLine> _store = new();
     private readonly ListLogger<FileDropConnector<PosLine>> _logger = new();
-    private FileLedger _ledger;
     private FileDropConnector<PosLine> _connector;
 
     public FileDropConnectorTests(ITestOutputHelper output)
     {
         _output = output;
-        _ledger = new FileLedger(LedgerPath);
         _connector = NewConnector(_drop.FullName);
     }
 
     public void Dispose()
     {
-        _ledger.Dispose();
         _drop.Delete(recursive: true);
         _state.Delete(recursive: true);
     }
 
-    private string LedgerPath => Path.Combine(_state.FullName, "ledger.jsonl");
-
-    private FileDropConnector<PosLine> NewConnector(string folder) => new(
+    /// <summary>A new connector over the same store is a restart: a fresh scanner, and the ledger rebuilt from the saved entries.</summary>
+    private FileDropConnector<PosLine> NewConnector(string folder, IFileStore<PosLine>? store = null) => new(
         "POS", new DropFolderScanner(folder, "*.csv", 10_000_000, Settle, UnterminatedAfter, _time),
-        _ledger, _sink, (csv, file) => PosCsvParser.Parse(csv, new PosColumnMap(), "STORE-001", file, London),
+        store ?? _store, (csv, file) => PosCsvParser.Parse(csv, new PosColumnMap(), "STORE-001", file, London),
         "STORE-001", _time, _logger);
 
     private string Drop(string name, string text)
@@ -72,13 +69,13 @@ public sealed class FileDropConnectorTests : IDisposable
         Drop("pos_0730.csv", Csv(Row1, Row2));
 
         Assert.Equal(FileOutcome.Processed, Assert.Single(PollTwice()).Outcome);
-        var stored = Assert.Single(_sink.Stored);
+        var stored = Assert.Single(_store.Stored);
         Assert.Equal(2, stored.Records.Count);
         Assert.Empty(stored.Quarantined);
 
         _time.Advance(Settle);
         Assert.Empty(_connector.Poll());
-        Assert.Single(_sink.Stored); // the ledger's cheap check: not read again
+        Assert.Single(_store.Stored); // the ledger's cheap check: not read again
     }
 
     [Fact]
@@ -87,12 +84,12 @@ public sealed class FileDropConnectorTests : IDisposable
         var path = Drop("pos_0730.csv", $"{Header}\n{Row1}\n00132700002,5012,MI"); // the till paused mid-row
 
         Assert.Empty(PollTwice()); // stable, but no newline at the end: still waiting
-        Assert.Empty(_sink.Stored);
+        Assert.Empty(_store.Stored);
 
         File.AppendAllText(path, "LK,1,2026-11-23 07:05:00,1.45,12345,United Kingdom\n");
 
         Assert.Equal(FileOutcome.Processed, Assert.Single(PollTwice()).Outcome);
-        var stored = Assert.Single(_sink.Stored);
+        var stored = Assert.Single(_store.Stored);
         Assert.Equal(2, stored.Records.Count);
         Assert.Empty(stored.Quarantined); // the pause caused no false alarm
     }
@@ -107,7 +104,7 @@ public sealed class FileDropConnectorTests : IDisposable
         _time.Advance(UnterminatedAfter);
         Assert.Equal(FileOutcome.Processed, Assert.Single(_connector.Poll()).Outcome);
 
-        var stored = Assert.Single(_sink.Stored);
+        var stored = Assert.Single(_store.Stored);
         Assert.Equal("00132700001", Assert.Single(stored.Records).Invoice); // the cut row is never accepted
         var cut = Assert.Single(stored.Quarantined);
         Assert.Equal(2, cut.Row);
@@ -125,7 +122,7 @@ public sealed class FileDropConnectorTests : IDisposable
         _connector.Poll();
         _time.Advance(UnterminatedAfter);
         _connector.Poll();
-        var cut = Assert.Single(Assert.Single(_sink.Stored).Quarantined);
+        var cut = Assert.Single(Assert.Single(_store.Stored).Quarantined);
         Assert.Equal((2, FileDropConnector.UnterminatedReason), (cut.Row, cut.Reason));
         return path;
     }
@@ -134,12 +131,12 @@ public sealed class FileDropConnectorTests : IDisposable
     public void A_row_quarantined_as_cut_off_is_resolved_when_the_till_finishes_it()
     {
         var path = DropAndReadCutOff();
-        Assert.Null(_sink.Stored[0].ResolvedCutOffRow);
+        Assert.Null(_store.Stored[0].ResolvedCutOffRow);
 
         File.AppendAllText(path, RestOfRow2); // the till woke up and finished the row
         var entry = Assert.Single(PollTwice());
 
-        var reread = _sink.Stored[1];
+        var reread = _store.Stored[1];
         Assert.Equal(2, reread.ResolvedCutOffRow);
         Assert.Equal(2, reread.Records.Count); // row 1 again (its key makes that harmless) and row 2
         Assert.Empty(reread.Quarantined);
@@ -150,14 +147,12 @@ public sealed class FileDropConnectorTests : IDisposable
     public void A_cut_off_row_is_still_resolved_after_a_restart()
     {
         var path = DropAndReadCutOff();
-        _ledger.Dispose();
-        _ledger = new FileLedger(LedgerPath);
         _connector = NewConnector(_drop.FullName);
 
         File.AppendAllText(path, RestOfRow2);
         PollTwice();
 
-        Assert.Equal(2, _sink.Stored[1].ResolvedCutOffRow);
+        Assert.Equal(2, _store.Stored[1].ResolvedCutOffRow);
     }
 
     [Fact]
@@ -168,7 +163,7 @@ public sealed class FileDropConnectorTests : IDisposable
         File.WriteAllText(path, Csv(Row2, Row1)); // new content, same name, enough complete rows
         PollTwice();
 
-        Assert.Null(_sink.Stored[1].ResolvedCutOffRow);
+        Assert.Null(_store.Stored[1].ResolvedCutOffRow);
     }
 
     [Fact]
@@ -181,7 +176,7 @@ public sealed class FileDropConnectorTests : IDisposable
         _time.Advance(UnterminatedAfter);
         _connector.Poll();
 
-        var reread = _sink.Stored[1];
+        var reread = _store.Stored[1];
         Assert.Null(reread.ResolvedCutOffRow);
         Assert.Equal(2, Assert.Single(reread.Quarantined).Row);
     }
@@ -198,10 +193,10 @@ public sealed class FileDropConnectorTests : IDisposable
         File.AppendAllText(path, Row3 + "\n");
         var entry = Assert.Single(PollTwice());
 
-        var grown = _sink.Stored[1];
+        var grown = _store.Stored[1];
         Assert.Equal(new[] { 3, 4 }, grown.Records.Select(r => r.SourceRow)); // row 3 again, and the new row 4
         Assert.Empty(grown.Quarantined); // the bad row 2 is not reported a second time
-        Assert.Equal(_sink.Stored[0].Records[^1].IdempotencyKey, grown.Records[0].IdempotencyKey); // same key: harmless
+        Assert.Equal(_store.Stored[0].Records[^1].IdempotencyKey, grown.Records[0].IdempotencyKey); // same key: harmless
         Assert.Equal("2 lines, 0 quarantined, 2 stored earlier", entry.Detail);
     }
 
@@ -214,7 +209,7 @@ public sealed class FileDropConnectorTests : IDisposable
         File.WriteAllText(path, Csv(Row2, Row1, Row3)); // longer, but it does not start with the old bytes
         PollTwice();
 
-        Assert.Equal(3, _sink.Stored[1].Records.Count);
+        Assert.Equal(3, _store.Stored[1].Records.Count);
     }
 
     [Fact]
@@ -223,13 +218,13 @@ public sealed class FileDropConnectorTests : IDisposable
         // A quoted description spanning two lines; the till paused after the first one.
         var path = Drop("pos_0730.csv", $"{Header}\n{Row1}\n00132700002,5012,\"MILK\n");
         PollTwice();
-        var open = Assert.Single(_sink.Stored[0].Quarantined);
+        var open = Assert.Single(_store.Stored[0].Quarantined);
         Assert.Equal((2, "malformed quoting"), (open.Row, open.Reason));
 
         File.AppendAllText(path, "SEMI-SKIMMED\",1,2026-11-23 07:05:00,1.45,12345,United Kingdom\n");
         PollTwice();
 
-        Assert.Equal("MILK\nSEMI-SKIMMED", Assert.Single(_sink.Stored[1].Records).Description);
+        Assert.Equal("MILK\nSEMI-SKIMMED", Assert.Single(_store.Stored[1].Records).Description);
     }
 
     [Fact]
@@ -237,14 +232,12 @@ public sealed class FileDropConnectorTests : IDisposable
     {
         var path = Drop("pos_0730.csv", Csv(Row1, Row2));
         PollTwice();
-        _ledger.Dispose();
-        _ledger = new FileLedger(LedgerPath);
         _connector = NewConnector(_drop.FullName);
 
         File.AppendAllText(path, Row3 + "\n");
         PollTwice();
 
-        Assert.Equal(new[] { 2, 3 }, _sink.Stored[1].Records.Select(r => r.SourceRow));
+        Assert.Equal(new[] { 2, 3 }, _store.Stored[1].Records.Select(r => r.SourceRow));
     }
 
     /// <summary>
@@ -255,10 +248,10 @@ public sealed class FileDropConnectorTests : IDisposable
     public void A_sensor_log_that_grows_all_day_stores_each_reading_at_most_twice()
     {
         const int passes = 60;
-        var sink = new FakeSink<SensorReading>();
+        var store = new FakeFileStore<SensorReading>();
         var connector = new FileDropConnector<SensorReading>(
             "Cooler", new DropFolderScanner(_drop.FullName, "*.csv", 10_000_000, Settle, UnterminatedAfter, _time),
-            _ledger, sink, (csv, file) => SensorCsvParser.Parse(csv, new SensorColumnMap(), "STORE-001", file),
+            store, (csv, file) => SensorCsvParser.Parse(csv, new SensorColumnMap(), "STORE-001", file),
             "STORE-001", _time, _logger);
         var path = Drop("cooler_COOLER-01.csv", "timestamp,store_id,asset_id,metric,value\n");
 
@@ -270,7 +263,7 @@ public sealed class FileDropConnectorTests : IDisposable
             connector.Poll();
         }
 
-        var stored = sink.Stored.SelectMany(s => s.Records).ToList();
+        var stored = store.Stored.SelectMany(s => s.Records).ToList();
         Assert.Equal(passes, stored.Select(r => r.IdempotencyKey).Distinct().Count()); // every reading arrived
         Assert.Equal(2 * passes - 1, stored.Count); // each new reading, and the one before it again
         _output.WriteLine($"{passes} passes: {stored.Count} readings stored; whole-file reads would store {passes * (passes + 1) / 2}");
@@ -287,7 +280,7 @@ public sealed class FileDropConnectorTests : IDisposable
 
         Assert.Equal(FileOutcome.Duplicate, duplicate.Outcome);
         Assert.Contains("same bytes as pos_0730.csv", duplicate.Detail, StringComparison.Ordinal);
-        Assert.Single(_sink.Stored);
+        Assert.Single(_store.Stored);
     }
 
     [Fact]
@@ -296,7 +289,7 @@ public sealed class FileDropConnectorTests : IDisposable
         Drop("pos_0730.csv", Csv(Row1, "00132700009,4087,TOMATOES,two,2026-11-23 08:00:00,3.27,,United Kingdom", Row2));
 
         Assert.Equal("2 lines, 1 quarantined", Assert.Single(PollTwice()).Detail);
-        var stored = Assert.Single(_sink.Stored);
+        var stored = Assert.Single(_store.Stored);
         Assert.Equal(2, stored.Records.Count);
         Assert.Contains("is not a whole number", Assert.Single(stored.Quarantined).Reason, StringComparison.Ordinal);
         // Row contents go to the quarantine store, never to the logs.
@@ -312,7 +305,7 @@ public sealed class FileDropConnectorTests : IDisposable
 
         Assert.Equal(FileOutcome.Rejected, entry.Outcome);
         Assert.Contains("column 'Price' (for UnitPrice) is not in the header", entry.Detail, StringComparison.Ordinal);
-        Assert.Empty(_sink.Stored);
+        Assert.Empty(_store.Stored);
     }
 
     [Fact]
@@ -322,12 +315,12 @@ public sealed class FileDropConnectorTests : IDisposable
         _connector.Poll();
         _time.Advance(Settle);
 
-        _sink.Fail = true; // e.g. the disk is full
+        _store.Fail = true; // e.g. the disk is full
         Assert.Throws<InvalidOperationException>(() => _connector.Poll());
 
-        _sink.Fail = false;
+        _store.Fail = false;
         Assert.Equal(FileOutcome.Processed, Assert.Single(_connector.Poll()).Outcome);
-        Assert.Single(_sink.Stored);
+        Assert.Single(_store.Stored);
     }
 
     [Fact]
@@ -336,12 +329,10 @@ public sealed class FileDropConnectorTests : IDisposable
         Drop("pos_0730.csv", Csv(Row1, Row2));
         PollTwice();
 
-        _ledger.Dispose();
-        _ledger = new FileLedger(LedgerPath);
-        _connector = NewConnector(_drop.FullName); // a fresh scanner too, as after a real restart
+        _connector = NewConnector(_drop.FullName); // a restart
 
         Assert.Empty(PollTwice());
-        Assert.Single(_sink.Stored);
+        Assert.Single(_store.Stored);
     }
 
     [Fact]
@@ -355,13 +346,14 @@ public sealed class FileDropConnectorTests : IDisposable
         _time.Advance(Settle);
         Assert.Empty(_connector.Poll());
 
-        Assert.Empty(_sink.Stored);
+        Assert.Empty(_store.Stored);
         Assert.Single(_logger.Entries, e => e.Contains("Refused", StringComparison.Ordinal));
     }
 
     /// <summary>
-    /// A whole simulated store-day through the real connector. Skipped when the simulator output is
-    /// absent (data/out is git-ignored), so CI never depends on it.
+    /// A whole simulated store-day through the real connector into the real outbox. Counted in the
+    /// outbox, so two different rows given one key would show as a row missing. Skipped when the
+    /// simulator output is absent (data/out is git-ignored); CI generates it first.
     /// </summary>
     [Fact]
     public void A_simulated_store_day_is_read_with_every_row_accounted_for()
@@ -372,14 +364,16 @@ public sealed class FileDropConnectorTests : IDisposable
         // Counted without the CSV parser: newline-terminated lines minus the header, per file.
         var files = Directory.GetFiles(pos, "*.csv");
         var expectedRows = files.Sum(f => File.ReadAllBytes(f).Count(b => b == (byte)'\n') - 1);
-        _connector = NewConnector(pos);
+        using var outbox = new Outbox(_state.FullName, "STORE-001", _time, new ListLogger<Outbox>());
+        _connector = NewConnector(pos, new OutboxFileStore<PosLine>(outbox, "POS"));
 
         var entries = PollTwice();
 
         Assert.Equal(files.Length, entries.Count);
         Assert.All(entries, e => Assert.Equal(FileOutcome.Processed, e.Outcome));
-        var lines = _sink.Stored.Sum(s => s.Records.Count);
-        var quarantined = _sink.Stored.Sum(s => s.Quarantined.Count);
+        var events = OutboxDb.Events(_state.FullName);
+        var lines = events.Count(e => e.Type == nameof(PosLine));
+        var quarantined = events.Count(e => e.Type == "Quarantined");
         Assert.Equal(expectedRows, lines + quarantined);
         _output.WriteLine($"{files.Length} files, {expectedRows:N0} rows: {lines:N0} lines, {quarantined:N0} quarantined");
     }
@@ -393,11 +387,11 @@ public sealed class FileDropConnectorTests : IDisposable
 
         var files = Directory.GetFiles(folder, "*.csv");
         var expectedRows = files.Sum(f => File.ReadAllBytes(f).Count(b => b == (byte)'\n') - 1);
-        var sink = new FakeSink<SensorReading>();
+        using var outbox = new Outbox(_state.FullName, "STORE-001", _time, new ListLogger<Outbox>());
         var connector = new FileDropConnector<SensorReading>(
             "Cooler", new DropFolderScanner(folder, "*.csv", 10_000_000, Settle, UnterminatedAfter, _time),
-            _ledger, sink, (csv, file) => SensorCsvParser.Parse(csv, new SensorColumnMap(), "STORE-001", file),
-            "STORE-001", _time, _logger);
+            new OutboxFileStore<SensorReading>(outbox, "Cooler"),
+            (csv, file) => SensorCsvParser.Parse(csv, new SensorColumnMap(), "STORE-001", file), "STORE-001", _time, _logger);
 
         connector.Poll();
         _time.Advance(Settle);
@@ -405,12 +399,11 @@ public sealed class FileDropConnectorTests : IDisposable
 
         Assert.Equal(files.Length, entries.Count);
         Assert.All(entries, e => Assert.Equal(FileOutcome.Processed, e.Outcome));
-        var readings = sink.Stored.Sum(s => s.Records.Count);
-        var quarantined = sink.Stored.Sum(s => s.Quarantined.Count);
+        var events = OutboxDb.Events(_state.FullName);
+        var readings = events.Count(e => e.Type == nameof(SensorReading));
+        var quarantined = events.Count(e => e.Type == "Quarantined");
         Assert.Equal(expectedRows, readings + quarantined);
-        Assert.Equal(readings, sink.Stored.SelectMany(s => s.Records).Select(r => r.IdempotencyKey).Distinct().Count());
+        Assert.Equal(0, quarantined); // the simulator writes clean readings; a quarantined one is a parser bug
         _output.WriteLine($"{files.Length} files, {expectedRows:N0} rows: {readings:N0} readings, {quarantined:N0} quarantined");
     }
-
-    private sealed class FakeSink : FakeSink<PosLine>;
 }

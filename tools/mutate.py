@@ -1,7 +1,7 @@
 """Break the code on purpose, one bug at a time, and check a test catches each.
 
 Usage (from the repo root):  python3 -I tools/mutate.py "$PWD" [target ...]
-Targets: scanner, ledger, connector, csv, sink, options, worker, sensor-parser, timestamps,
+Targets: scanner, ledger, connector, csv, outbox, options, worker, sensor-parser, timestamps,
 shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all).
 Each mutation is applied to the original source, the tests for that class are run, and the
 original file is always restored, even if the script is interrupted. A pattern that no longer
@@ -43,20 +43,20 @@ TARGETS = {
         "L3 any outcome matches by fingerprint": (
             "entry.Outcome == FileOutcome.Processed && entry.Sha256 is not null", "entry.Sha256 is not null"),
         "L4 non-final outcomes reloaded after restart": (
-            "if (entry.IsFinal)\n            {\n                Index(entry);",
-            "if (entry.Path.Length > 0)\n            {\n                Index(entry);"),
-        "L5 torn write left in place": ("_stream.SetLength(end);", "_ = end;"),
-        "L6 unreadable lines not counted": ("unreadable++;", ""),
-        "L7 no lock: two agents share a ledger": ("FileShare.None);", "FileShare.ReadWrite);"),
+            "if (entry.IsFinal)\n            {\n                Add(entry);",
+            "if (entry.Path.Length > 0)\n            {\n                Add(entry);"),
         "L8 duplicate not final": (
             "Outcome is FileOutcome.Processed or FileOutcome.Duplicate", "Outcome is FileOutcome.Processed"),
-        "L9 torn write not counted": ("end < bytes.Length ? 1 : 0", "0"),
+        "L10 a later entry for a path does not replace the earlier": (
+            "_byPath[entry.Path] = entry;", "_byPath.TryAdd(entry.Path, entry);"),
     }),
     # A mutation is one (old, new) pair, or a list of pairs applied together.
     "connector": ("src/EdgeAgent/FileDrop/FileDropConnector.cs", "FileDropConnectorTests", {
         "C1 a storage failure is swallowed": (
-            "_sink.Store(new SourceRead<T>(file.Path, records, quarantined, resolved));",
-            "try { _sink.Store(new SourceRead<T>(file.Path, records, quarantined, resolved)); } catch (InvalidOperationException) { }"),
+            "_store.Save(entry, read);", "try { _store.Save(entry, read); } catch (InvalidOperationException) { }"),
+        "C9 marked done in memory before it is saved": (
+            "            _store.Save(entry, read);\n            _ledger.Add(entry);\n",
+            "            _ledger.Add(entry);\n            _store.Save(entry, read);\n"),
         "C2 no cheap ledger check": (
             "if (file.Readiness == Readiness.NotReady || _ledger.IsKnown(file))",
             "if (file.Readiness == Readiness.NotReady)"),
@@ -73,7 +73,7 @@ TARGETS = {
         "C6 rejected file treated as processed": (
             "if (result.FileRejected)", "if (result.FileRejected && result.Records.Count > 0)"),
         "C7 refused link not recorded, so re-reported every pass": (
-            'Readiness.Refused => Entry(file, null, FileOutcome.Refused, "a link, or a file the agent may not open; not opened")',
+            'Readiness.Refused => (Entry(file, null, FileOutcome.Refused, "a link, or a file the agent may not open; not opened"), null)',
             "Readiness.Refused => null"),
         "C8 cut-off last row silently dropped": (
             "quarantined = [.. quarantined,\n"
@@ -85,8 +85,8 @@ TARGETS = {
         "R3 stored part not recorded in the ledger": (
             "with { Stored = stored }", "with { Stored = stored.Rows < 0 ? stored : null }"),
         "R4 resolution never passed to the store": (
-            "_sink.Store(new SourceRead<T>(file.Path, records, quarantined, resolved));",
-            "_sink.Store(new SourceRead<T>(file.Path, records, quarantined, null));"),
+            "new SourceRead<T>(file.Path, records, quarantined, resolved)",
+            "new SourceRead<T>(file.Path, records, quarantined, null)"),
         "R5 prefix compared one byte short": (
             "Sha256Hex(bytes.AsSpan(0, (int)stored.Length))",
             "Sha256Hex(bytes.AsSpan(0, (int)stored.Length - 1))"),
@@ -116,11 +116,29 @@ TARGETS = {
             "storeId, sourceFile, row.ToString(CultureInfo.InvariantCulture), content, reason)",
             "storeId, row.ToString(CultureInfo.InvariantCulture), content, reason)"),
     }),
-    "sink": ("src/EdgeAgent/FileDrop/JsonLinesSink.cs", "JsonLinesSinkTests", {
-        "S1 resolution never written": (
-            "if (read.ResolvedCutOffRow is { } resolved)", "if (read.ResolvedCutOffRow is { } resolved && resolved < 0)"),
-        "S2 quarantine key not written": ("row.Row, row.Reason, row.Key, row.Content", "row.Row, row.Reason, null, row.Content"),
-        "S3 a restart overwrites the files": ("FileMode.Append", "FileMode.Create"),
+    "outbox": ("src/EdgeAgent/Storage/Outbox.cs", "OutboxTests", {
+        "B1 a repeated key stored again": [
+            ("key        TEXT NOT NULL UNIQUE,", "key        TEXT NOT NULL,"),
+            ("            ON CONFLICT (key) DO NOTHING\n", "")],
+        "B2 a file's events and its ledger entry in two transactions": (
+            "            if (read is not null) AddEvents(tx, connector, read, entry.Sha256);\n",
+            "            if (read is not null) AddEvents(tx, connector, read, entry.Sha256);\n        });\n        InTransaction(tx =>\n        {\n"),
+        "B3 a page's shifts and the sync state in two transactions": (
+            "            if (page is not null) AddEvents(tx, connector, page, fingerprint: null);\n",
+            "            if (page is not null) AddEvents(tx, connector, page, fingerprint: null);\n        });\n        InTransaction(tx =>\n        {\n"),
+        "B4 commits that a power cut can undo": ('Execute("PRAGMA synchronous = FULL");', 'Execute("PRAGMA synchronous = NORMAL");'),
+        "B5 no lock: two agents share an outbox": ("FileShare.None);", "FileShare.ReadWrite);"),
+        "B6 a resolution keyed without the file's fingerprint": ('"resolved", fingerprint ?? ""));', '"resolved"));'),
+        "B7 an outbox from a newer agent accepted": ("if (version > SchemaVersion)", "if (version < 0)"),
+        "B8 the first sync state kept for ever": (
+            "ON CONFLICT (connector) DO UPDATE SET state = excluded.state", "ON CONFLICT (connector) DO NOTHING"),
+        "B9 two threads on one connection": (
+            "    private void InTransaction(Action<SqliteTransaction> work)\n    {\n        lock (_gate)\n",
+            "    private void InTransaction(Action<SqliteTransaction> work)\n    {\n"),
+        "B10 the agent's own path stored as the source": (
+            "var source = Path.GetFileName(read.Source);", "var source = read.Source;"),
+        "B11 a quarantined row saved without what the till wrote": (
+            "row.Row, row.Reason, row.Content)", 'row.Row, row.Reason, "")'),
     }),
     "options": ("src/EdgeAgent/FileDrop/FileDropSetup.cs", "FileDropSetupTests", {
         "O4 a switched-off feed is still registered": (
@@ -195,15 +213,16 @@ TARGETS = {
             "if (_state.Recent.ContainsKey(shift.IdempotencyKey)) skipped++;\n            else shifts.Add(shift);", "shifts.Add(shift);"),
         "H3 the overlap quarantined again": (
             "if (_state.Recent.ContainsKey(key)) skipped++;\n                else bad.Add(", "bad.Add("),
-        "H4 state saved before the page is stored": [
-            ("            _sink.Store(new SourceRead<Shift>(Source, page.Shifts, page.Quarantined, ResolvedCutOffRow: null));\n", ""),
-            ("Save(_statePath, _state); // only after the page is stored: the same order as the file ledger",
-             "Save(_statePath, _state); _sink.Store(new SourceRead<Shift>(Source, page.Shifts, page.Quarantined, ResolvedCutOffRow: null));")],
+        "H4 the old state saved with the page": (
+            "Save(Advance(_state, page, last?.At), new SourceRead<Shift>(", "Save(_state, new SourceRead<Shift>("),
+        "H12 the new state adopted even when saving fails": (
+            "        _store.Save(JsonSerializer.Serialize(state), page);\n        _state = state;\n",
+            "        _state = state;\n        _store.Save(JsonSerializer.Serialize(state), page);\n"),
         "H5 order not checked": (
             'throw new InvalidDataException("the scheduling API returned shifts out of (updated_at, shift_id) order");',
             "_ = previous;"),
-        "H6 the cursor not saved at the page limit": ("_state = _state with { Cursor = cursor, CursorSince = since };", "_ = cursor;"),
-        "H7 a stale cursor never forgotten": ("_state = _state with { Cursor = null, CursorSince = null };", "_ = e;"),
+        "H6 the cursor not saved at the page limit": ("Save(_state with { Cursor = cursor, CursorSince = since }, page: null);", "_ = cursor;"),
+        "H7 a stale cursor never forgotten": ("Save(_state with { Cursor = null, CursorSince = null }, page: null);", "_ = e;"),
         "H8 polled on every tick": ("if (now < _nextPollAt)", "if (now < DateTimeOffset.MinValue)"),
         "H9 the same cursor followed again": ("if (next is not null && next == cursor)", "if (next is not null && next.Length < 0)"),
         "H10 watermark from the first shift, not the last": ("last = (shift.UpdatedAtUtc, shift.ShiftId);", "last ??= (shift.UpdatedAtUtc, shift.ShiftId);"),
@@ -220,6 +239,8 @@ TARGETS = {
             "if (resilience.Exists()) client.AddStandardResilienceHandler(resilience);\n"
             "            else client.AddStandardResilienceHandler();",
             "client.AddStandardResilienceHandler(resilience);"),
+        "U8 every timeout logged as an error again (found by tools/run_agent.py)": (
+            "        services.Configure<TelemetryOptions>(o => o.SeverityProvider = TimeoutsAreWarnings);\n", ""),
     }),
     # Python targets name a pytest file instead of a test class.
     "scheduling-api": ("sim/scheduling_api.py", "sim/tests/test_scheduling.py", {

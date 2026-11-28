@@ -3,6 +3,7 @@ using EdgeAgent.Csv;
 using EdgeAgent.Pos;
 using EdgeAgent.Scheduling;
 using EdgeAgent.Sensors;
+using EdgeAgent.Storage;
 using Microsoft.Extensions.Options;
 
 namespace EdgeAgent.FileDrop;
@@ -55,17 +56,9 @@ public sealed class CoolerDropOptions : FileDropOptions
     public SensorColumnMap Columns { get; set; } = new();
 }
 
-/// <summary>Registers the agent's settings and every enabled file-drop feed.</summary>
+/// <summary>Registers the agent's settings, its outbox, and every enabled feed.</summary>
 public static class FileDropSetup
 {
-    // The files each feed keeps in the agent's state folder.
-    public const string PosLedgerFile = "pos-ledger.jsonl";
-    public const string PosLinesFile = "pos-lines.jsonl";
-    public const string PosQuarantineFile = "pos-quarantine.jsonl";
-    public const string CoolerLedgerFile = "cooler-ledger.jsonl";
-    public const string CoolerReadingsFile = "cooler-readings.jsonl";
-    public const string CoolerQuarantineFile = "cooler-quarantine.jsonl";
-
     /// <summary>
     /// An extension method: called as <c>services.AddEdgeAgent(config)</c>. Python has no direct
     /// equivalent; think of a module-level helper that takes the container as its first argument.
@@ -81,14 +74,17 @@ public static class FileDropSetup
                 "StoreTimeZone is not a time zone this machine knows; use an IANA name such as Europe/London")
             .ValidateOnStart();
 
-        AddFileDrop<PosDropOptions, PosLine>(services, configuration, PosDropOptions.SectionName, "POS",
-            PosLedgerFile, PosLinesFile, PosQuarantineFile, (o, agent) =>
-            {
-                var zone = TimeZoneInfo.FindSystemTimeZoneById(agent.StoreTimeZone);
-                return (csv, file) => PosCsvParser.Parse(csv, o.Columns, agent.StoreId, file, zone);
-            });
+        // One outbox for the whole agent, opened when the first connector is built and closed by the
+        // host on shutdown: every connector's events and progress, in outbox.db.
+        services.AddSingleton(sp => new Outbox(Agent(sp).StateFolder, Agent(sp).StoreId,
+            sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILoggerFactory>().CreateLogger("EdgeAgent.Outbox")));
+
+        AddFileDrop<PosDropOptions, PosLine>(services, configuration, PosDropOptions.SectionName, "POS", (o, agent) =>
+        {
+            var zone = TimeZoneInfo.FindSystemTimeZoneById(agent.StoreTimeZone);
+            return (csv, file) => PosCsvParser.Parse(csv, o.Columns, agent.StoreId, file, zone);
+        });
         AddFileDrop<CoolerDropOptions, SensorReading>(services, configuration, CoolerDropOptions.SectionName, "Cooler",
-            CoolerLedgerFile, CoolerReadingsFile, CoolerQuarantineFile,
             (o, agent) => (csv, file) => SensorCsvParser.Parse(csv, o.Columns, agent.StoreId, file));
         SchedulingSetup.AddSchedulingApi(services, configuration);
         return services;
@@ -96,7 +92,6 @@ public static class FileDropSetup
 
     private static void AddFileDrop<TOptions, T>(
         IServiceCollection services, IConfiguration configuration, string section, string name,
-        string ledgerFile, string recordsFile, string quarantineFile,
         Func<TOptions, EdgeAgentOptions, FileParser<T>> parser)
         where TOptions : FileDropOptions // `where`: TOptions must be a FileDropOptions.
         where T : IFileRecord
@@ -115,15 +110,6 @@ public static class FileDropSetup
                 $"{section}: DropFolder does not exist; check the path or the container mount")
             .ValidateOnStart();
 
-        // Keyed: each feed has its own ledger and store, told apart by the section name.
-        services.AddKeyedSingleton(section, (sp, _) =>
-        {
-            var agent = Agent(sp);
-            Directory.CreateDirectory(agent.StateFolder);
-            return new FileLedger(Path.Combine(agent.StateFolder, ledgerFile));
-        });
-        services.AddKeyedSingleton<IRecordSink<T>>(section, (sp, _) =>
-            new JsonLinesSink<T>(Agent(sp).StateFolder, recordsFile, quarantineFile));
         services.AddSingleton<IConnector>(sp =>
         {
             var o = sp.GetRequiredService<IOptions<TOptions>>().Value;
@@ -131,8 +117,8 @@ public static class FileDropSetup
             var time = sp.GetRequiredService<TimeProvider>();
             var scanner = new DropFolderScanner(o.DropFolder, o.FilePattern, o.MaxFileBytes,
                 TimeSpan.FromSeconds(o.SettleSeconds), TimeSpan.FromSeconds(o.UnterminatedAfterSeconds), time);
-            return new FileDropConnector<T>(name, scanner,
-                sp.GetRequiredKeyedService<FileLedger>(section), sp.GetRequiredKeyedService<IRecordSink<T>>(section),
+            // Each feed's ledger entries and events are told apart in the outbox by its name.
+            return new FileDropConnector<T>(name, scanner, new OutboxFileStore<T>(sp.GetRequiredService<Outbox>(), name),
                 parser(o, agent), agent.StoreId, time,
                 sp.GetRequiredService<ILoggerFactory>().CreateLogger($"EdgeAgent.{name}Drop"));
         });

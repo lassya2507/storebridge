@@ -22,7 +22,7 @@ public sealed record Shift(
     DateTimeOffset StartsAtUtc,
     DateTimeOffset EndsAtUtc,
     string Status,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc) : IRecord;
 
 /// <summary>
 /// Turns one item of the API's JSON into a <see cref="Shift"/>, or says why it cannot be trusted.

@@ -9,14 +9,15 @@ public delegate CsvParseResult<T> FileParser<T>(Stream csv, string sourceFile);
 
 /// <summary>
 /// Connects one export folder to the agent: finds finished files, skips ones already dealt with,
-/// reads each new one, stores its records and quarantined rows, and only then marks it done. The
-/// same class serves every CSV feed; only the parser and the record type differ.
+/// reads each new one, and saves its records and quarantined rows together with the ledger entry
+/// that marks it done. The same class serves every CSV feed; only the parser and the record type
+/// differ.
 /// </summary>
 /// <remarks>
-/// Order matters. If the agent dies after storing but before the ledger entry, the file is read
-/// again on restart and the idempotency keys make the repeat harmless. The reverse order would
-/// mark a file done whose records were never stored. `T` is a type parameter: Python's
-/// <c>Generic[T]</c>, checked by the compiler; `where` says it must be a record with a row number.
+/// The events and the ledger entry are one transaction, so a crash leaves both or neither: a file
+/// is never marked done without its events, and a restart never stores a file's events twice.
+/// `T` is a type parameter: Python's <c>Generic[T]</c>, checked by the compiler; `where` says it
+/// must be a record with a row number.
 /// </remarks>
 public sealed class FileDropConnector<T> : IConnector
     where T : IFileRecord
@@ -24,24 +25,25 @@ public sealed class FileDropConnector<T> : IConnector
     public const string UnterminatedReason = FileDropConnector.UnterminatedReason;
 
     private readonly DropFolderScanner _scanner;
+    private readonly IFileStore<T> _store;
     private readonly FileLedger _ledger;
-    private readonly IRecordSink<T> _sink;
     private readonly FileParser<T> _parse;
     private readonly string _storeId;
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
 
     /// <param name="name">Shown in logs, e.g. "POS" or "Cooler".</param>
+    /// <param name="store">Where the files' events and ledger entries are saved; the ledger is rebuilt from it.</param>
     public FileDropConnector(
-        string name, DropFolderScanner scanner, FileLedger ledger, IRecordSink<T> sink, FileParser<T> parse,
+        string name, DropFolderScanner scanner, IFileStore<T> store, FileParser<T> parse,
         string storeId, TimeProvider time, ILogger logger)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
         Name = name;
         _scanner = scanner ?? throw new ArgumentNullException(nameof(scanner));
-        _ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));
-        _sink = sink ?? throw new ArgumentNullException(nameof(sink));
+        _store = store ?? throw new ArgumentNullException(nameof(store));
+        _ledger = new FileLedger(store.LedgerEntries());
         _parse = parse ?? throw new ArgumentNullException(nameof(parse));
         _storeId = storeId;
         _time = time ?? throw new ArgumentNullException(nameof(time));
@@ -61,7 +63,7 @@ public sealed class FileDropConnector<T> : IConnector
     }
 
     /// <summary>One pass over the drop folder. Returns what was recorded in the ledger this pass.</summary>
-    /// <exception cref="Exception">Whatever the sink throws; the file is not marked done.</exception>
+    /// <exception cref="Exception">Whatever the store throws; the file is not marked done.</exception>
     public IReadOnlyList<LedgerEntry> Poll()
     {
         var recorded = new List<LedgerEntry>();
@@ -73,33 +75,53 @@ public sealed class FileDropConnector<T> : IConnector
                 continue;
             }
 
-            // A switch expression: Python's `match file.readiness:` returning a value.
-            var entry = file.Readiness switch
+            // A switch expression: Python's `match file.readiness:` returning a value. Each arm gives
+            // the ledger entry, and the read when the file was read; null when it could not be read.
+            (LedgerEntry Entry, SourceRead<T>? Read)? done = file.Readiness switch
             {
                 Readiness.Ready => Process(file, unterminated: false),
                 Readiness.Unterminated => Process(file, unterminated: true),
-                Readiness.TooLarge => Entry(file, null, FileOutcome.TooLarge, "over the size limit; not opened"),
-                Readiness.Refused => Entry(file, null, FileOutcome.Refused, "a link, or a file the agent may not open; not opened"),
-                Readiness.Empty => Entry(file, null, FileOutcome.Empty, "zero bytes; not opened"),
+                Readiness.TooLarge => (Entry(file, null, FileOutcome.TooLarge, "over the size limit; not opened"), null),
+                Readiness.Refused => (Entry(file, null, FileOutcome.Refused, "a link, or a file the agent may not open; not opened"), null),
+                Readiness.Empty => (Entry(file, null, FileOutcome.Empty, "zero bytes; not opened"), null),
                 _ => throw new InvalidOperationException($"unexpected readiness {file.Readiness}"),
             };
-            if (entry is null)
+            if (done is null)
             {
                 continue; // could not read it this pass; the next pass tries again
             }
 
-            _ledger.Record(entry);
+            // One transaction; the file counts as done only once it has committed.
+            var (entry, read) = done.Value;
+            _store.Save(entry, read);
+            _ledger.Add(entry);
             recorded.Add(entry);
-            if (entry.Outcome is not (FileOutcome.Processed or FileOutcome.Duplicate))
-            {
-                _logger.LogWarning("{Name} file {File}: {Outcome}, {Detail}", Name, Path.GetFileName(entry.Path), entry.Outcome, entry.Detail);
-            }
+            Log(entry, read);
         }
 
         return recorded;
     }
 
-    private LedgerEntry? Process(ScannedFile file, bool unterminated)
+    /// <summary>Counts only: row contents stay out of the logs; they are in the outbox's quarantine events.</summary>
+    private void Log(LedgerEntry entry, SourceRead<T>? read)
+    {
+        var file = Path.GetFileName(entry.Path);
+        switch (entry.Outcome)
+        {
+            case FileOutcome.Processed:
+                _logger.Log(read is { Quarantined.Count: > 0 } ? LogLevel.Warning : LogLevel.Information,
+                    "{Name} file {File}: {Detail}", Name, file, entry.Detail);
+                break;
+            case FileOutcome.Duplicate:
+                _logger.LogInformation("{Name} file {File}: {Detail}", Name, file, entry.Detail);
+                break;
+            default:
+                _logger.LogWarning("{Name} file {File}: {Outcome}, {Detail}", Name, file, entry.Outcome, entry.Detail);
+                break;
+        }
+    }
+
+    private (LedgerEntry Entry, SourceRead<T>? Read)? Process(ScannedFile file, bool unterminated)
     {
         byte[] bytes;
         try
@@ -115,16 +137,14 @@ public sealed class FileDropConnector<T> : IConnector
         var sha = Sha256Hex(bytes);
         if (_ledger.FindProcessed(sha) is { } original)
         {
-            var duplicate = Entry(file, sha, FileOutcome.Duplicate, $"same bytes as {Path.GetFileName(original.Path)}; not read again");
-            _logger.LogInformation("{Name} file {File}: {Detail}", Name, Path.GetFileName(file.Path), duplicate.Detail);
-            return duplicate;
+            return (Entry(file, sha, FileOutcome.Duplicate, $"same bytes as {Path.GetFileName(original.Path)}; not read again"), null);
         }
 
         // An unterminated file is parsed only up to its last newline; what follows is set aside.
         var parseLength = unterminated ? Array.LastIndexOf(bytes, (byte)'\n') + 1 : bytes.Length;
         if (parseLength == 0)
         {
-            return Entry(file, sha, FileOutcome.Rejected, "no complete line: not even the header ends with a newline");
+            return (Entry(file, sha, FileOutcome.Rejected, "no complete line: not even the header ends with a newline"), null);
         }
 
         CsvParseResult<T> result;
@@ -135,7 +155,7 @@ public sealed class FileDropConnector<T> : IConnector
 
         if (result.FileRejected)
         {
-            return Entry(file, sha, FileOutcome.Rejected, result.RejectedReason);
+            return (Entry(file, sha, FileOutcome.Rejected, result.RejectedReason), null);
         }
 
         var completeRows = result.Records.Count + result.Quarantined.Count;
@@ -160,7 +180,6 @@ public sealed class FileDropConnector<T> : IConnector
         }
 
         int? resolved = earlier?.CutOffRow is { } cut && completeRows >= cut ? cut : null;
-        _sink.Store(new SourceRead<T>(file.Path, records, quarantined, resolved));
 
         var stored = new StoredPrefix(parseLength, completeRows,
             parseLength == bytes.Length ? sha : Sha256Hex(bytes.AsSpan(0, parseLength)));
@@ -169,10 +188,7 @@ public sealed class FileDropConnector<T> : IConnector
             $"{records.Count} lines, {quarantined.Count} quarantined"
             + (storedEarlier == 0 ? "" : $", {storedEarlier} stored earlier")
             + (resolved is null ? "" : $", row {resolved} no longer cut off")) with { Stored = stored };
-        // Row contents stay out of the logs; they are in the quarantine store.
-        _logger.Log(quarantined.Count == 0 ? LogLevel.Information : LogLevel.Warning,
-            "{Name} file {File}: {Detail}", Name, Path.GetFileName(file.Path), processed.Detail);
-        return processed;
+        return (processed, new SourceRead<T>(file.Path, records, quarantined, resolved));
     }
 
     /// <summary>

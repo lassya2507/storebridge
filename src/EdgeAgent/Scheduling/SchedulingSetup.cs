@@ -1,7 +1,8 @@
 using System.ComponentModel.DataAnnotations;
 using System.Net.Http.Headers;
-using EdgeAgent.FileDrop;
+using EdgeAgent.Storage;
 using Microsoft.Extensions.Options;
+using Polly.Telemetry;
 
 namespace EdgeAgent.Scheduling;
 
@@ -46,8 +47,6 @@ public static class SchedulingSetup
 {
     public const string ApiClient = "Scheduling.Api";
     public const string TokenClient = "Scheduling.Token";
-    public const string ShiftsFile = "schedule-shifts.jsonl";
-    public const string QuarantineFile = "schedule-quarantine.jsonl";
 
     public static void AddSchedulingApi(IServiceCollection services, IConfiguration configuration)
     {
@@ -75,6 +74,10 @@ public static class SchedulingSetup
             if (resilience.Exists()) client.AddStandardResilienceHandler(resilience);
             else client.AddStandardResilienceHandler();
         }
+        // Polly logs every timeout as an error, though a timed-out attempt is retried and a poll that
+        // fails in the end is logged once, as an error, by the Worker: one outage showed as four
+        // errors in the real run. Timeouts become warnings; every other event keeps its severity.
+        services.Configure<TelemetryOptions>(o => o.SeverityProvider = TimeoutsAreWarnings);
 
         var token = services.AddHttpClient(TokenClient, Configure);
         token.ConfigurePrimaryHttpMessageHandler(NoRedirects);
@@ -88,12 +91,15 @@ public static class SchedulingSetup
         services.AddSingleton(sp => new SchedulingTokens(
             () => Factory(sp).CreateClient(TokenClient), Options(sp), sp.GetRequiredService<TimeProvider>()));
         services.AddTransient<BearerTokenHandler>();
-        services.AddSingleton<IRecordSink<Shift>>(sp => new JsonLinesSink<Shift>(Agent(sp).StateFolder, ShiftsFile, QuarantineFile));
         services.AddSingleton<IConnector>(sp => new SchedulingConnector(
-            () => Factory(sp).CreateClient(ApiClient), sp.GetRequiredService<IRecordSink<Shift>>(), Options(sp),
-            Agent(sp).StoreId, Agent(sp).StateFolder, sp.GetRequiredService<TimeProvider>(),
+            () => Factory(sp).CreateClient(ApiClient),
+            new OutboxSyncStore<Shift>(sp.GetRequiredService<Outbox>(), SchedulingConnector.ConnectorName), Options(sp),
+            Agent(sp).StoreId, sp.GetRequiredService<TimeProvider>(),
             sp.GetRequiredService<ILoggerFactory>().CreateLogger("EdgeAgent.Scheduling")));
     }
+
+    private static ResilienceEventSeverity TimeoutsAreWarnings(SeverityProviderArguments args) =>
+        args.Event.EventName == "OnTimeout" ? ResilienceEventSeverity.Warning : args.Event.Severity;
 
     private static bool IsSafeBaseUrl(SchedulingApiOptions o) =>
         o.BaseUrl is { IsAbsoluteUri: true, UserInfo.Length: 0 } url

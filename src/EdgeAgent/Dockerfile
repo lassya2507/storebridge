@@ -36,7 +36,7 @@ FROM mcr.microsoft.com/dotnet/runtime:10.0.15-noble AS final
 WORKDIR /app
 COPY --from=build /app/publish .
 
-# The agent's own state (ledger, lines, quarantine) lives here, on a volume.
+# The agent's own state (outbox.db: its events, ledgers and sync state) lives here, on a volume.
 # Created now, owned by the app user: a fresh named volume copies this
 # directory's owner, so the non-root agent can write to it. Created by root
 # at build time, it would be root's, and the first write would fail.

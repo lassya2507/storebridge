@@ -48,8 +48,8 @@ def test_rota_is_consistent(seed: int):
         assert datetime.fromisoformat(s["updated_at"]) < starts  # every change lands before the shift
 
 
-def test_same_seed_same_rota():
-    assert shifts_for(3) == shifts_for(3)
+def test_the_rota_depends_on_the_seed():
+    # Same seed, same rota is covered by test_generator's byte-for-byte check of the whole output.
     assert shifts_for(3) != shifts_for(4)
 
 

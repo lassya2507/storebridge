@@ -517,7 +517,7 @@ actually prevents double counting. So when the ledger is unsure, it forgets and 
 Appending a line never touches what is already written, so a crash can damage only the last line;
 rewriting a file can lose all of it. Databases rely on the same idea (a write-ahead log). `fsync`
 asks the operating system to put the bytes on the disk, not just in memory. A unit test cannot see
-the disk, so crash durability is tested by killing the process (item 4).
+the disk, so crash durability is tested by killing the process (item 4: the real run's `SIGKILL`).
 
 ### Fail fast at startup
 
@@ -583,3 +583,47 @@ Two faults passed every unit test and appeared the first time the real agent ran
 mock API: the retry-settings overload throws when its configuration section is missing (the tests
 always supplied one), and polling connectors in turn let a backing-off API stop the till files. Unit
 tests check the parts; a run of the whole thing checks the assumptions between them.
+
+So the real run became a check, not a printout: pass/fail checks (19 now), and a CI job. Making it
+one taught three more things:
+
+- **A refused connection and a quiet one are different outages.** A crashed server refuses at once.
+  A dropped Wi-Fi link accepts nothing and answers nothing, so only timeouts end the wait. The run
+  simulates the quiet kind: a socket that listens and never replies.
+- **Count errors, not just failures.** One outage logged four errors, because the retry library logs
+  every timeout as an error. Someone reading the store's log, or an alert counting errors, would
+  see four problems for one. A retried timeout is a warning; the failed poll is the error.
+- **Break the check, not only the code.** With the stalling bug put back, the "till still read
+  during the hang" check passed: the file had been dropped before the hang began. Now it is dropped
+  once a poll is visibly stuck, and the stalled agent fails. Wait for events, not fixed sleeps, so
+  a slower CI machine cannot pass or fail by luck.
+
+### The outbox: one SQLite file, one transaction per read (item 4a, ADR 011)
+
+- **Transaction**: a group of writes saved all together or not at all. A file's rows and its "done"
+  mark are one transaction, so a crash cannot leave the rows saved and the file unmarked (it would
+  be read again), or the reverse (rows lost for good). Python: `with con:` around the inserts.
+- **WAL (write-ahead log)**: SQLite appends changes to a side file, `outbox.db-wal`, and folds them
+  into the database later. Readers keep reading while the agent writes, which is how the check
+  scripts count rows during a run. The last connection to close folds the log back in.
+- **`synchronous=FULL`**: a commit returns only once the log is on the disk. With `NORMAL`, the
+  last commits can vanish in a power cut. The agent logs the level SQLite reports, not the one it
+  asked for.
+- **`ON CONFLICT (key) DO NOTHING`, not `INSERT OR IGNORE`**: both skip a repeated key, but OR
+  IGNORE also skips a row that breaks any other rule, and that row would disappear without a trace.
+- **A lock file of its own**: SQLite's locks are POSIX locks, which the operating system drops when
+  any handle on the same file closes. Locking `outbox.db` through a second handle could quietly
+  release SQLite's own locks, so `agent.lock` is a separate file.
+- **Schema version** (`PRAGMA user_version`): a number kept in the file. An agent refuses a
+  database newer than it knows, rather than misreading it.
+- **What a hard kill can and cannot prove.** The real run kills the agent with `SIGKILL` mid-read,
+  and the restarted agent loses and repeats nothing. But with the transaction split in two on
+  purpose, the real run still passed 3 of 3: no kill landed in the milliseconds between the two
+  commits. The unit test, which makes the second write fail, catches it every time.
+
+| C# | What it is | Python equivalent |
+| --- | --- | --- |
+| `using var tx = connection.BeginTransaction(); … tx.Commit();` | leaving without `Commit` (an exception) rolls it all back | `with con:` |
+| `lock (_gate) { … }` | one thread at a time inside the block | `with lock:` (`threading.Lock()`) |
+| `"""…"""` | a raw string literal over several lines, here for SQL | a triple-quoted string |
+| `(LedgerEntry Entry, SourceRead<T>? Read)?` | a pair of values, or null | `tuple[LedgerEntry, SourceRead \| None] \| None` |

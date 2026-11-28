@@ -1,7 +1,7 @@
 # 006 — File-drop connector: read-only folder, a ledger, and "finished" judged from outside
 
 - **Date:** 2026-11-25
-- **Status:** accepted
+- **Status:** accepted; where the ledger is kept (decision 1) replaced by 011: it is a table in `outbox.db`
 
 ## Context
 

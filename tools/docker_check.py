@@ -4,6 +4,8 @@ Usage (from the repo root):  python3 -I tools/docker_check.py "$PWD"
 Needs Docker running and the simulator output (.venv/bin/python -m sim.run --seed 1 --date 2026-11-23).
 Deletes the agent-state volume first, so each run starts clean. Takes about three minutes.
 Uses SCHEDULING_CLIENT_SECRET from the environment, or makes one up for this run (never written down).
+The agent's image has no SQLite tools, so its outbox is read by a throwaway container: the pinned
+Python image the scheduling API runs on, the agent's volume, the agent's user, no network.
 """
 import json
 import os
@@ -15,11 +17,19 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 day = root / "data/out/feeds/2026-11-23/STORE-001"
-# feed name -> (folder, ledger, records file, quarantine file) inside the state volume
-FEEDS = {
-    "POS": (day / "pos", "pos-ledger.jsonl", "pos-lines.jsonl", "pos-quarantine.jsonl"),
-    "Cooler": (day / "sensors", "cooler-ledger.jsonl", "cooler-readings.jsonl", "cooler-quarantine.jsonl"),
-}
+FEEDS = {"POS": (day / "pos", "PosLine"), "Cooler": (day / "sensors", "SensorReading")}  # connector: (folder, event type)
+# Run inside the reader container. One read transaction, so every count is from the same moment.
+READ_OUTBOX = """
+import json, os, sqlite3
+db, out = "/var/lib/storebridge/outbox.db", {"files": [], "counts": []}
+if os.path.exists(db):
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10, autocommit=True)
+    con.execute("BEGIN")
+    if con.execute("PRAGMA user_version").fetchone()[0]:
+        out["files"] = con.execute("SELECT connector, outcome FROM files ORDER BY seq").fetchall()
+        out["counts"] = con.execute("SELECT connector, type, count(*) FROM events GROUP BY 1, 2").fetchall()
+print(json.dumps(out))
+"""
 # Counted on the host without the agent's parser: files, and newline-terminated rows minus headers.
 expected = {name: (len(list(folder.glob("*.csv"))),
                    sum(f.read_bytes().count(b"\n") - 1 for f in folder.glob("*.csv")))
@@ -47,17 +57,16 @@ def check(name, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'}  {name}{'  (' + detail + ')' if detail else ''}")
 
 
-def lines_in(file):
-    return int(inside(f"wc -l < /var/lib/storebridge/{file} 2>/dev/null || echo 0").stdout.strip() or 0)
-
-
 def state():
-    """Per feed: ledger outcomes, records stored, rows quarantined."""
-    out = {}
-    for name, (_, ledger, records, quarantine) in FEEDS.items():
-        entries = inside(f"cat /var/lib/storebridge/{ledger} 2>/dev/null").stdout.splitlines()
-        out[name] = ([json.loads(l)["Outcome"] for l in entries], lines_in(records), lines_in(quarantine))
-    out["Scheduling"] = lines_in("schedule-shifts.jsonl"), lines_in("schedule-quarantine.jsonl")
+    """Per feed: ledger outcomes, records stored, rows quarantined; and the shifts. Read from the outbox."""
+    r = sh("docker", "run", "--rm", "--network", "none", "--user", agent_uid,
+           "--volumes-from", "storebridge-edge-agent-1", python_image, "python", "-I", "-c", READ_OUTBOX, check=True)
+    saved = json.loads(r.stdout)
+    counts = {(connector, kind): n for connector, kind, n in saved["counts"]}
+    out = {name: ([outcome for connector, outcome in saved["files"] if connector == name],
+                  counts.get((name, kind), 0), counts.get((name, "Quarantined"), 0))
+           for name, (_, kind) in FEEDS.items()}
+    out["Scheduling"] = counts.get(("Scheduling", "Shift"), 0), counts.get(("Scheduling", "Quarantined"), 0)
     return out
 
 
@@ -75,11 +84,17 @@ sh("docker", "compose", "down", "-v", check=True)
 sh("docker", "compose", "build", check=True)
 started = time.time()
 sh("docker", "compose", "up", "-d", check=True)
+# The reader container runs as the agent's user, so the database's shared-memory file stays theirs.
+agent_uid = inside("id -u").stdout.strip()
+python_image = sh("docker", "inspect", "--format", "{{.Config.Image}}", "storebridge-scheduling-api-1", check=True).stdout.strip()
 done = wait_until_all_read()
 check("all files read", done is not None,
       f"{sum(f for f, _ in expected.values())} expected, {round(done - started) if done else '-'} s after start")
 
 first = state()
+startup = next((l for l in sh("docker", "compose", "logs", "edge-agent").stdout.splitlines() if "Outbox outbox.db:" in l), "")
+check("outbox commits durably on the volume (WAL, synchronous FULL)", "journal wal, synchronous FULL" in startup,
+      startup.split("Outbox ", 1)[-1].strip() or "no 'Outbox' line in the log")
 for name in FEEDS:
     outcomes, records, quarantined = first[name]
     files, rows = expected[name]

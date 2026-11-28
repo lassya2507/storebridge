@@ -56,3 +56,22 @@ jobs:
       # Builds the image for linux/amd64 (this machine's type) and runs every check in tools/docker_check.py.
       - name: Container checks
         run: python3 -I tools/docker_check.py "$PWD"
+
+  real-run:
+    name: Real run through a hard kill and an API outage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.404
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Generate a simulated store-day
+        run: python -m sim.run --seed 1 --date 2026-11-23 --stores 1
+      # The built agent, its shipped settings, the faulty API over real HTTP, a SIGKILL mid-read, a
+      # restart and a hung link. It found two bugs that every unit test passed (PROGRESS.md, Nov 27).
+      - name: Real run (fails on any wrong number)
+        run: python3 -I tools/run_agent.py "$PWD"

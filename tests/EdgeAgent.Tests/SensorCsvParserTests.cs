@@ -4,7 +4,7 @@ using EdgeAgent.Sensors;
 
 namespace EdgeAgent.Tests;
 
-public sealed class SensorCsvParserTests(ITestOutputHelper output)
+public sealed class SensorCsvParserTests
 {
     private const string Header = "timestamp,store_id,asset_id,metric,value";
     private const string Row1 = "2026-11-23T00:00:00Z,STORE-001,COOLER-01,air_temperature_c,3.10";
@@ -124,23 +124,5 @@ public sealed class SensorCsvParserTests(ITestOutputHelper output)
         Assert.Equal("COOLER-01", Assert.Single(fixedByConfig.Records).AssetId);
     }
 
-    /// <summary>Both simulated cooler files. Skipped when the simulator output is absent.</summary>
-    [Fact]
-    public void Simulated_cooler_files_are_read_with_nothing_quarantined()
-    {
-        var folder = Path.Combine(RepoPaths.Root(), "data", "out", "feeds", "2026-11-23", "STORE-001", "sensors");
-        if (!Directory.Exists(folder)) Assert.Skip("no simulator output; run: python -m sim.run --seed 1 --date 2026-11-23");
-
-        foreach (var file in Directory.GetFiles(folder, "*.csv").Order(StringComparer.Ordinal))
-        {
-            using var stream = File.OpenRead(file);
-            var result = SensorCsvParser.Parse(stream, new SensorColumnMap(), "STORE-001", Path.GetFileName(file));
-            var rows = File.ReadAllBytes(file).Count(b => b == (byte)'\n') - 1; // counted without the parser
-
-            AssertNothingLost(result, rows);
-            Assert.Empty(result.Quarantined);
-            var warm = result.Records.Count(r => r.Value >= 5m);
-            output.WriteLine($"{Path.GetFileName(file)}: {result.Records.Count:N0} readings, {warm} at or above 5 °C, max {result.Records.Max(r => r.Value)}");
-        }
-    }
+    // The simulated cooler files are read end to end in FileDropConnectorTests.
 }
