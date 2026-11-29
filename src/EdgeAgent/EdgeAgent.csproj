@@ -7,6 +7,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Kafka's .NET client (ADR 011), over the native librdkafka it brings for each platform. -->
+    <PackageReference Include="Confluent.Kafka" Version="2.16.0" />
     <!-- SQLite for the outbox (ADR 011). Brings its own native SQLite build, so the image needs none. -->
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.15" />

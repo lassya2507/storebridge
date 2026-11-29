@@ -7,9 +7,17 @@ using Microsoft.Data.Sqlite;
 
 namespace EdgeAgent.Storage;
 
+/// <summary>An event as stored, read back for sending.</summary>
+/// <param name="Seq">Arrival order, across every connector.</param>
+/// <param name="StoredAt">UTC, ISO 8601, as stored.</param>
+public sealed record OutboxEvent(long Seq, string Key, string Connector, string Type, string Source, string Payload, string StoredAt);
+
+/// <summary>An event the agent will never send, and why. <paramref name="Bytes"/> is the size of its message.</summary>
+public sealed record DeadLetter(OutboxEvent Event, string Reason, int Bytes);
+
 /// <summary>
 /// The agent's one store: a SQLite database, <c>outbox.db</c>, in its state folder. Every event a
-/// connector reads waits here until it is sent (item 4b), next to what each connector has done:
+/// connector reads waits here until Kafka has acknowledged it, next to what each connector has done:
 /// the file ledgers and the API sync state.
 /// </summary>
 /// <remarks>
@@ -17,9 +25,9 @@ namespace EdgeAgent.Storage;
 /// together, so after a crash there is either both or neither. Every event's idempotency key is
 /// unique, so the database itself refuses a repeat. Commits are durable: WAL (write-ahead log)
 /// mode with synchronous=FULL, which SQLite documents as durable across a power loss, and only on
-/// a disk the operating system calls local. One
-/// connection, used under a lock: the connectors poll on different threads, and SQLite takes one
-/// writer at a time anyway. Python equivalent: <c>sqlite3</c> with <c>with con:</c> around each read.
+/// a disk the operating system calls local. One connection, used under a lock: the connectors and
+/// the sender run on different threads, and SQLite takes one writer at a time anyway. Python
+/// equivalent: <c>sqlite3</c> with <c>with con:</c> around each read.
 /// </remarks>
 public sealed class Outbox : IDisposable
 {
@@ -28,15 +36,30 @@ public sealed class Outbox : IDisposable
     /// <summary>Held while an agent runs, so a second agent on the same state folder fails at startup.</summary>
     public const string LockFileName = "agent.lock";
 
-    /// <summary>The tables' version, kept in <c>PRAGMA user_version</c>. Changing them means a new version and a migration.</summary>
-    public const int SchemaVersion = 1;
+    /// <summary>The type of the notice stored for each dead letter, so the cloud hears about it.</summary>
+    public const string DeadLetteredType = "DeadLettered";
 
-    private const string Schema = """
+    /// <summary>
+    /// The most characters of quarantined content in one event. JSON writes a character as at most 6
+    /// bytes, so a part stays under 600 KB and fits in one Kafka message (1,000,000 bytes) with room
+    /// for the rest. Longer content is stored as numbered parts in the same transaction (ADR 012).
+    /// </summary>
+    public const int MaxPartChars = 100_000;
+
+    /// <summary>
+    /// The tables, one version per step, the version kept in <c>PRAGMA user_version</c>. A new outbox
+    /// runs every step and an older one the steps it has not had. A change to the tables is a new
+    /// step, never an edit to an old one. Python equivalent: one Alembic migration per version.
+    /// </summary>
+    private static readonly string[] Migrations =
+    [
+        // 1: the events, the file ledgers and the API sync state (item 4a).
+        """
         CREATE TABLE events (
             seq        INTEGER PRIMARY KEY,  -- arrival order, across every connector
             key        TEXT NOT NULL UNIQUE, -- the idempotency key: a repeat is refused
             connector  TEXT NOT NULL,        -- POS, Cooler, Scheduling
-            type       TEXT NOT NULL,        -- PosLine, SensorReading, Shift, Quarantined, Resolved
+            type       TEXT NOT NULL,        -- PosLine, SensorReading, Shift, Quarantined, Resolved, DeadLettered
             source     TEXT NOT NULL,        -- the file name, or the API it came from
             payload    TEXT NOT NULL,        -- the event as JSON
             stored_at  TEXT NOT NULL         -- UTC, ISO 8601
@@ -52,7 +75,17 @@ public sealed class Outbox : IDisposable
             connector  TEXT PRIMARY KEY,
             state      TEXT NOT NULL
         ) STRICT;
-        """;
+        """,
+        // 2: sending (item 4b). Unsent means neither sent nor dead; the index keeps finding those
+        // cheap however many sent events the table holds.
+        """
+        ALTER TABLE events ADD COLUMN sent_at TEXT;      -- UTC, when Kafka acknowledged it; null until then
+        ALTER TABLE events ADD COLUMN dead_reason TEXT;  -- why it will never be sent; null unless dead-lettered
+        CREATE INDEX events_unsent ON events (seq) WHERE sent_at IS NULL AND dead_reason IS NULL;
+        """,
+    ];
+
+    private const string UnsentRows = "sent_at IS NULL AND dead_reason IS NULL";
 
     private static readonly JsonSerializerOptions LedgerJson = new() { Converters = { new JsonStringEnumConverter() } };
 
@@ -105,13 +138,17 @@ public sealed class Outbox : IDisposable
             // anyway, so another SQLite build cannot quietly make commits less durable.
             Execute("PRAGMA synchronous = FULL");
             Execute("PRAGMA temp_store = MEMORY"); // the image's filesystem is read-only
-            CreateOrCheckSchema();
+            var found = CreateOrUpgradeSchema();
+            if (found is > 0 && found < SchemaVersion)
+            {
+                logger.LogInformation("Outbox {File}: upgraded from schema version {From} to {To}", FileName, found, SchemaVersion);
+            }
 
             // Read back from SQLite, not what was asked for: the log shows what the store PC really does.
             logger.LogInformation(
-                "Outbox {File}: SQLite {Version}, journal {Journal}, synchronous {Synchronous}, on {Disk} ({DiskKind}), {Events} events stored",
+                "Outbox {File}: SQLite {Version}, journal {Journal}, synchronous {Synchronous}, on {Disk} ({DiskKind}), {Events} events stored, {Pending} waiting to be sent",
                 FileName, Scalar("SELECT sqlite_version()"), journal, SynchronousName(Scalar("PRAGMA synchronous")),
-                disk.Format, disk.Kind, Scalar("SELECT count(*) FROM events"));
+                disk.Format, disk.Kind, Scalar("SELECT count(*) FROM events"), Scalar($"SELECT count(*) FROM events WHERE {UnsentRows}"));
         }
         catch
         {
@@ -120,6 +157,9 @@ public sealed class Outbox : IDisposable
             throw;
         }
     }
+
+    /// <summary>The version this agent writes. An outbox from a newer agent is refused.</summary>
+    public static int SchemaVersion => Migrations.Length;
 
     /// <summary>
     /// The folder's filesystem, and what kind of disk the operating system says it is: from
@@ -189,6 +229,76 @@ public sealed class Outbox : IDisposable
         }
     }
 
+    /// <summary>The oldest events that are neither sent nor dead-lettered, in arrival order.</summary>
+    public IReadOnlyList<OutboxEvent> Unsent(int limit)
+    {
+        lock (_gate)
+        {
+            using var select = Command($"""
+                SELECT seq, key, connector, type, source, payload, stored_at FROM events
+                WHERE {UnsentRows} ORDER BY seq LIMIT $limit
+                """);
+            select.Parameters.AddWithValue("$limit", limit);
+            using var reader = select.ExecuteReader();
+            var events = new List<OutboxEvent>();
+            while (reader.Read())
+            {
+                events.Add(new OutboxEvent(reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+                    reader.GetString(4), reader.GetString(5), reader.GetString(6)));
+            }
+            return events;
+        }
+    }
+
+    /// <summary>Events waiting to be sent: the outbox's depth.</summary>
+    public long Pending()
+    {
+        lock (_gate)
+        {
+            return Convert.ToInt64(Scalar($"SELECT count(*) FROM events WHERE {UnsentRows}"), CultureInfo.InvariantCulture);
+        }
+    }
+
+    /// <summary>
+    /// Records what became of a batch, in one transaction. The events Kafka acknowledged are marked
+    /// sent. Each dead letter keeps its reason and gets a notice event, sent like any other, so the
+    /// cloud hears about it; the notice carries no content.
+    /// </summary>
+    public void RecordBatch(IReadOnlyCollection<long> sent, IReadOnlyCollection<DeadLetter> dead)
+    {
+        ArgumentNullException.ThrowIfNull(sent);
+        ArgumentNullException.ThrowIfNull(dead);
+        if (sent.Count == 0 && dead.Count == 0)
+        {
+            return;
+        }
+        InTransaction(tx =>
+        {
+            using var markSent = Command("UPDATE events SET sent_at = $now WHERE seq = $seq", tx);
+            markSent.Parameters.AddWithValue("$now", Now());
+            var sentSeq = markSent.Parameters.Add("$seq", SqliteType.Integer);
+            foreach (var seq in sent)
+            {
+                sentSeq.Value = seq;
+                markSent.ExecuteNonQuery();
+            }
+
+            using var markDead = Command("UPDATE events SET dead_reason = $reason WHERE seq = $seq", tx);
+            var (deadReason, deadSeq) = (markDead.Parameters.Add("$reason", SqliteType.Text), markDead.Parameters.Add("$seq", SqliteType.Integer));
+            using var notices = new EventInsert(_connection, tx, Now());
+            foreach (var (e, reason, bytes) in dead)
+            {
+                (deadReason.Value, deadSeq.Value) = (reason, e.Seq);
+                markDead.ExecuteNonQuery();
+                if (e.Type != DeadLetteredType) // a notice that cannot be sent gets no notice of its own
+                {
+                    notices.Add(CsvFile.Sha256Hex(CsvFile.LengthPrefixed(_storeId, "dead-lettered", e.Key)), e.Connector,
+                        DeadLetteredType, e.Source, JsonSerializer.Serialize(new DeadLetteredEvent(_storeId, e.Key, e.Type, bytes, reason)));
+                }
+            }
+        });
+    }
+
     public void Dispose()
     {
         lock (_gate)
@@ -213,33 +323,25 @@ public sealed class Outbox : IDisposable
     {
         // The file name, not the agent's path to it: nobody outside the store PC needs its folders.
         var source = Path.GetFileName(read.Source);
-        // Only a repeated key is skipped. INSERT OR IGNORE would also skip a row that broke any other
-        // rule of the table, and that row would vanish without a trace.
-        using var insert = Command("""
-            INSERT INTO events (key, connector, type, source, payload, stored_at)
-            VALUES ($key, $connector, $type, $source, $payload, $stored_at)
-            ON CONFLICT (key) DO NOTHING
-            """, tx);
-        var key = insert.Parameters.Add("$key", SqliteType.Text);
-        var type = insert.Parameters.Add("$type", SqliteType.Text);
-        var payload = insert.Parameters.Add("$payload", SqliteType.Text);
-        insert.Parameters.AddWithValue("$connector", connector);
-        insert.Parameters.AddWithValue("$source", source);
-        insert.Parameters.AddWithValue("$stored_at", _time.GetUtcNow().ToString("O", CultureInfo.InvariantCulture));
-
-        void Insert(string eventKey, string eventType, string json)
-        {
-            (key.Value, type.Value, payload.Value) = (eventKey, eventType, json);
-            insert.ExecuteNonQuery();
-        }
+        using var insert = new EventInsert(_connection, tx, Now());
 
         foreach (var record in read.Records)
         {
-            Insert(record.IdempotencyKey, typeof(T).Name, JsonSerializer.Serialize(record));
+            insert.Add(record.IdempotencyKey, connector, typeof(T).Name, source, JsonSerializer.Serialize(record));
         }
         foreach (var row in read.Quarantined)
         {
-            Insert(row.Key, "Quarantined", JsonSerializer.Serialize(new QuarantinedEvent(_storeId, source, row.Row, row.Reason, row.Content)));
+            // Never cut: big content goes in numbered parts, and the hash of the whole lets the cloud
+            // check that it joined every part (ADR 012). Content of one part keeps the row's own key.
+            var parts = Parts(row.Content);
+            var hash = CsvFile.Sha256Hex(row.Content);
+            for (var part = 1; part <= parts.Count; part++)
+            {
+                var key = parts.Count == 1 ? row.Key
+                    : CsvFile.Sha256Hex(CsvFile.LengthPrefixed(row.Key, "part", part.ToString(CultureInfo.InvariantCulture)));
+                insert.Add(key, connector, "Quarantined", source, JsonSerializer.Serialize(new QuarantinedEvent(
+                    _storeId, source, row.Row, row.Reason, parts[part - 1], part, parts.Count, row.Key, hash)));
+            }
         }
         if (read.ResolvedCutOffRow is { } resolved)
         {
@@ -247,9 +349,30 @@ public sealed class Outbox : IDisposable
             // is a new resolution, not a repeat of this one.
             var resolvedKey = CsvFile.Sha256Hex(CsvFile.LengthPrefixed(
                 _storeId, source, resolved.ToString(CultureInfo.InvariantCulture), "resolved", fingerprint ?? ""));
-            Insert(resolvedKey, "Resolved", JsonSerializer.Serialize(
+            insert.Add(resolvedKey, connector, "Resolved", source, JsonSerializer.Serialize(
                 new ResolvedEvent(_storeId, source, resolved, FileDropConnector.UnterminatedReason)));
         }
+    }
+
+    /// <summary>
+    /// Content in parts of at most <see cref="MaxPartChars"/>. A character beyond the first 65,536 is
+    /// two UTF-16 units in a C# string, and a part never ends between them. (A Python str is code
+    /// points, so slicing it cannot split a character.)
+    /// </summary>
+    private static List<string> Parts(string content)
+    {
+        var parts = new List<string>();
+        for (var start = 0; start < content.Length || parts.Count == 0;)
+        {
+            var length = Math.Min(MaxPartChars, content.Length - start);
+            if (start + length < content.Length && char.IsHighSurrogate(content[start + length - 1]))
+            {
+                length--;
+            }
+            parts.Add(content.Substring(start, length));
+            start += length;
+        }
+        return parts;
     }
 
     private void AddLedgerEntry(SqliteTransaction tx, string connector, LedgerEntry entry)
@@ -273,7 +396,8 @@ public sealed class Outbox : IDisposable
         upsert.ExecuteNonQuery();
     }
 
-    private void CreateOrCheckSchema()
+    /// <summary>Runs the steps this outbox has not had, in one transaction. Returns the version it had.</summary>
+    private int CreateOrUpgradeSchema()
     {
         using var tx = _connection.BeginTransaction();
         var version = Convert.ToInt32(Scalar("PRAGMA user_version", tx), CultureInfo.InvariantCulture);
@@ -283,13 +407,16 @@ public sealed class Outbox : IDisposable
             throw new InvalidOperationException(
                 $"{FileName} was written by a newer agent (schema version {version}; this one knows up to {SchemaVersion})");
         }
-        if (version == 0)
+        for (var step = version; step < SchemaVersion; step++)
         {
-            Execute(Schema, tx);
-            Execute($"PRAGMA user_version = {SchemaVersion}", tx);
+            Execute(Migrations[step], tx);
         }
+        Execute($"PRAGMA user_version = {SchemaVersion}", tx);
         tx.Commit();
+        return version;
     }
+
+    private string Now() => _time.GetUtcNow().ToString("O", CultureInfo.InvariantCulture);
 
     private SqliteCommand Command(string sql, SqliteTransaction? tx = null)
     {
@@ -320,11 +447,54 @@ public sealed class Outbox : IDisposable
         var other => other.ToString(CultureInfo.InvariantCulture),
     };
 
-    /// <summary>A row that could not be trusted, as stored and sent: what the source wrote, and why.</summary>
-    private sealed record QuarantinedEvent(string StoreId, string Source, int Row, string Reason, string Content);
+    /// <summary>
+    /// Inserts events within one transaction, one prepared statement for all of them. Only a repeated
+    /// key is skipped: INSERT OR IGNORE would also skip a row that broke any other rule of the table,
+    /// and that row would vanish without a trace.
+    /// </summary>
+    private sealed class EventInsert : IDisposable
+    {
+        private readonly SqliteCommand _command;
+        private readonly SqliteParameter _key, _connector, _type, _source, _payload;
+
+        public EventInsert(SqliteConnection connection, SqliteTransaction tx, string storedAt)
+        {
+            _command = connection.CreateCommand();
+            _command.Transaction = tx;
+            _command.CommandText = """
+                INSERT INTO events (key, connector, type, source, payload, stored_at)
+                VALUES ($key, $connector, $type, $source, $payload, $stored_at)
+                ON CONFLICT (key) DO NOTHING
+                """;
+            (_key, _connector, _type, _source, _payload) = (Text("$key"), Text("$connector"), Text("$type"), Text("$source"), Text("$payload"));
+            _command.Parameters.AddWithValue("$stored_at", storedAt);
+        }
+
+        public void Add(string key, string connector, string type, string source, string payload)
+        {
+            (_key.Value, _connector.Value, _type.Value, _source.Value, _payload.Value) = (key, connector, type, source, payload);
+            _command.ExecuteNonQuery();
+        }
+
+        public void Dispose() => _command.Dispose();
+
+        private SqliteParameter Text(string name) => _command.Parameters.Add(name, SqliteType.Text);
+    }
+
+    /// <summary>
+    /// A row that could not be trusted, as stored and sent: what the source wrote, and why. Content
+    /// over <see cref="MaxPartChars"/> arrives as parts 1…<paramref name="Parts"/> sharing
+    /// <paramref name="QuarantineKey"/>; joined, their content hashes to <paramref name="ContentSha256"/>.
+    /// </summary>
+    private sealed record QuarantinedEvent(
+        string StoreId, string Source, int Row, string Reason, string Content,
+        int Part, int Parts, string QuarantineKey, string ContentSha256);
 
     /// <summary>A row quarantined as cut off that a later read of the same file found complete.</summary>
     private sealed record ResolvedEvent(string StoreId, string Source, int Row, string Reason);
+
+    /// <summary>The notice for a dead letter: which event, how big, and why. Never its content.</summary>
+    private sealed record DeadLetteredEvent(string StoreId, string Key, string Type, int Bytes, string Reason);
 }
 
 /// <summary>One file-drop connector's part of the outbox: its ledger entries and its events.</summary>

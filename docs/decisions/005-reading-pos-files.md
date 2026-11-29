@@ -1,7 +1,7 @@
 # 005 — Reading POS files: built-in parser, quarantine rules from real data, content-based keys
 
 - **Date:** 2026-11-23
-- **Status:** accepted
+- **Status:** accepted; a quoted field now ends at its line (012): one row per line, read with the same parser
 
 ## Context
 

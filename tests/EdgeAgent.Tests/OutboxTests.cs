@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using EdgeAgent.Csv;
 using EdgeAgent.FileDrop;
@@ -209,6 +210,97 @@ public sealed class OutboxTests : IDisposable
 
         var e = Assert.Throws<InvalidOperationException>(Open);
         Assert.Contains("written by a newer agent", e.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A store PC upgraded from item 4a's agent: the sending columns are added, and every event it held waits to be sent.</summary>
+    [Fact]
+    public void An_outbox_from_schema_version_1_is_upgraded_and_keeps_every_event()
+    {
+        using (var v1 = new SqliteConnection($"Data Source={Path.Combine(_state.FullName, Outbox.FileName)};Pooling=False"))
+        {
+            v1.Open();
+            using var command = v1.CreateCommand();
+            command.CommandText = """
+                CREATE TABLE events (seq INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, connector TEXT NOT NULL, type TEXT NOT NULL,
+                    source TEXT NOT NULL, payload TEXT NOT NULL, stored_at TEXT NOT NULL) STRICT;
+                CREATE TABLE files (seq INTEGER PRIMARY KEY, connector TEXT NOT NULL, path TEXT NOT NULL, outcome TEXT NOT NULL, entry TEXT NOT NULL) STRICT;
+                CREATE TABLE connector_state (connector TEXT PRIMARY KEY, state TEXT NOT NULL) STRICT;
+                INSERT INTO events (key, connector, type, source, payload, stored_at)
+                    VALUES ('key-old', 'POS', 'PosLine', 'pos_0730.csv', '{}', '2026-11-27T22:00:00.0000000+00:00');
+                PRAGMA user_version = 1;
+                """;
+            command.ExecuteNonQuery();
+        }
+
+        var outbox = Open();
+
+        Assert.Equal("key-old", Assert.Single(outbox.Unsent(10)).Key);
+        Assert.Contains(_logger.Entries, e => e.Contains("upgraded from schema version 1 to 2", StringComparison.Ordinal));
+        outbox.SaveFileRead("POS", Entry(), Read(Line("A1"))); // and it takes new events as before
+        Assert.Equal(2, outbox.Pending());
+    }
+
+    [Fact]
+    public void Unsent_events_come_oldest_first_and_once_sent_are_not_offered_again_even_after_a_restart()
+    {
+        var outbox = Open();
+        outbox.SaveFileRead("POS", Entry(), Read(Line("A1"), Line("A2"), Line("A3")));
+
+        var first = outbox.Unsent(2);
+        outbox.RecordBatch([.. first.Select(e => e.Seq)], []);
+        outbox = Restart();
+
+        Assert.Equal(["key-A1", "key-A2"], first.Select(e => e.Key));
+        Assert.Equal(["key-A3"], outbox.Unsent(10).Select(e => e.Key));
+        Assert.Equal(1, outbox.Pending());
+    }
+
+    /// <summary>The dead letter stays in the outbox with its reason; a notice without its content goes to the cloud.</summary>
+    [Fact]
+    public void A_dead_letter_is_never_offered_again_and_one_notice_goes_in_its_place()
+    {
+        var outbox = Open();
+        outbox.SaveFileRead("POS", Entry(), Read(Line("A1"), Line("A2")));
+        var dead = outbox.Unsent(1)[0];
+
+        outbox.RecordBatch([], [new DeadLetter(dead, "1,200,000 bytes, over the 1,000,000-byte limit of one message", 1_200_000)]);
+
+        var unsent = outbox.Unsent(10);
+        Assert.Equal("key-A2", unsent[0].Key);
+        var notice = unsent[1];
+        Assert.Equal((Outbox.DeadLetteredType, "POS", "pos_0730.csv"), (notice.Type, notice.Connector, notice.Source));
+        var about = JsonDocument.Parse(notice.Payload).RootElement;
+        Assert.Equal(("key-A1", "PosLine", 1_200_000), (about.GetProperty("Key").GetString(), about.GetProperty("Type").GetString(), about.GetProperty("Bytes").GetInt32()));
+        Assert.DoesNotContain("TOMATOES", notice.Payload, StringComparison.Ordinal); // never the content
+
+        outbox.RecordBatch([], [new DeadLetter(notice, "refused too", 300)]);
+        Assert.Equal(["key-A2"], outbox.Unsent(10).Select(e => e.Key)); // a notice gets no notice of its own
+    }
+
+    /// <summary>
+    /// Nothing is cut (ADR 012). Every character here is one JSON writes as 6 bytes, the worst case,
+    /// and a two-unit character sits on the first part's boundary.
+    /// </summary>
+    [Fact]
+    public void Quarantined_content_too_big_for_one_message_is_stored_in_parts_that_join_back_exactly()
+    {
+        var content = new string('é', Outbox.MaxPartChars - 1) + "😀" + new string('é', Outbox.MaxPartChars * 3 / 2);
+        var big = CsvFile.Quarantine("STORE-001", "pos_0730.csv", 2, content, "line over 10,000 characters; not read as a row");
+        var read = new SourceRead<PosLine>("/drop/pos_0730.csv", [], [big], ResolvedCutOffRow: null);
+        var outbox = Open();
+
+        outbox.SaveFileRead("POS", Entry(), read);
+        outbox.SaveFileRead("POS", Entry(sha: "bb22"), read); // the same row read again stores nothing new
+
+        var events = Events();
+        var parts = events.Select(e => JsonDocument.Parse(e.Payload).RootElement).ToList();
+        Assert.Equal([1, 2, 3], parts.Select(p => p.GetProperty("Part").GetInt32()));
+        Assert.Equal(3, events.Select(e => e.Key).Distinct().Count());
+        Assert.All(parts, p => Assert.Equal((3, big.Key), (p.GetProperty("Parts").GetInt32(), p.GetProperty("QuarantineKey").GetString())));
+        Assert.All(events, e => Assert.InRange(Encoding.UTF8.GetByteCount(e.Payload), 0, 700_000)); // room for the envelope under 1,000,000
+        Assert.StartsWith("😀", parts[1].GetProperty("Content").GetString(), StringComparison.Ordinal); // both halves together
+        Assert.Equal(content, string.Concat(parts.Select(p => p.GetProperty("Content").GetString())));
+        Assert.Equal(CsvFile.Sha256Hex(content), parts[2].GetProperty("ContentSha256").GetString());
     }
 
     /// <summary>

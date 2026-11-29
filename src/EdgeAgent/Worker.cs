@@ -4,7 +4,8 @@ namespace EdgeAgent;
 
 /// <summary>
 /// The agent's long-running loop: on every tick it polls each connector (POS exports, cooler
-/// sensors, the scheduling API), then logs a heartbeat. Later items add the outbox drain inside this same host.
+/// sensors, the scheduling API), then logs a heartbeat. Sending is not its job: the
+/// <see cref="Sending.OutboxSender"/> runs beside it in the same host.
 /// Python equivalent: a `while True:` daemon run under systemd, except the host hands us a
 /// cancellation token so shutdown is orderly rather than a kill.
 /// </summary>

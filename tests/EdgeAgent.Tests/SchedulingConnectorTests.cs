@@ -95,6 +95,18 @@ public sealed class SchedulingConnectorTests : IDisposable
     }
 
     [Fact]
+    public async Task A_bad_shift_is_quarantined_whole_however_long_it_is()
+    {
+        var item = FakeSchedulingApi.Shift(1, "2026-11-23T09:00:00Z").Replace("\"cashier\"", $"\"{new string('x', 5_000)}\"", StringComparison.Ordinal);
+        _api.Shifts.Add(item);
+
+        await NewConnector().PollAsync(Ct);
+
+        var bad = Assert.Single(_store.Stored.SelectMany(s => s.Quarantined));
+        Assert.Equal(item, bad.Content); // nothing cut: the outbox stores big content in parts
+    }
+
+    [Fact]
     public async Task A_failure_part_way_keeps_the_pages_already_stored()
     {
         _api.Shifts.AddRange([Shift(1, "2026-11-23T09:00:00Z"), Shift(2, "2026-11-23T09:01:00Z"), Shift(3, "2026-11-23T09:02:00Z")]);

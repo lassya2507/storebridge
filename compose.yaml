@@ -1,6 +1,6 @@
 # StoreBridge, one command: `docker compose up --build`.
-# The edge agent as it would run in a store, and a simulated scheduling API for it to call.
-# Item 4 adds Kafka here.
+# The edge agent as it would run in a store, a simulated scheduling API for it to call, and one
+# Kafka broker that its events are sent to.
 #
 # Before the first run, generate a store-day (simulated data) and the API's secret:
 #   .venv/bin/python -m sim.run --seed 1 --date 2026-11-23 --stores 1
@@ -14,6 +14,8 @@ x-hardening: &hardening
   security_opt:
     - no-new-privileges:true
   restart: unless-stopped
+
+x-kafka-image: &kafka-image apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
 
 services:
   edge-agent:
@@ -37,6 +39,10 @@ services:
       EdgeAgent__Scheduling__ClientId: storebridge-edge-agent
       EdgeAgent__Scheduling__ClientSecret: ${SCHEDULING_CLIENT_SECRET:?set it in .env (see .env.example)}
       EdgeAgent__Scheduling__PollEverySeconds: "60"
+      EdgeAgent__Kafka__Enabled: "true"
+      EdgeAgent__Kafka__BootstrapServers: kafka:19092
+      # Plain Kafka for the local broker only, on this private network. Event Hubs is TLS with a password.
+      EdgeAgent__Kafka__AllowPlaintext: "true"
     volumes:
       # The simulator's feeds only, read-only: the agent cannot change them, and the answer
       # key in data/out/truth/ is not mounted, so it does not exist inside the container.
@@ -46,7 +52,12 @@ services:
     tmpfs:
       - /tmp
     depends_on:
-      - scheduling-api
+      scheduling-api:
+        condition: service_started
+      # Only so the demo's first start is clean. The agent needs no Kafka to start: in a store it
+      # stores events while the cloud is unreachable and sends them once it is back.
+      kafka-init:
+        condition: service_completed_successfully
     # No `ports:` on purpose: the agent only makes outbound connections.
 
   # Stands in for the store's scheduling vendor. Standard library Python, run as nobody.
@@ -67,5 +78,69 @@ services:
       - ./data/out/systems:/data/systems:ro
     # No `ports:` either: only the agent, on the Compose network, can reach it.
 
+  # One Kafka broker in KRaft mode: Kafka keeps its own cluster records, so no ZooKeeper. In Azure,
+  # Event Hubs' Kafka endpoint takes its place with the same client code (ADR 011).
+  kafka:
+    <<: *hardening
+    image: *kafka-image
+    # Measured 2026-11-28 with this heap, sending ten store-days of messages: 417 MiB, peak 471 MiB.
+    # The default heap (1 GiB) would take a quarter of Docker's memory on the development Mac.
+    mem_limit: 768m
+    environment:
+      KAFKA_HEAP_OPTS: -Xmx256m -Xms256m
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: CONTROLLER://:29093,PLAINTEXT://:19092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      CLUSTER_ID: XduoSfLeQJWyFubbTCuTFA
+      # One broker, so one copy of everything.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      # A misspelt topic fails loudly instead of quietly becoming a new one; kafka-init makes ours.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # For the read-only image: the start script's log folder in memory, and no GC log file in it.
+      LOG_DIR: /tmp/kafka-logs
+      EXTRA_ARGS: -name kafkaServer
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+      - ./kafka/log4j2.yaml:/mnt/shared/config/log4j2.yaml:ro
+    tmpfs:
+      # The start script writes the broker's final settings here, as Kafka's own user (uid 1000).
+      - /opt/kafka/config:uid=1000,gid=1000,mode=0755
+      - /tmp:mode=1777
+    # No `ports:`: only containers on this network can reach it.
+
+  # Makes the topic, then exits. The agent may only send; making topics is the platform's job (in
+  # Azure, an event hub made with the namespace). Three partitions: a store's events all go to one,
+  # since its ID is their key, and more stores spread over all three.
+  kafka-init:
+    <<: *hardening
+    restart: "no"
+    image: *kafka-image
+    environment:
+      LOG_DIR: /tmp/kafka-logs
+    tmpfs:
+      - /tmp:mode=1777
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        for try in $$(seq 60); do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --list > /dev/null 2>&1 && break
+          sleep 1
+        done
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --create --if-not-exists \
+          --topic store-events --partitions 3 --replication-factor 1
+    depends_on:
+      - kafka
+
 volumes:
   agent-state:
+  kafka-data:

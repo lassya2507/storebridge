@@ -1,7 +1,8 @@
 # 010 — The REST connector: tokens, retries and incremental sync for the scheduling API
 
 - **Date:** 2026-11-27
-- **Status:** accepted; how the sync state is saved (decision 3) replaced by 011: with each page, in one transaction
+- **Status:** accepted; how the sync state is saved (decision 3) replaced by 011: with each page, in one transaction;
+  a bad item's content is kept whole, not cut at 2,000 characters (012)
 
 ## Context
 

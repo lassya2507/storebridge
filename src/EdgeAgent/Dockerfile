@@ -18,12 +18,16 @@ WORKDIR /source
 # Same trick as COPY requirements.txt before COPY . in a Python image.
 COPY global.json Directory.Build.props ./
 COPY src/EdgeAgent/EdgeAgent.csproj src/EdgeAgent/
-RUN dotnet restore src/EdgeAgent/EdgeAgent.csproj
+# For this machine's platform only (linux-arm64 or linux-x64): SQLite's and Kafka's packages carry
+# native libraries for 32 platforms, which made the image 567 MB instead of 366 MB (arm64, 2026-11-28).
+RUN dotnet restore src/EdgeAgent/EdgeAgent.csproj --use-current-runtime
 
 # Now the source, which changes on every edit.
 COPY src/EdgeAgent/ src/EdgeAgent/
 RUN dotnet publish src/EdgeAgent/EdgeAgent.csproj \
       --no-restore \
+      --use-current-runtime \
+      --self-contained false \
       --configuration Release \
       --output /app/publish
 
@@ -47,6 +51,6 @@ RUN mkdir -p /var/lib/storebridge && chown "$APP_UID" /var/lib/storebridge
 # rather than at a customer site.
 USER $APP_UID
 
-# The app is PID 1, so docker stop's SIGTERM reaches .NET directly and the host
-# shuts down gracefully. A shell wrapper here would swallow the signal.
+# Exec form, no shell in between: a shell would swallow docker stop's SIGTERM. compose.yaml
+# runs Docker's init as PID 1, which passes the signal on to .NET (ADR 007).
 ENTRYPOINT ["dotnet", "EdgeAgent.dll"]

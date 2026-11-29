@@ -162,12 +162,11 @@ public sealed class FileDropConnector<T> : IConnector
         var earlier = EarlierReadOfThisFile(file, bytes);
 
         // A file that grew since an earlier pass (a sensor log gains a row a minute) has its old
-        // rows stored already. They are skipped, except the last one: bytes appended after it can
-        // still change it, for example a quoted field that had not closed yet. Its key makes
-        // storing it twice harmless. Python equivalent: a list comprehension with an `if`.
+        // rows stored already, so they are skipped. A row is one line, so appending can only add
+        // rows, never change one (ADR 012). Python equivalent: a list comprehension with an `if`.
         var from = earlier?.Stored?.Rows ?? 0;
-        IReadOnlyList<T> records = [.. result.Records.Where(r => r.SourceRow >= from)];
-        IReadOnlyList<QuarantinedRow> quarantined = [.. result.Quarantined.Where(q => q.Row >= from)];
+        IReadOnlyList<T> records = [.. result.Records.Where(r => r.SourceRow > from)];
+        IReadOnlyList<QuarantinedRow> quarantined = [.. result.Quarantined.Where(q => q.Row > from)];
         var storedEarlier = completeRows - records.Count - quarantined.Count;
 
         if (unterminated)

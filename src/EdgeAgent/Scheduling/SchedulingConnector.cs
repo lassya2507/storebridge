@@ -40,7 +40,6 @@ public sealed class SchedulingConnector : IConnector
     public const string Source = "scheduling-api";
 
     private const int MaxCursorLength = 1024;
-    private const int MaxQuarantinedContent = 2000;
 
     private readonly Func<HttpClient> _newClient;
     private readonly ISyncStore<Shift> _store;
@@ -145,10 +144,9 @@ public sealed class SchedulingConnector : IConnector
             var reason = ShiftMapper.TryMap(items[i], _storeId, out var shift);
             if (shift is null)
             {
+                // Whole, as the API sent it; the outbox stores big content in parts (ADR 012). Keyed by
+                // content and reason, not position: the same bad item can come back anywhere in a later page.
                 var content = items[i].GetRawText();
-                content = content.Length > MaxQuarantinedContent ? content[..MaxQuarantinedContent] : content;
-                // Keyed by content and reason, not position: the same bad item can come back
-                // anywhere in a later page.
                 var key = CsvFile.Sha256Hex(CsvFile.LengthPrefixed(_storeId, Source, content, reason!));
                 if (_state.Recent.ContainsKey(key)) skipped++;
                 else bad.Add(new QuarantinedRow(firstRow + i, content, reason!, key));

@@ -1,8 +1,8 @@
 """Break the code on purpose, one bug at a time, and check a test catches each.
 
 Usage (from the repo root):  python3 -I tools/mutate.py "$PWD" [target ...]
-Targets: scanner, ledger, connector, csv, outbox, options, worker, sensor-parser, timestamps,
-shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all).
+Targets: scanner, ledger, connector, csv, outbox, sender, kafka-setup, options, worker, sensor-parser,
+timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all).
 Each mutation is applied to the original source, the tests for that class are run, and the
 original file is always restored, even if the script is interrupted. A pattern that no longer
 matches stops the run: update it rather than let a mutation go untested.
@@ -96,9 +96,9 @@ TARGETS = {
             "earlier?.CutOffRow is { } cut && completeRows >= cut ? cut : null",
             "earlier?.CutOffRow"),
         "G1 a grown file is stored in full again": ("var from = earlier?.Stored?.Rows ?? 0;", "var from = 0;"),
-        "G2 the last row read is not read again": [
-            ("r => r.SourceRow >= from", "r => r.SourceRow > from"),
-            ("q => q.Row >= from", "q => q.Row > from")],
+        "G2 the last row stored is stored again": [
+            ("r => r.SourceRow > from", "r => r.SourceRow >= from"),
+            ("q => q.Row > from", "q => q.Row >= from")],
         "G3 rows counted from the wrong read": (
             "var from = earlier?.Stored?.Rows ?? 0;", "var from = earlier is null ? 0 : completeRows;"),
     }),
@@ -107,8 +107,20 @@ TARGETS = {
         "K2 lenient UTF-8": ("new(false, throwOnInvalidBytes: true)", "new(false, throwOnInvalidBytes: false)"),
         "K3 a column may appear twice": ("if (!position.TryAdd(header[i], i))", "if (!position.TryAdd(header[i], i) && i < 0)"),
         "K4 a bad row silently dropped": (
-            "quarantined.Add(Quarantine(storeId, sourceFile, row, ToCsv(fields), reason ?? \"row rejected\"));",
+            "quarantined.Add(Quarantine(storeId, sourceFile, row, line, reason ?? \"row rejected\"));",
             "_ = reason;"),
+        "K5 one bad quote takes the rest of the file with it": (
+            "quarantined.Add(Quarantine(storeId, sourceFile, row, line, \"malformed quoting\"));",
+            "quarantined.Add(Quarantine(storeId, sourceFile, row, line + reader.ReadToEnd(), \"malformed quoting\"));"),
+        "K6 a line over the limit read as a row": (
+            "if (line.Length > MaxLineChars)\n            {\n                quarantined.Add",
+            "if (line.Length < 0)\n            {\n                quarantined.Add"),
+        "K7 a line at the limit quarantined": (
+            "if (line.Length > MaxLineChars)\n            {\n                quarantined.Add",
+            "if (line.Length >= MaxLineChars)\n            {\n                quarantined.Add"),
+        "K8 content rebuilt from the fields, not the line as written": (
+            "quarantined.Add(Quarantine(storeId, sourceFile, row, line, reason ?? \"row rejected\"));",
+            "quarantined.Add(Quarantine(storeId, sourceFile, row, string.Join(',', fields), reason ?? \"row rejected\"));"),
         "P1 quarantine key ignores the row": (
             "storeId, sourceFile, row.ToString(CultureInfo.InvariantCulture), content, reason)",
             "storeId, sourceFile, content, reason)"),
@@ -119,7 +131,7 @@ TARGETS = {
     "outbox": ("src/EdgeAgent/Storage/Outbox.cs", "OutboxTests", {
         "B1 a repeated key stored again": [
             ("key        TEXT NOT NULL UNIQUE,", "key        TEXT NOT NULL,"),
-            ("            ON CONFLICT (key) DO NOTHING\n", "")],
+            ("                ON CONFLICT (key) DO NOTHING\n", "")],
         "B2 a file's events and its ledger entry in two transactions": (
             "            if (read is not null) AddEvents(tx, connector, read, entry.Sha256);\n",
             "            if (read is not null) AddEvents(tx, connector, read, entry.Sha256);\n        });\n        InTransaction(tx =>\n        {\n"),
@@ -138,7 +150,7 @@ TARGETS = {
         "B10 the agent's own path stored as the source": (
             "var source = Path.GetFileName(read.Source);", "var source = read.Source;"),
         "B11 a quarantined row saved without what the till wrote": (
-            "row.Row, row.Reason, row.Content)", 'row.Row, row.Reason, "")'),
+            "row.Row, row.Reason, parts[part - 1],", 'row.Row, row.Reason, "",'),
         "B12 only network shares refused, not memory or a filesystem .NET does not recognise": (
             "if (disk.Kind != DriveType.Fixed)", "if (disk.Kind == DriveType.Network)"),
         "B13 the lock file made before the disk is checked": [
@@ -151,6 +163,52 @@ TARGETS = {
             "return (drive.DriveFormat, drive.DriveType);", "return (drive.DriveFormat, DriveType.Fixed);"),
         "B15 the real check asks about another folder": (
             "(probeDisk ?? ProbeDisk)(stateFolder)", "(probeDisk ?? ProbeDisk)(Path.GetTempPath())"),
+        "B16 an older outbox not upgraded": (
+            "for (var step = version; step < SchemaVersion; step++)",
+            "for (var step = version == 0 ? 0 : SchemaVersion; step < SchemaVersion; step++)"),
+        "B17 big content stored whole, in one event": (
+            "var length = Math.Min(MaxPartChars, content.Length - start);", "var length = content.Length - start;"),
+        "B18 a part ends between the two halves of a character": (
+            "if (start + length < content.Length && char.IsHighSurrogate(content[start + length - 1]))", "if (start + length < 0)"),
+        "B19 every part keyed the same": ("var key = parts.Count == 1 ? row.Key", "var key = parts.Count >= 1 ? row.Key"),
+        "B20 a sent event offered again": (
+            'UnsentRows = "sent_at IS NULL AND dead_reason IS NULL";', 'UnsentRows = "dead_reason IS NULL";'),
+        "B21 a dead letter offered again": (
+            'UnsentRows = "sent_at IS NULL AND dead_reason IS NULL";', 'UnsentRows = "sent_at IS NULL";'),
+        "B22 no notice for a dead letter": ("if (e.Type != DeadLetteredType)", 'if (e.Type == "none")'),
+        "B23 a notice for a notice": ("if (e.Type != DeadLetteredType)", "if (e.Type.Length > 0)"),
+        "B24 acknowledged events never marked sent": (
+            "                sentSeq.Value = seq;\n                markSent.ExecuteNonQuery();\n",
+            "                sentSeq.Value = seq;\n"),
+    }),
+    "sender": ("src/EdgeAgent/Sending/OutboxSender.cs", "OutboxSenderTests", {
+        "S1 marked sent without Kafka's acknowledgement": (
+            "if (outcome.IsCompleted && outcome.Result is null)", "if (!outcome.IsCompleted || outcome.Result is null)"),
+        "S2 a send Kafka did not acknowledge dead-lettered": (
+            "failed++; // not acknowledged", 'dead.Add(new DeadLetter(e, "refused", 0)); failed++; // not acknowledged'),
+        "S3 an event too big for one message sent anyway": (
+            "if (message.Length + _keyBytes > MaxMessageBytes)", "if (message.Length < 0)"),
+        "S4 no new publisher after a fatal error": ("        if (fatal)\n", "        if (fatal && failed < 0)\n"),
+        "S5 messages keyed by the event, not the store": (
+            "_publisher.PublishAsync(_storeId, message)", "_publisher.PublishAsync(e.Key, message)"),
+        "S6 the stored event sent as a string of JSON": ("json.WriteRawValue(e.Payload);", "json.WriteStringValue(e.Payload);"),
+        "S7 a payload that is not JSON sent anyway": (
+            "json.WriteRawValue(e.Payload);", "json.WriteRawValue(e.Payload, skipInputValidation: true);"),
+        "S8 nothing marked when one send of the batch fails": (
+            "_outbox.RecordBatch(sent, dead);", "if (failed == 0) _outbox.RecordBatch(sent, dead);"),
+        "S9 a stop does not wait for the batch in flight": (
+            "await Task.WhenAny(all, Task.Delay(StopGrace, _time, CancellationToken.None)).ConfigureAwait(false);", "_ = all;"),
+    }),
+    "kafka-setup": ("src/EdgeAgent/Sending/KafkaSetup.cs", "KafkaSetupTests", {
+        "Q1 plaintext without being allowed": (
+            "SecurityProtocol = o.AllowPlaintext ? SecurityProtocol.Plaintext : SecurityProtocol.SaslSsl,",
+            "SecurityProtocol = SecurityProtocol.Plaintext,"),
+        "Q2 idempotence off": ("EnableIdempotence = true,", "EnableIdempotence = false,"),
+        "Q3 acknowledged by the leader alone": ("Acks = Acks.All,", "Acks = Acks.Leader,"),
+        "Q4 TLS without a password accepted": (
+            ".Validate(o => o.AllowPlaintext || (o.SaslUsername.Length > 0 && o.SaslPassword.Length > 0),", ".Validate(o => true,"),
+        "Q5 the sender registered though Kafka is off": ('if (!section.GetValue("Enabled", false))', "if (section.Key.Length < 0)"),
+        "Q6 the client's message size limit left unset": ("            MessageMaxBytes = OutboxSender.MaxMessageBytes,\n", ""),
     }),
     "options": ("src/EdgeAgent/FileDrop/FileDropSetup.cs", "FileDropSetupTests", {
         "O4 a switched-off feed is still registered": (
@@ -239,6 +297,9 @@ TARGETS = {
         "H9 the same cursor followed again": ("if (next is not null && next == cursor)", "if (next is not null && next.Length < 0)"),
         "H10 watermark from the first shift, not the last": ("last = (shift.UpdatedAtUtc, shift.ShiftId);", "last ??= (shift.UpdatedAtUtc, shift.ShiftId);"),
         "H11 recent keys pruned too early": ("kv.Value < mark - Lookback", "kv.Value <= mark"),
+        "H13 a bad item's content cut again": (
+            "var content = items[i].GetRawText();",
+            "var content = items[i].GetRawText()[..Math.Min(2000, items[i].GetRawText().Length)];"),
     }),
     "scheduling-setup": ("src/EdgeAgent/Scheduling/SchedulingSetup.cs", "SchedulingSetupTests", {
         "U1 plain http allowed": ("(o.AllowInsecureHttp && url.Scheme == Uri.UriSchemeHttp)", "url.Scheme == Uri.UriSchemeHttp"),

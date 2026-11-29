@@ -1,10 +1,53 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Web;
 using EdgeAgent.FileDrop;
+using EdgeAgent.Sending;
 
 namespace EdgeAgent.Tests;
+
+/// <summary>
+/// Stands in for Kafka in sender tests: acknowledges every message unless <see cref="Answer"/> says
+/// otherwise for a given send (numbered from 1 across every publisher made).
+/// </summary>
+internal sealed class FakePublishers
+{
+    private int _sends;
+
+    /// <summary>The task one send returns instead of an acknowledgement; null to acknowledge it.</summary>
+    public Func<int, Task?> Answer { get; set; } = _ => null;
+
+    /// <summary>Every message acknowledged, in the order sent.</summary>
+    public ConcurrentQueue<(string Key, JsonElement Message)> Acknowledged { get; } = new();
+
+    public int Made { get; private set; }
+
+    public int Sends => Volatile.Read(ref _sends);
+
+    public IEventPublisher New()
+    {
+        Made++;
+        return new Publisher(this);
+    }
+
+    private sealed class Publisher(FakePublishers all) : IEventPublisher
+    {
+        public async Task PublishAsync(string key, byte[] value)
+        {
+            if (all.Answer(Interlocked.Increment(ref all._sends)) is { } answer)
+            {
+                await answer;
+            }
+            all.Acknowledged.Enqueue((key, JsonDocument.Parse(value).RootElement.Clone()));
+        }
+
+        public void Dispose()
+        {
+        }
+    }
+}
 
 /// <summary>
 /// Stands in for the outbox in file-connector tests: keeps every save in memory, or fails on

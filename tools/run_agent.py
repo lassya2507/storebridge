@@ -1,7 +1,8 @@
-"""Run the real edge agent on the simulated store-day, three times, and check what it saved.
+"""Run the real edge agent on the simulated store-day, three times, and check what it saved and sent.
 
 Usage (from the repo root):  python3 -I tools/run_agent.py "$PWD"
 Needs the simulator output:  python -m sim.run --seed 1 --date 2026-11-23 --stores 1
+Needs Docker, for one Kafka broker (the image compose.yaml pins) on a local port.
 Prints PASS or FAIL per check and exits 1 if any fails; CI runs it on every push. If the agent
 exits by itself, the run stops there with one FAIL and the end of the agent's log: every later
 check needs it running. Rebuilds data/agent-state/ (git-ignored): the outbox and each run's log.
@@ -12,10 +13,14 @@ its first file, as a power cut would stop it, and run 1b reads the rest of the d
 the agent, and part-way the API's port goes quiet for longer than the agent's retries: it accepts
 connections and never answers, as a dropped Wi-Fi link does. While it is quiet a shift is
 cancelled and the till resends an export. Then a fresh API comes back, knowing none of the tokens
-it issued before. Everything is counted in the agent's outbox, data/agent-state/outbox.db.
+it issued before. Two till files nobody designed for are in the day: a quote that never closes,
+mid-file, and a line of 3,000,000 characters. Everything is counted in the agent's outbox,
+data/agent-state/outbox.db, and in the Kafka topic it sends to.
 """
+import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -46,14 +51,32 @@ shutil.rmtree(state, ignore_errors=True)  # start from a clean state folder
 shutil.copytree(root / "data/out/feeds/2026-11-23/STORE-001", feeds)
 shutil.copytree(root / "data/out/systems/2026-11-23", api_data)
 shifts_file = api_data / "STORE-001/shifts.json"
+
+
+def till_row(n, description="TOMATOES"):
+    """A sale of its own (invoice 99…), so no key is shared with the day's exports."""
+    return f"99{n:09d},4087,{description},1,2026-11-23 21:{n:02d}:00,3.27,,United Kingdom"
+
+
+# Two till files nobody designed for. Their names sort after the day's exports, so run 1 is still
+# killed after a real export and run 2 still resends the first one.
+pos_header = next((feeds / "pos").glob("*.csv")).read_text().split("\n", 1)[0]
+BAD_QUOTE, LONG_LINE = "pos_bad_quote.csv", "pos_long_line.csv"
+(feeds / "pos" / BAD_QUOTE).write_text("\n".join([pos_header, *(till_row(n, '"TOMATOES' if n == 3 else "TOMATOES")
+                                                                  for n in range(1, 7))]) + "\n")
+long_line = till_row(8, "X" * 3_000_000)
+(feeds / "pos" / LONG_LINE).write_text("\n".join([pos_header, till_row(7), long_line, till_row(9)]) + "\n")
 # Counted from the files, not by the agent's parser: newline-terminated lines minus the header.
 expected = {name: (len(list((feeds / folder).glob("*.csv"))),
                    sum(f.read_bytes().count(b"\n") - 1 for f in (feeds / folder).glob("*.csv")))
             for name, (folder, _) in FEEDS.items()}
 
-with socket.socket() as s:  # a free port for the API
+with socket.socket() as s, socket.socket() as k:  # free ports for the API and Kafka
     s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
+    k.bind(("127.0.0.1", 0))
+    port, kafka_port = s.getsockname()[1], k.getsockname()[1]
+KAFKA = "storebridge-run-kafka"
+kafka_image = re.search(r"apache/kafka:\S+@sha256:[0-9a-f]{64}", (root / "compose.yaml").read_text()).group(0)
 secret = secrets.token_urlsafe(32)  # made up per run; never written to disk
 env = dict(os.environ,
            EdgeAgent__HeartbeatSeconds="2",
@@ -70,7 +93,10 @@ env = dict(os.environ,
            EdgeAgent__Scheduling__ClientId="edge-agent",
            EdgeAgent__Scheduling__ClientSecret=secret,
            EdgeAgent__Scheduling__PollEverySeconds="2",
-           EdgeAgent__Scheduling__PageSize="5")
+           EdgeAgent__Scheduling__PageSize="5",
+           EdgeAgent__Kafka__Enabled="true",
+           EdgeAgent__Kafka__BootstrapServers=f"127.0.0.1:{kafka_port}",
+           EdgeAgent__Kafka__AllowPlaintext="true")
 results = []
 
 
@@ -89,26 +115,76 @@ def wait_for(condition, timeout, unless=lambda: False, step=0.2):
     return None
 
 
-Saved = namedtuple("Saved", "files counts shifts sources")
+Saved = namedtuple("Saved", "files counts shifts sources keys pending dead")
+NOTHING_SAVED = Saved([], Counter(), [], set(), [], 0, 0)
 
 
 def saved():
     """What the agent has saved so far, read in one transaction so every part is from the same moment.
 
     files: (connector, path, outcome) per ledger entry, oldest first. counts: events per
-    (connector, type). shifts: the stored shift versions. sources: (connector, file) with events.
+    (connector, type), a quarantined row in parts counted once. shifts: the stored shift versions.
+    sources: (connector, file) with events. keys: every event's. pending: waiting to be sent. dead:
+    dead-lettered.
     """
     if not outbox.exists():
-        return Saved([], Counter(), [], set())
+        return NOTHING_SAVED
     with closing(sqlite3.connect(f"{outbox.as_uri()}?mode=ro", uri=True, timeout=10, autocommit=True)) as db:
         db.execute("BEGIN")
         if db.execute("PRAGMA user_version").fetchone()[0] == 0:  # the agent is still creating its tables
-            return Saved([], Counter(), [], set())
+            return NOTHING_SAVED
         return Saved(
             db.execute("SELECT connector, path, outcome FROM files ORDER BY seq").fetchall(),
-            Counter({(c, t): n for c, t, n in db.execute("SELECT connector, type, count(*) FROM events GROUP BY 1, 2")}),
+            Counter({(c, t): n for c, t, n in db.execute("SELECT connector, type, count(*) FROM events WHERE type != "
+                                                         "'Quarantined' OR json_extract(payload, '$.Part') = 1 GROUP BY 1, 2")}),
             [json.loads(p) for (p,) in db.execute("SELECT payload FROM events WHERE type = 'Shift'")],
-            set(db.execute("SELECT DISTINCT connector, source FROM events WHERE connector != 'Scheduling'")))
+            set(db.execute("SELECT DISTINCT connector, source FROM events WHERE connector != 'Scheduling'")),
+            [k for (k,) in db.execute("SELECT key FROM events ORDER BY seq")],
+            *db.execute("SELECT count(*) FILTER (WHERE sent_at IS NULL AND dead_reason IS NULL), count(dead_reason) "
+                        "FROM events").fetchone())
+
+
+def kafka_tool(tool, *args):
+    """One of Kafka's own command-line tools, run inside the broker's container on its inside listener."""
+    return subprocess.run(["docker", "exec", KAFKA, f"/opt/kafka/bin/{tool}", "--bootstrap-server", "localhost:19093", *args],
+                          capture_output=True, text=True)
+
+
+def start_kafka():
+    """One broker with compose.yaml's image and heap, reachable from this machine on a free port; then the topic.
+
+    Its listeners use fixed ports below Linux's ephemeral range (32768 and up), so no connection made
+    inside the container can be given one as its own port; only the host side of the mapping is free-
+    chosen. With the listener on the free port itself, one start in nine stopped 2 s in (2026-11-28).
+    """
+    subprocess.run(["docker", "rm", "-f", KAFKA], capture_output=True)
+    settings = {"KAFKA_HEAP_OPTS": "-Xmx256m -Xms256m", "KAFKA_NODE_ID": "1", "KAFKA_PROCESS_ROLES": "broker,controller",
+                "KAFKA_LISTENERS": "CONTROLLER://:29093,HOST://:19092,INSIDE://:19093",
+                "KAFKA_ADVERTISED_LISTENERS": f"HOST://127.0.0.1:{kafka_port},INSIDE://localhost:19093",
+                "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP": "CONTROLLER:PLAINTEXT,HOST:PLAINTEXT,INSIDE:PLAINTEXT",
+                "KAFKA_CONTROLLER_QUORUM_VOTERS": "1@localhost:29093", "KAFKA_CONTROLLER_LISTENER_NAMES": "CONTROLLER",
+                "KAFKA_INTER_BROKER_LISTENER_NAME": "INSIDE", "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR": "1",
+                "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1", "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR": "1",
+                "KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR": "1", "KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR": "1",
+                "KAFKA_AUTO_CREATE_TOPICS_ENABLE": "false"}
+    subprocess.run(["docker", "run", "-d", "--name", KAFKA, "-p", f"127.0.0.1:{kafka_port}:19092",
+                    *(a for name, value in settings.items() for a in ("-e", f"{name}={value}")), kafka_image],
+                   check=True, capture_output=True)
+    if wait_for(lambda: kafka_tool("kafka-topics.sh", "--list").returncode == 0, 120) is None:
+        log = subprocess.run(["docker", "logs", KAFKA], capture_output=True, text=True)
+        lines = (log.stdout + log.stderr).splitlines()
+        sys.exit("Kafka did not start. Its errors, then the end of its log:\n"
+                 + "\n".join([l for l in lines if " ERROR " in l or "Exception" in l][:10] + ["..."] + lines[-5:]))
+    made = kafka_tool("kafka-topics.sh", "--create", "--topic", "store-events", "--partitions", "3", "--replication-factor", "1")
+    if made.returncode:
+        sys.exit(f"could not make the topic:\n{made.stdout}{made.stderr}")
+
+
+def topic():
+    """Every message in the topic, oldest first, as (message key, envelope)."""
+    r = kafka_tool("kafka-console-consumer.sh", "--topic", "store-events", "--from-beginning", "--timeout-ms", "10000",
+                   "--formatter-property", "print.key=true")
+    return [(key, json.loads(value)) for key, value in (line.split("\t", 1) for line in r.stdout.splitlines() if "\t" in line)]
 
 
 def ledger(s, name):
@@ -232,6 +308,7 @@ def all_read(s):
 
 agent = api = quiet = crashed = None
 try:
+    start_kafka()
     # --- Run 1: killed hard part-way through the day, then started again ------------------------
     api = Api("api-run1")
     agent = Agent("1")
@@ -242,6 +319,8 @@ try:
     after_kill = saved()
     agent = Agent("1b")
     read_in = wait_for(lambda: all_read(saved()), 120, unless=agent.exited)
+    alive(agent)
+    sent_in = wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)
     alive(agent)
     code = agent.stop()
     lines1 = killed_lines + agent.lines  # after it stopped: shutdown messages count too
@@ -259,8 +338,8 @@ try:
           killed_code == -signal.SIGKILL and not after_kill.sources - done,
           f"SIGKILL once {len(done)} of {files_total} files were saved; "
           f"{len(after_kill.sources - done)} files had events but no ledger entry")
-    check("run 1b: the restarted agent read everything", read_in is not None,
-          f"{files_total} files and every shift in {read_in} s")
+    check("run 1b: the restarted agent read everything and sent it", read_in is not None and sent_in is not None,
+          f"{files_total} files and every shift in {read_in} s; nothing waiting {sent_in} s later")
     after1 = saved()
     for name, (_, event_type) in FEEDS.items():
         files, rows = expected[name]
@@ -319,6 +398,8 @@ try:
     api = Api("api-run2-after")  # a fresh process: every token it issued before is forgotten
     caught_up = wait_for(lambda: not shifts_missing(saved()), 60, unless=agent.exited)
     alive(agent)
+    drained = wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)
+    alive(agent)
     code = agent.stop()
     lines2 = list(agent.lines)
     errors, failed = errors_and_failed_polls(lines2)
@@ -347,6 +428,26 @@ try:
           f"401 x{served2['401']}")
     check("run 2: stops cleanly on SIGTERM, like docker stop", code == 0, f"exit code {code}")
 
+    # --- What reached Kafka, read back from the topic --------------------------------------------
+    messages = topic()
+    sent = {envelope["Key"]: envelope for _, envelope in messages}  # a repeat is the same event sent again
+    check("every event reached Kafka, keyed by its store; none waiting, none dead",
+          drained is not None and sorted(sent) == sorted(after2.keys) and after2.pending == 0 and after2.dead == 0
+          and all(key == "STORE-001" for key, _ in messages),
+          f"{len(messages):,} messages for {len(after2.keys):,} events, {len(messages) - len(sent)} of them sent twice "
+          f"(at least once: the kill can land between Kafka's acknowledgement and the mark)")
+    from_bad_quote = Counter(e["Type"] for e in sent.values() if e["Source"] == BAD_QUOTE)
+    check("an unclosed quote cost its own row, not the rows after it",
+          from_bad_quote == Counter(PosLine=5, Quarantined=1), f"{dict(from_bad_quote)} from {BAD_QUOTE}")
+    parts = sorted((e["Data"] for e in sent.values() if e["Source"] == LONG_LINE and e["Type"] == "Quarantined"),
+                   key=lambda data: data["Part"])
+    joined = "".join(part["Content"] for part in parts)
+    check(f"a line of {len(long_line):,} characters reached Kafka whole, in parts",
+          len(parts) > 1 and [p["Part"] for p in parts] == list(range(1, len(parts) + 1))
+          and all(p["Parts"] == len(parts) for p in parts) and joined == long_line
+          and hashlib.sha256(joined.encode()).hexdigest() == parts[0]["ContentSha256"],
+          f"{len(parts)} parts, {len(joined):,} characters joined, SHA-256 checked")
+
     logs = lines1 + lines2
     check("logs never contain a staff ID or the secret",
           not any("EMP-" in l or secret in l for l in logs), f"{len(logs)} log lines")
@@ -361,12 +462,13 @@ except AgentDied as died:
     for line in crashed.lines[-15:]:
         print(f"      | {line}")
 finally:
-    # Never leave a process behind, even when a step above fails.
+    # Never leave a process or a container behind, even when a step above fails.
     for proc in (agent and agent.proc, api and api.proc):
         if proc and proc.poll() is None:
             proc.kill()
     if quiet:
         quiet.close()
+    subprocess.run(["docker", "rm", "-f", KAFKA], capture_output=True)
     shutil.rmtree(work, ignore_errors=True)
 
 print(f"{sum(results)}/{len(results)} checks passed" + ("; stopped at the crash, the later checks were not run" if crashed else ""))

@@ -138,7 +138,7 @@ public sealed class FileDropConnectorTests : IDisposable
 
         var reread = _store.Stored[1];
         Assert.Equal(2, reread.ResolvedCutOffRow);
-        Assert.Equal(2, reread.Records.Count); // row 1 again (its key makes that harmless) and row 2
+        Assert.Equal(2, Assert.Single(reread.Records).SourceRow); // the finished row; row 1 was stored before
         Assert.Empty(reread.Quarantined);
         Assert.Contains("row 2 no longer cut off", entry.Detail, StringComparison.Ordinal);
     }
@@ -185,7 +185,7 @@ public sealed class FileDropConnectorTests : IDisposable
     private const string BadRow = "00132700009,4087,TOMATOES,two,2026-11-23 08:00:00,3.27,,United Kingdom";
 
     [Fact]
-    public void A_grown_file_stores_its_new_rows_and_its_last_row_again_not_the_rest()
+    public void A_grown_file_stores_only_its_new_rows()
     {
         var path = Drop("pos_0730.csv", Csv(Row1, BadRow, Row2));
         PollTwice();
@@ -194,10 +194,9 @@ public sealed class FileDropConnectorTests : IDisposable
         var entry = Assert.Single(PollTwice());
 
         var grown = _store.Stored[1];
-        Assert.Equal(new[] { 3, 4 }, grown.Records.Select(r => r.SourceRow)); // row 3 again, and the new row 4
+        Assert.Equal(new[] { 4 }, grown.Records.Select(r => r.SourceRow));
         Assert.Empty(grown.Quarantined); // the bad row 2 is not reported a second time
-        Assert.Equal(_store.Stored[0].Records[^1].IdempotencyKey, grown.Records[0].IdempotencyKey); // same key: harmless
-        Assert.Equal("2 lines, 0 quarantined, 2 stored earlier", entry.Detail);
+        Assert.Equal("1 lines, 0 quarantined, 3 stored earlier", entry.Detail);
     }
 
     [Fact]
@@ -213,9 +212,10 @@ public sealed class FileDropConnectorTests : IDisposable
     }
 
     [Fact]
-    public void The_last_row_is_read_again_because_bytes_appended_after_it_can_finish_it()
+    public void A_quoted_field_never_runs_onto_the_next_line_even_when_the_file_grows()
     {
-        // A quoted description spanning two lines; the till paused after the first one.
+        // A description quoted across two lines, the till pausing after the first: each line is its
+        // own bad row, and neither half is mistaken for a sale.
         var path = Drop("pos_0730.csv", $"{Header}\n{Row1}\n00132700002,5012,\"MILK\n");
         PollTwice();
         var open = Assert.Single(_store.Stored[0].Quarantined);
@@ -224,7 +224,9 @@ public sealed class FileDropConnectorTests : IDisposable
         File.AppendAllText(path, "SEMI-SKIMMED\",1,2026-11-23 07:05:00,1.45,12345,United Kingdom\n");
         PollTwice();
 
-        Assert.Equal("MILK\nSEMI-SKIMMED", Assert.Single(_store.Stored[1].Records).Description);
+        var grown = _store.Stored[1];
+        Assert.Empty(grown.Records);
+        Assert.Equal((3, "row has 6 fields; the header has 8"), (Assert.Single(grown.Quarantined).Row, grown.Quarantined[0].Reason));
     }
 
     [Fact]
@@ -237,7 +239,7 @@ public sealed class FileDropConnectorTests : IDisposable
         File.AppendAllText(path, Row3 + "\n");
         PollTwice();
 
-        Assert.Equal(new[] { 2, 3 }, _store.Stored[1].Records.Select(r => r.SourceRow));
+        Assert.Equal(new[] { 3 }, _store.Stored[1].Records.Select(r => r.SourceRow));
     }
 
     /// <summary>
@@ -245,7 +247,7 @@ public sealed class FileDropConnectorTests : IDisposable
     /// the whole file each time would store 1 + 2 + … + n readings: the square of the passes.
     /// </summary>
     [Fact]
-    public void A_sensor_log_that_grows_all_day_stores_each_reading_at_most_twice()
+    public void A_sensor_log_that_grows_all_day_stores_each_reading_once()
     {
         const int passes = 60;
         var store = new FakeFileStore<SensorReading>();
@@ -265,7 +267,7 @@ public sealed class FileDropConnectorTests : IDisposable
 
         var stored = store.Stored.SelectMany(s => s.Records).ToList();
         Assert.Equal(passes, stored.Select(r => r.IdempotencyKey).Distinct().Count()); // every reading arrived
-        Assert.Equal(2 * passes - 1, stored.Count); // each new reading, and the one before it again
+        Assert.Equal(passes, stored.Count); // and none twice
         _output.WriteLine($"{passes} passes: {stored.Count} readings stored; whole-file reads would store {passes * (passes + 1) / 2}");
     }
 

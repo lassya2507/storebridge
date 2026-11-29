@@ -1,7 +1,7 @@
 # 009 — A file that grows: store only its new rows
 
 - **Date:** 2026-11-27
-- **Status:** accepted
+- **Status:** accepted; row *R* is no longer stored again (012): a row is one line, so appending cannot change it
 
 ## Context
 

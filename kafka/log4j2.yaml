@@ -1,0 +1,17 @@
+# Kafka's logs, to standard output only: `docker compose logs kafka` shows them and Docker rotates
+# them. The image's default also writes hourly log files that are never deleted, and on this
+# read-only container they would sit in memory (ADR 011).
+Configuration:
+  Appenders:
+    Console:
+      name: STDOUT
+      PatternLayout:
+        pattern: "[%d] %p %m (%c)%n"
+  Loggers:
+    Root:
+      level: INFO
+      AppenderRef:
+        - ref: STDOUT
+    Logger:
+      - name: kafka.request.logger
+        level: WARN

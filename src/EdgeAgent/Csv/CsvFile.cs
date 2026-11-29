@@ -43,12 +43,19 @@ public sealed record CsvParseResult<T>(
 public delegate string? RowMapper<T>(string[] fields, int row, out T? record);
 
 /// <summary>
-/// The CSV handling every file-drop parser shares: strict UTF-8, one header row, rows of the right
-/// width, and bad rows quarantined with a reason. Each parser supplies only the part that knows its
-/// columns.
+/// The CSV handling every file-drop parser shares: strict UTF-8, one header row, one row per line,
+/// rows of the right width, and bad rows quarantined with a reason. Each parser supplies only the
+/// part that knows its columns.
 /// </summary>
 public static class CsvFile
 {
+    /// <summary>
+    /// The longest line read as a row: 82 times the longest line in the real UCI export (122 bytes
+    /// over 1,067,371 rows). A longer line is quarantined whole and unread, so every record stays far
+    /// below the size of one message (ADR 012).
+    /// </summary>
+    public const int MaxLineChars = 10_000;
+
     // Throws on an invalid byte instead of silently turning it into a replacement character.
     private static readonly UTF8Encoding StrictUtf8 = new(false, throwOnInvalidBytes: true);
 
@@ -65,15 +72,10 @@ public static class CsvFile
 
         try
         {
-            // Python equivalent: csv.reader. `using` closes it at the end of the block, like `with`.
-            using var parser = new TextFieldParser(csv, StrictUtf8, detectEncoding: false, leaveOpen: true)
-            {
-                TextFieldType = FieldType.Delimited,
-                Delimiters = [","],
-                HasFieldsEnclosedInQuotes = true,
-                TrimWhiteSpace = false,
-            };
-            return ReadAll(parser, storeId, sourceFile, bindHeader);
+            // Python equivalent: open(path, encoding="utf-8", errors="strict"). `using` closes it at the
+            // end of the block, like `with`.
+            using var reader = new StreamReader(csv, StrictUtf8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+            return ReadAll(reader, storeId, sourceFile, bindHeader);
         }
         catch (DecoderFallbackException)
         {
@@ -81,22 +83,35 @@ public static class CsvFile
         }
     }
 
+    /// <remarks>
+    /// One line at a time, so a quoted field cannot run on past its line: one stray quote then costs
+    /// one row. Read as one stream, a quote opened in row 10 of 1,000 took every row after it into a
+    /// single quarantined "row". No line of the real UCI export has a line break inside a field.
+    /// </remarks>
     private static CsvParseResult<T> ReadAll<T>(
-        TextFieldParser parser, string storeId, string sourceFile,
+        StreamReader reader, string storeId, string sourceFile,
         Func<IReadOnlyDictionary<string, int>, string[], (RowMapper<T>? Mapper, string? Problem)> bindHeader)
     {
-        string[]? header;
-        try
+        string[]? header = null;
+        while (header is null)
         {
-            header = parser.ReadFields();
-        }
-        catch (MalformedLineException)
-        {
-            return Rejected<T>("the header row is malformed");
-        }
-        if (header is null)
-        {
-            return Rejected<T>("the file is empty");
+            var line = reader.ReadLine();
+            if (line is null)
+            {
+                return Rejected<T>("the file is empty");
+            }
+            if (line.Length > MaxLineChars)
+            {
+                return Rejected<T>($"the header row is over {MaxLineChars:N0} characters");
+            }
+            try
+            {
+                header = Fields(line); // null for a blank line, which is skipped
+            }
+            catch (MalformedLineException)
+            {
+                return Rejected<T>("the header row is malformed");
+            }
         }
 
         // A file saved by Excel starts with a byte-order mark; it is not part of the column name.
@@ -121,28 +136,35 @@ public static class CsvFile
         var quarantined = new List<QuarantinedRow>();
         var row = 0;
 
-        while (!parser.EndOfData)
+        // Each quarantined row keeps its line exactly as the source wrote it.
+        for (var line = reader.ReadLine(); line is not null; line = reader.ReadLine())
         {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue; // a blank line is not a row
+            }
             row++;
-            string[]? fields;
+            if (line.Length > MaxLineChars)
+            {
+                quarantined.Add(Quarantine(storeId, sourceFile, row, line, $"line over {MaxLineChars:N0} characters; not read as a row"));
+                continue;
+            }
+
+            string[] fields;
             try
             {
-                fields = parser.ReadFields();
+                fields = Fields(line) ?? [];
             }
             catch (MalformedLineException)
             {
-                // Typically a quote that never closes: a file cut off mid-field.
-                quarantined.Add(Quarantine(storeId, sourceFile, row, parser.ErrorLine, "malformed quoting"));
+                // A quote that never closes on its line, or text after a closing quote.
+                quarantined.Add(Quarantine(storeId, sourceFile, row, line, "malformed quoting"));
                 continue;
-            }
-            if (fields is null)
-            {
-                break;
             }
 
             if (fields.Length != header.Length)
             {
-                quarantined.Add(Quarantine(storeId, sourceFile, row, ToCsv(fields),
+                quarantined.Add(Quarantine(storeId, sourceFile, row, line,
                     $"row has {fields.Length} fields; the header has {header.Length}"));
                 continue;
             }
@@ -150,7 +172,7 @@ public static class CsvFile
             var reason = mapper(fields, row, out var record);
             if (record is null)
             {
-                quarantined.Add(Quarantine(storeId, sourceFile, row, ToCsv(fields), reason ?? "row rejected"));
+                quarantined.Add(Quarantine(storeId, sourceFile, row, line, reason ?? "row rejected"));
             }
             else
             {
@@ -159,6 +181,21 @@ public static class CsvFile
         }
 
         return new CsvParseResult<T>(records, quarantined, RejectedReason: null);
+    }
+
+    /// <summary>One line's fields; null for a blank line. Throws <see cref="MalformedLineException"/> on bad quoting.</summary>
+    private static string[]? Fields(string line)
+    {
+        // Python equivalent: next(csv.reader([line])). A parser per line costs 4–8 ms for a 600-line
+        // export, about twice one parser for the file (measured 2026-11-28, ADR 012).
+        using var parser = new TextFieldParser(new StringReader(line))
+        {
+            TextFieldType = FieldType.Delimited,
+            Delimiters = [","],
+            HasFieldsEnclosedInQuotes = true,
+            TrimWhiteSpace = false,
+        };
+        return parser.ReadFields();
     }
 
     /// <summary>A quarantined row with its key. Public so the connector keys its own entries the same way.</summary>
@@ -187,11 +224,6 @@ public static class CsvFile
     /// <summary>A number written without trailing zeros, so 3.27 and 3.270 key the same.</summary>
     public static string Canonical(decimal value) =>
         value.ToString("0.############################", CultureInfo.InvariantCulture);
-
-    /// <summary>Re-encodes parsed fields as one CSV row, quoting where needed.</summary>
-    private static string ToCsv(string[] fields) =>
-        string.Join(',', fields.Select(v =>
-            v.IndexOfAny([',', '"', '\r', '\n']) >= 0 ? $"\"{v.Replace("\"", "\"\"", StringComparison.Ordinal)}\"" : v));
 
     private static CsvParseResult<T> Rejected<T>(string reason) => new([], [], reason);
 }

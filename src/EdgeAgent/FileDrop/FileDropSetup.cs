@@ -2,6 +2,7 @@ using System.ComponentModel.DataAnnotations;
 using EdgeAgent.Csv;
 using EdgeAgent.Pos;
 using EdgeAgent.Scheduling;
+using EdgeAgent.Sending;
 using EdgeAgent.Sensors;
 using EdgeAgent.Storage;
 using Microsoft.Extensions.Options;
@@ -56,7 +57,7 @@ public sealed class CoolerDropOptions : FileDropOptions
     public SensorColumnMap Columns { get; set; } = new();
 }
 
-/// <summary>Registers the agent's settings, its outbox, and every enabled feed.</summary>
+/// <summary>Registers the agent's settings, its outbox, every enabled feed, and the sender if Kafka is enabled.</summary>
 public static class FileDropSetup
 {
     /// <summary>
@@ -74,8 +75,8 @@ public static class FileDropSetup
                 "StoreTimeZone is not a time zone this machine knows; use an IANA name such as Europe/London")
             .ValidateOnStart();
 
-        // One outbox for the whole agent, opened when the first connector is built and closed by the
-        // host on shutdown: every connector's events and progress, in outbox.db.
+        // One outbox for the whole agent, opened when the first connector or the sender is built and
+        // closed by the host on shutdown: every connector's events and progress, in outbox.db.
         services.AddSingleton(sp => new Outbox(Agent(sp).StateFolder, Agent(sp).StoreId,
             sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILoggerFactory>().CreateLogger("EdgeAgent.Outbox")));
 
@@ -87,6 +88,7 @@ public static class FileDropSetup
         AddFileDrop<CoolerDropOptions, SensorReading>(services, configuration, CoolerDropOptions.SectionName, "Cooler",
             (o, agent) => (csv, file) => SensorCsvParser.Parse(csv, o.Columns, agent.StoreId, file));
         SchedulingSetup.AddSchedulingApi(services, configuration);
+        KafkaSetup.AddKafka(services, configuration);
         return services;
     }
 

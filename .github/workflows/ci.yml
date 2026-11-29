@@ -72,6 +72,7 @@ jobs:
       - name: Generate a simulated store-day
         run: python -m sim.run --seed 1 --date 2026-11-23 --stores 1
       # The built agent, its shipped settings, the faulty API over real HTTP, a SIGKILL mid-read, a
-      # restart and a hung link. It found two bugs that every unit test passed (PROGRESS.md, Nov 27).
+      # restart and a hung link, sending to a Kafka broker in Docker (the image compose.yaml pins).
+      # It found two bugs that every unit test passed (PROGRESS.md, Nov 27).
       - name: Real run (fails on any wrong number)
         run: python3 -I tools/run_agent.py "$PWD"

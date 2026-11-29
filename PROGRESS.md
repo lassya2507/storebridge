@@ -2,12 +2,81 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** **item 4b** (ADR 011, decisions 4–5): Kafka (`apache/kafka:4.4.0`, KRaft) in
-Compose, its memory measured against Docker's ~4 GB; the sender reads unsent events in `seq` order
-into the idempotent producer (`acks=all`, store ID as the message key) and marks them sent only
-after Kafka's acknowledgement (schema version 2 adds the sending columns, with a migration), with a
-dead-letter for events Kafka refuses for good. Then 4c: the real run takes Kafka away and kills the
-agent mid-send: every event arrives, one per key. Then items 5 → 7, and the demo in `docs/demo-plan.md`.
+**Next step:** **item 4c** (ADR 011, decision 6): the real run takes Kafka away (paused, as a quiet
+link; stopped, as a refused one) and kills the agent with `SIGKILL` mid-send. It passes only if
+every event arrives and a consumer keeping one per key ends with exactly the outbox's events. Check
+there that a stop with Kafka gone still ends within Docker's 10 s. Then items 5 → 7, and the demo
+in `docs/demo-plan.md`.
+
+---
+
+## Sat Nov 28, 2026 (day) — item 4b: the outbox is sent to Kafka; one bad quote costs one row
+
+### Built
+
+- `OutboxSender` (`src/EdgeAgent/Sending/`): runs beside the Worker. The oldest unsent events, 500 at
+  a time, each one JSON envelope (`Version`, `Key`, `StoreId`, `Type`, `Connector`, `Source`,
+  `StoredAt`, `Data`), through Confluent.Kafka 2.16.0's idempotent producer (`acks=all`), keyed by the
+  store, marked sent only once acknowledged. Only the agent's own checks dead-letter (over
+  1,000,000 bytes, payload not JSON); Kafka's errors are retried after doubling, jittered pauses; a
+  dead letter gets a notice without its content; a fatal producer error builds a new producer.
+  `EdgeAgent:Kafka`, off unless set; plain Kafka only with `AllowPlaintext`.
+- Outbox schema version 2, by migration: `sent_at`, `dead_reason`, an index on unsent rows;
+  `Unsent`, `Pending`, `RecordBatch`. An outbox from 4a is upgraded with its events kept.
+- ADR 012: one row per line; a line over 10,000 characters quarantined unread; quarantined content
+  never cut, stored in parts of 100,000 characters with a SHA-256 of the whole; the scheduling
+  feed's 2,000-character cut removed; a grown file no longer stores its last row again (009).
+- Kafka in Compose: `apache/kafka:4.4.0` by digest, heap 256 MiB, limit 768 MiB, read-only (settings
+  folder in memory, logs to standard output via `kafka/log4j2.yaml`, no GC log file), no ports,
+  auto-create off; `kafka-init` makes `store-events`.
+- Dockerfile: published for its own platform only. Stale comments fixed (Dockerfile, compose,
+  `Worker.cs`, `Outbox.cs`).
+- `run_agent.py`: its own Kafka container; two till files nobody designed for (an unclosed quote
+  mid-file, a 3,000,000-character line); 22 checks. `docker_check.py`: every event in the topic
+  once, Kafka locked down, restart sends nothing again; 20 checks. `mutate.py`: `sender` and
+  `kafka-setup` targets. ADRs 011 and 012; 005, 009, 010 marked; learning notes; CLAUDE.md.
+
+### Numbers measured (and how)
+
+- Kafka's memory before Compose (the broker alone, a second container sending 362-byte messages,
+  `docker stats` and `memory.peak`): default 1 GiB heap 509.6 MiB after ten store-days (peak 562);
+  256 MiB heap under a 768 MiB limit 417.1 MiB (peak 471), no out-of-memory kill. Table in ADR 011.
+- In Compose after the day (two runs): Kafka 378–523 MiB (peak 394–550), agent 83–155 MiB.
+- The image: 413.7 MB before Kafka, 567.2 MB with it (native libraries for 32 platforms), 366.3 MB
+  for its own platform (`docker image inspect`, arm64).
+- Probe of the parser (`dotnet fsi`, 1,000 rows, a quote never closed in row 10): 9 stored, rows
+  10–1,000 in one quarantined row of 68,379 characters. Real UCI export (Python `csv`): 1,067,371
+  rows, 0 line breaks in a field, 15,490 fields with a comma, longest line 122 bytes. A parser per
+  line: 1,228 ms warm for 200,000 lines, against 572 ms for one parser per file.
+- Tests: .NET 173 → 194 (+21), Python 62; no vulnerable packages. 13:33 EST.
+- `python3 -I tools/mutate.py "$PWD" csv connector outbox sender kafka-setup scheduling options`
+  (13:22–13:28, B1 again at 13:29): 85 bugs, 85 caught, 29 new.
+- `python3 -I tools/run_agent.py "$PWD"`: 22/22 at 13:14, 13:17 and 13:19. 12,151 events in Kafka,
+  0 sent twice; the unclosed quote cost 1 row of 6; the long line arrived whole in 31 parts.
+- `python3 -I tools/docker_check.py "$PWD"` (13:30–13:33): 20/20, 12,111 events in the topic once.
+
+### Learned
+
+- Kafka never splits a message: one over the limit is refused. Splitting is the application's job.
+- librdkafka gives a message too big for its limit and a batch the broker refused the same error
+  code, so an error from Kafka cannot condemn one event.
+- A package with native code carries every platform's copy; publishing for one platform dropped
+  201 MB.
+- Kafka's default logging writes hourly files it never deletes; in a read-only container they would
+  live in memory.
+- Alpine's `test -w` reads the permission bits and ignores a read-only mount. A real write tells.
+
+### Broke, and how it was fixed
+
+- One unclosed quote swallowed the rest of the file (since item 3a; the tests only ever put it in
+  the last row). Fixed by ADR 012, with a test for a bad quote mid-file.
+- Kafka read-only: the start script stopped ("file not writable") because a tmpfs belongs to root;
+  mounted as Kafka's user. `docker_check.py`'s read-only check failed on a read-only image (Alpine's
+  `test -w`); it now tries a real write.
+- `run_agent.py`'s first attempt: its broker stopped 2 s after starting, cause not captured; eight
+  starts in a row did not repeat it. A negative result: the broker now listens on fixed ports below
+  Linux's ephemeral range, and a failure prints the broker's errors.
+- Mutation B1's pattern no longer matched the new indent and did not build; fixed, then caught.
 
 ---
 

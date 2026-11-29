@@ -71,13 +71,14 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
     [Fact]
     public void Quarantines_a_bad_row_and_keeps_the_rest()
     {
-        var result = Parse(Csv(Row1, "00132700009,4087,TOMATOES,two,2026-11-23 08:00:00,3.27,,United Kingdom", Row2));
+        const string badLine = "00132700009,4087,\"TOMATOES\",two,2026-11-23 08:00:00,3.27,,United Kingdom";
+        var result = Parse(Csv(Row1, badLine, Row2));
 
         AssertNothingLost(result, 3);
         var bad = Assert.Single(result.Quarantined);
         Assert.Equal(2, bad.Row);
         Assert.Contains("'Quantity' value 'two' is not a whole number", bad.Reason, StringComparison.Ordinal);
-        Assert.Contains(",two,", bad.Content, StringComparison.Ordinal); // kept exactly as the till wrote it
+        Assert.Equal(badLine, bad.Content); // exactly as the till wrote it, quotes and all
         Assert.Equal(2, result.Records.Count);
     }
 
@@ -99,6 +100,47 @@ public sealed class PosCsvParserTests(ITestOutputHelper output)
         AssertNothingLost(result, 2);
         Assert.Single(result.Records);
         Assert.Equal("malformed quoting", Assert.Single(result.Quarantined).Reason);
+    }
+
+    /// <summary>
+    /// Read as one stream, a quote opened in row 10 of 1,000 took rows 10–1,000 into one quarantined
+    /// "row" (measured 2026-11-28, ADR 012). One line is one row, so it costs only its own.
+    /// </summary>
+    [Fact]
+    public void A_quote_that_never_closes_costs_its_own_row_not_the_rows_after_it()
+    {
+        const string unclosed = "00132700003,5012,\"MILK SEMI-SKIMMED,1,2026-11-23 07:06:00,1.45,,United Kingdom";
+        var result = Parse(Csv(Row1, unclosed, Row2, "00132700004,6020,BREAD,1,2026-11-23 07:09:00,1.10,,United Kingdom"));
+
+        AssertNothingLost(result, 4);
+        Assert.Equal([1, 3, 4], result.Records.Select(r => r.SourceRow));
+        var bad = Assert.Single(result.Quarantined);
+        Assert.Equal((2, "malformed quoting", unclosed), (bad.Row, bad.Reason, bad.Content));
+    }
+
+    [Fact]
+    public void A_line_over_the_limit_is_quarantined_whole_and_not_read_as_a_row()
+    {
+        var huge = "00132700003,4087," + new string('X', CsvFile.MaxLineChars) + ",1,2026-11-23 08:00:00,3.27,,United Kingdom";
+        var result = Parse(Csv(Row1, huge, Row2));
+
+        AssertNothingLost(result, 3);
+        var bad = Assert.Single(result.Quarantined);
+        Assert.Equal((2, huge), (bad.Row, bad.Content)); // nothing cut: the outbox sends big content in parts
+        Assert.Equal("line over 10,000 characters; not read as a row", bad.Reason);
+    }
+
+    [Fact]
+    public void A_line_exactly_at_the_limit_is_still_a_row()
+    {
+        const string start = "00132700003,4087,", end = ",1,2026-11-23 08:00:00,3.27,,United Kingdom";
+        var line = start + new string('X', CsvFile.MaxLineChars - start.Length - end.Length) + end;
+
+        var result = Parse(Csv(line));
+
+        Assert.Equal(CsvFile.MaxLineChars, line.Length);
+        Assert.Empty(result.Quarantined);
+        Assert.Single(result.Records);
     }
 
     [Fact]

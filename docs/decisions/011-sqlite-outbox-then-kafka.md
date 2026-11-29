@@ -1,7 +1,8 @@
 # 011 — A SQLite outbox on the edge agent, sent to Kafka
 
 - **Date:** 2026-11-27
-- **Status:** accepted; 4a (decisions 1–3) built 2026-11-27, 4b and 4c to come
+- **Status:** accepted; 4a (decisions 1–3) built 2026-11-27, 4b (decisions 4–5) 2026-11-28, 4c to
+  come; what a quarantined row's content may be, 012
 
 ## Context
 
@@ -34,16 +35,27 @@ development Mac has about 4 GB of memory for everything, Kafka included.
 3. **One transaction per read.** A file's records, its quarantined rows and its ledger entry are
    committed together, and so are an API page and the sync state. Either all of it is stored or
    none of it is. That moves the file ledgers and the scheduling state into the same database.
-4. **Sending:** a sender loop reads unsent events in order and produces them to Kafka with the
-   idempotent producer (`acks=all`, `enable.idempotence=true`). It marks an event sent only after
-   Kafka acknowledges it. The message key is the store ID, so one store's events stay in order on
-   one partition. A crash between Kafka's acknowledgement and the mark sends that event again; the
-   cloud consumer drops repeats by idempotency key (item 5). An event Kafka refuses for good (too
-   large, say) is marked dead with its reason, counted and alerted on: the dead-letter queue. It
-   never blocks the events behind it.
+4. **Sending:** a sender runs beside the Worker, so a slow or absent Kafka never holds up reading.
+   It takes the oldest unsent events, 500 at a time, and sends each as one JSON message, the outbox
+   row in an envelope (`Version`, `Key`, `StoreId`, `Type`, `Connector`, `Source`, `StoredAt`,
+   `Data`), through the idempotent producer (`acks=all`, `enable.idempotence=true`). It marks an
+   event sent only once Kafka has acknowledged it. The message key is the store ID, so one store's
+   events stay in order on one partition. A crash between the acknowledgement and the mark sends
+   that event again; the cloud consumer drops repeats by key (item 5).
+   **Dead letters:** only the agent's own checks condemn an event: a message over 1,000,000 bytes,
+   or a stored payload that is not JSON. An error from Kafka can be about the whole batch, so it
+   never dead-letters one event: nothing is marked, and the batch is tried again after a pause that
+   doubles up to a minute, at random between half and all of it, so stores that lose the cloud
+   together do not all retry in the same second. A dead letter stays in the outbox with its
+   reason, and a notice (its key, type, size and reason, never its content) is sent in its place,
+   so the cloud can count it and alert. It never blocks the events behind it.
 5. **Kafka locally:** one `apache/kafka:4.4.0` broker in Compose (KRaft mode, so no ZooKeeper),
-   pinned by digest, heap capped to fit the memory budget [fill in once measured]. Azure Event
-   Hubs' Kafka endpoint (Should tier) uses the same client code.
+   pinned by digest (amd64 and arm64; the `latest` tag still pointed at 4.3.1). Heap 256 MiB and a
+   768 MiB memory limit, from measurements (below). Locked down like the agent: non-root, read-only
+   image (its settings folder in memory, its logs to standard output only), no capabilities, no
+   ports. Topic auto-creation is off; `kafka-init` makes `store-events` (3 partitions) and exits,
+   because the agent may only send. Azure Event Hubs' Kafka endpoint (Should tier) uses the same
+   client code; Microsoft documents that it takes the idempotent producer.
 6. **Proof:** the real run kills the agent with `SIGKILL` mid-send and takes Kafka away, as a Wi-Fi
    drop would. It passes only if every event reaches Kafka and the consumer keeps exactly one per key.
 
@@ -71,6 +83,13 @@ development Mac has about 4 GB of memory for everything, Kafka included.
 - **Exactly-once end to end with Kafka transactions:** that covers Kafka-to-Kafka. From a local
   database it would still need an idempotent consumer, so at-least-once with keys gives the same
   result more simply.
+- **Dead-letter whatever Kafka refuses:** librdkafka reports an event over its limit and a batch
+  the broker refused with the same code (10, `MSG_SIZE_TOO_LARGE`), so good events in a refused
+  batch would be condemned. The agent measures each message itself before sending it.
+- **A dead-letter topic in Kafka:** Kafka has just refused the event, and a too-large one would be
+  refused there too.
+- **Kafka's default heap (1 GiB):** measured, its memory grows towards it; a quarter of Docker's
+  memory on the development Mac, for one store's events.
 
 ## Why (the short version)
 
@@ -109,6 +128,36 @@ and replayed. Duplicates stop at the edge. The dashboard's "outbox depth" is one
   the volume is `ext4 (Fixed)`, and the agent pointed at `/tmp` (tmpfs) stops with exit code 134 in
   0.6 s (that check needed ADR 007's decision 4). The real run: 19/19, `apfs (Fixed)`.
 
+**Measured** (2026-11-28, 4b):
+
+- Kafka's memory, before it went into Compose: the broker alone in its container, a second container
+  sending 362-byte messages (the outbox's average) with `acks=all` and idempotence on; `docker stats`
+  and the container's own `memory.peak` (which counts file cache too).
+
+  | Heap | Limit | Idle | 1 store-day (12,112) | 10 store-days | Peak |
+  | --- | --- | --- | --- | --- | --- |
+  | 1 GiB (default) | none | 332.6 MiB | 410.2 MiB | 509.6 MiB | 562 MiB |
+  | 256 MiB | none | 352.2 MiB | 402.9 MiB | 435.7 MiB | 491 MiB |
+  | 256 MiB | 768 MiB | 309.9 MiB | 401.2 MiB | 417.1 MiB | 471 MiB, no out-of-memory kill |
+
+  Throughput varied between identical runs (62,000 and 137,000 messages a second), so none is quoted.
+- The image: 413.7 MB before Kafka; 567.2 MB with it, because SQLite's and Kafka's packages bring
+  native libraries for 32 platforms; 366.3 MB published for its own platform only (arm64).
+- `python3 -I tools/run_agent.py "$PWD"`: **22/22** at 13:14, 13:17 and 13:19 EST. Every one of
+  12,151 events reached Kafka, 0 sent twice (the kill landed between batches), none dead. A first
+  attempt at 13:10 failed before the agent started: its broker stopped 2 s after starting, and the
+  cause was not captured. Eight starts in a row did not repeat it. The run's broker listened on a
+  port in Linux's ephemeral range, which a connection made inside the container can be given as its
+  own; it now listens on fixed ports below that range, and a failure shows the broker's errors.
+- `python3 -I tools/docker_check.py "$PWD"`: **20/20** (13:30–13:33 EST, arm64). All 12,111 events
+  in the topic once each, 73 s after start; a restart sent nothing again; Kafka non-root, read-only,
+  no capabilities, capped at 768 MiB. Kafka after the day, over two runs: 378–523 MiB, peak 394–550
+  MiB. The first run's read-only check failed: Alpine's `test -w` answers from the permission bits,
+  not the read-only mount. It now tries a real write, which says "writable" on the same image
+  without the lockdown.
+- `python3 -I tools/mutate.py "$PWD" csv connector outbox sender kafka-setup scheduling options`:
+  85 injected bugs, 85 caught; 29 new (K5–K8, B16–B24, S1–S9, Q1–Q6, H13), G2 turned round by 012.
+
 **Harder:** a native library (SQLite) in the image, and schema changes need a version number
 (`PRAGMA user_version`) and a migration. The agent's image has no SQLite tools, so the container
 check reads the outbox through a throwaway Python container. SQLite takes one writer at a time, so
@@ -120,6 +169,12 @@ time), so it grows until retention prunes it. After the real run (one simulated
 store-day and run 2's changes: 12,112 events, 32 ledger entries), `outbox.db` was 7.8 MB
 (`ls -l data/agent-state/outbox.db`, 2026-11-28). How long sent events and ledger entries are
 kept: [fill in].
+
+The local broker keeps one copy, so `acks=all` there means one broker has the message, not that it
+would survive that broker's disk; Event Hubs keeps copies. A batch tried again after a partial
+failure can put an event behind later ones, so the cloud must order by each event's own time, not
+by arrival. The image is built for one platform at a time. Kafka's image logs a CDS (class data
+sharing) error at start, as the stock image does; the JVM carries on without it.
 
 **At 500 stores:** each store has its own outbox, so nothing here grows with the chain. The load
 moves to Kafka partitions and the consumer (items 5 and the load test).

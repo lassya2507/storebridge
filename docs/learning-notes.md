@@ -642,3 +642,52 @@ one taught three more things:
 | `lock (_gate) { … }` | one thread at a time inside the block | `with lock:` (`threading.Lock()`) |
 | `"""…"""` | a raw string literal over several lines, here for SQL | a triple-quoted string |
 | `(LedgerEntry Entry, SourceRead<T>? Read)?` | a pair of values, or null | `tuple[LedgerEntry, SourceRead \| None] \| None` |
+
+### Sending to Kafka (item 4b, ADR 011)
+
+- **Kafka**: a shared, append-only log that every store writes to and the cloud reads from. A
+  **topic** is one named log (`store-events`), split into **partitions** so several readers can share
+  the work. A message's **key** decides its partition: every message keyed `STORE-001` lands in the
+  same one, in the order sent. Each message gets an **offset**, its position in the partition.
+- **Acknowledgement**: the broker telling the sender "I have it". `acks=all` waits until every
+  in-sync copy has it. With one local broker that is one copy; Event Hubs keeps several.
+- **Idempotent producer** (`enable.idempotence=true`): the client numbers its messages, so when it
+  resends one after a timeout the broker drops the repeat. That covers retries inside the client,
+  not the agent crashing after the acknowledgement and before marking the event sent. That case
+  sends it again, which is why the cloud also drops repeats by the event's own key: **at least
+  once**, with duplicates made harmless.
+- **Dead letter**: an event that will never be sent, kept aside with its reason so it never blocks
+  the queue behind it, and counted. Here only the agent's own checks decide that (too big for one
+  message, not JSON), because an error from Kafka can be about a whole batch, not one event.
+- **Backoff with jitter**: after each failure, wait twice as long as before, up to a minute, but a
+  random amount between half and all of it. 500 stores that lose the cloud together then do not all
+  retry in the same second. Python: `random.uniform(d / 2, d)`.
+- **Heap**: Kafka is a Java program, and Java keeps every object in one region, the heap, whose
+  size is fixed at start (`-Xmx` the most, `-Xms` the first). The container needs more than the
+  heap: the JVM itself (class data, compiled code, thread stacks, network buffers) and the file
+  cache of Kafka's log. Measured at a 256 MiB heap: 417–471 MiB in all, so the container's limit is
+  768 MiB. Past the limit, Linux first drops file cache, then kills the process. Python grows until
+  the operating system refuses; .NET sizes its heap itself.
+- **MiB and MB**: 1 MiB (mebibyte) is 1,048,576 bytes (2²⁰); 1 MB (megabyte) is 1,000,000 bytes.
+  Docker reports MiB. Kafka's limit for one message is 1,000,000 bytes, about 0.95 MiB.
+- **Migrations**: the outbox keeps its version in the file, and each version is one step of SQL
+  run in order. A new outbox runs every step, an upgraded agent's older outbox only the steps it
+  has not had, so a store PC upgraded from item 4a keeps every event it held. Python: Alembic.
+- **Too big for one message: numbered parts.** Kafka never splits a message; one over the limit is
+  refused. So the outbox stores big quarantined content as parts "1 of n" with a checksum of the
+  whole (the *message sequence* pattern), and the cloud joins them (ADR 012).
+- **Publish for one platform**: NuGet packages with native code (SQLite, librdkafka) carry a copy
+  for every platform they support, 32 here. `dotnet publish --use-current-runtime` keeps the one
+  the image runs on: 567 MB became 366 MB.
+- **One bad quote, one row** (ADR 012): read as one stream, a quoted field may run on over lines, so
+  a quote that never closes took the rest of the file into one quarantined "row". Read a line at a
+  time, it costs that line only.
+
+| C# | What it is | Python equivalent |
+| --- | --- | --- |
+| `Task.WhenAll(tasks)` | one task that completes when all of them have | `asyncio.gather(*tasks)` |
+| `new TaskCompletionSource()` | a task someone else completes later; in tests, a reply that never comes | `asyncio.Future()` |
+| `Func<Task> send` | a function that starts an async operation when called | `Callable[[], Awaitable[None]]` |
+| `Task.Delay(pause, _time, token)` | waits on an injected clock, so tests move time instead of waiting | `await clock.sleep(pause)` |
+| `new Utf8JsonWriter(buffer)` | writes JSON straight to bytes, field by field | `json.dumps(...).encode()` |
+| `class PublishException(string message, bool fatal) : Exception(message)` | a primary constructor: the parameters are the fields | `@dataclass class PublishError(Exception)` |
