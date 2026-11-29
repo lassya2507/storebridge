@@ -30,6 +30,9 @@ written first) and 5f (scored on held-out seeds); items 6 → 7, and the demo in
   including a contract test that reads the edge agent's own `OutboxSender.Envelope()` bytes.
 - `mutate.py`: picks the test project from the source path, runs several test classes per
   target; seven `cloud-*` targets. CLAUDE.md layout and commands; learning notes Part 6.
+- The fake clock for tests (`Microsoft.Extensions.TimeProvider.Testing`) 10.11.1 → 11.0.1 in both
+  test projects: the newest stable (NuGet, published 2026-11-21; 10.11.1 a day earlier), with its
+  own `net10.0` build and no dependencies. Tests only; in no image.
 
 ### Numbers measured (and how)
 
@@ -46,6 +49,12 @@ written first) and 5f (scored on held-out seeds); items 6 → 7, and the demo in
 - `python3 -I tools/run_agent.py "$PWD"`: 29/29 (16:11–16:14 EST), 12,211 messages for 12,191
   events, 20 repeats. `python3 -I tools/docker_check.py "$PWD"`: 20/20 (16:14–16:17 EST); Kafka
   379.7 MiB (peak 394), agent 160.7 MiB. Both unchanged: the cloud service is not in them until 5d.
+- CI on c0fe4f9 (17:30–17:34 EST): all three jobs green; 241 passed and 1 skipped (the raw UCI
+  export is git-ignored, as before), so the 48 cloud tests ran on GitHub's runner with Docker.
+- Fake clock 11.0.1: `dotnet test` 242/242, no vulnerable packages (17:31–17:32 EST);
+  `python3 -I tools/mutate.py "$PWD" scanner connector outbox sender worker tokens scheduling
+  cloud-consumer` (every target whose tests use the fake clock): 96 bugs, 96 caught (17:32–17:36
+  EST); real run 29/29 (17:36–17:38 EST); `docker_check.py` 20/20 (17:38–17:42 EST).
 
 ### Learned
 
