@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- The cloud service (ADR 013). ASP.NET Core from the start, so the API and SignalR (item 6)
+       join this process without a new project. Shared settings come from ../../Directory.Build.props. -->
+
+  <ItemGroup>
+    <!-- Kafka's .NET client, as the edge agent uses, over the native librdkafka. -->
+    <PackageReference Include="Confluent.Kafka" Version="2.16.0" />
+    <!-- PostgreSQL's .NET driver. Python equivalent: psycopg. -->
+    <PackageReference Include="Npgsql" Version="11.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The schema ships inside the program, so the code and the schema it expects cannot drift apart. -->
+    <EmbeddedResource Include="Storage/Schema/*.sql" LogicalName="Schema/%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

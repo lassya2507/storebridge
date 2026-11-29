@@ -712,3 +712,43 @@ one taught three more things:
 - **"Flush before you close" is not always right.** Kafka examples flush the producer before
   disposing it. With Kafka gone, a flush waits out its whole timeout; here the events are already
   safe in the outbox, so closing without one loses nothing (mutation R4).
+
+## Part 6 — The cloud service
+
+### PostgreSQL, one row per message, offsets after the commit (items 5a–5c, ADR 013)
+
+- **A driver is not an engine.** Npgsql (Python: psycopg) is the door into one PostgreSQL: it
+  speaks the database's network protocol. Spark is a cluster that splits a job too big for one
+  machine, and it still writes to PostgreSQL through a driver (PostgreSQL's JDBC driver). How fast
+  rows go in depends on PostgreSQL and on how they are sent, not on the driver's name.
+- **Kafka's consumer has two switches.** *Store*: which messages count as done. *Commit*: when
+  "done" is written to Kafka. By default both are automatic, and "done" means "handed to the
+  program", stored or not: a crash after the timer's commit loses the batch. Here the store is
+  manual (`StoreOffset` only after PostgreSQL commits) and the commit automatic (every 5 s, and on
+  `Close()`). A crash in between re-reads, never skips.
+- **The database decides what is new.** The primary key `(store_id, key)` and
+  `ON CONFLICT DO NOTHING` make a second insert a no-op, whatever the code above it does. Each
+  message's Kafka position (topic, partition, offset) is recorded too, so the service can tell a
+  repeat the edge sent (another position, same bytes) from its own re-read (the same position).
+- **Row-level security (RLS).** A policy on the table says which rows a role may see; PostgreSQL
+  adds it to every query, so a forgotten `WHERE` cannot leak another store. Superusers and a
+  table's owner skip it, so the service logs in as neither and refuses to start as either.
+  The store is set with `set_config('storebridge.store_id', …, true)`: `true` means "this
+  transaction only", so a pooled connection carries no store into the next request.
+- **One bad message costs one row.** If PostgreSQL refuses a batch for its data (SQLSTATE class
+  22, e.g. `\u0000`, which `jsonb` cannot hold), any message might be the cause. The batch is
+  tried again one message per transaction, and only a message refused on its own is rejected.
+- **A continuation runs on whoever finishes the task.** After `await Task.Delay(…)`, the code
+  carries on on the thread that ended the delay. A test's fake clock ends it on the test's thread,
+  so the consumer's loop, which blocks while it reads Kafka, took that thread and never gave it
+  back: the tests hung. `await Task.Yield()` at the top of each turn moves it to the thread pool.
+
+| C# | What it is | Python equivalent |
+| --- | --- | --- |
+| `NpgsqlDataSource.Create(cs)` | a connection pool for one login | `psycopg_pool.ConnectionPool(cs)` |
+| `ON CONFLICT (store_id, key) DO NOTHING` | an insert that skips a row whose key exists | the same SQL through psycopg |
+| `new JsonDocumentOptions { AllowDuplicateProperties = false }` | refuse JSON that names a property twice | `json.loads(s, object_pairs_hook=…)` raising on repeats |
+| `args is ["migrate", .. var rest]` | a list pattern: first item "migrate", the rest in `rest` | `match args: case ["migrate", *rest]:` |
+| `await Task.Yield()` | continue later, on the thread pool | `await asyncio.sleep(0)` |
+| `readonly record struct BatchOutcome(...)` with `operator +` | a small value type you can add | a frozen `@dataclass` with `__add__` |
+| `[GeneratedRegex(@"…")]` | a regex compiled at build time | `re.compile(r"…")` at import |

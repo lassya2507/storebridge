@@ -2,12 +2,69 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** **item 5**, the cloud service (Roadmap, Fri Nov 13): an ASP.NET Core consumer of
-`store-events` that drops repeats by the envelope's `Key` (the real run now makes 20 every time),
-stores events in PostgreSQL with row-level security per store, and runs 2–3 alert rules. Done when
-the rules fire on the simulator's labelled incidents. Write its ADR first: the database, the
-de-duplication table, and what the consumer commits to Kafka, and when. Then items 6 → 7, and the
-demo in `docs/demo-plan.md`.
+**Next step:** **item 5d**: PostgreSQL (`mem_limit` 512 MiB, measured again) and the cloud service
+in Compose, locked down like the rest; `CloudService migrate` as a one-shot container with the
+admin password, the service with the ingest login only. The real run then reads the topic with its
+20 repeats: PostgreSQL must hold exactly the outbox's 12,191 events, 20 repeats, 0 rejected, also
+after the consumer is killed mid-batch; and the stored offset's `+ 1` goes through it as a
+mutation. Check the running broker's retention. Then 5e (ADR 014, the alert rules, thresholds
+written first) and 5f (scored on held-out seeds); items 6 → 7, and the demo in `docs/demo-plan.md`.
+
+---
+
+## Sun Nov 29, 2026 (afternoon) — items 5a–5c: the cloud service stores each event once
+
+### Built
+
+- ADR 013 (proposed): PostgreSQL 18 through Npgsql; every Kafka message lands in exactly one of
+  `events` (primary key `(store_id, key)`), `repeats` (same bytes, another offset) or `rejected`
+  (whole, with its reason), each keyed so a re-read changes nothing; Kafka's automatic commit on
+  and its automatic store off, `StoreOffset` only after PostgreSQL commits; two roles with
+  row-level security; one bad message costs one row.
+- `src/CloudService`: the schema as embedded SQL files and a `migrate` command (one transaction,
+  advisory lock, role passwords from the environment); `EnvelopeReader` (version, store matches
+  the Kafka key and `Data.StoreId`, IDs without control characters, a property named twice
+  refused, times must state an offset); `EventStore`; `EventConsumer` and `KafkaMessageSource`;
+  settings checked at startup; refuses to start as a superuser or on another schema version.
+- `tests/CloudService.Tests`: 48 tests on a real PostgreSQL (Testcontainers, the pinned image),
+  including a contract test that reads the edge agent's own `OutboxSender.Envelope()` bytes.
+- `mutate.py`: picks the test project from the source path, runs several test classes per
+  target; seven `cloud-*` targets. CLAUDE.md layout and commands; learning notes Part 6.
+
+### Numbers measured (and how)
+
+- Versions, from NuGet's API, Microsoft's release metadata, postgresql.org and Azure's docs
+  (15:35–15:38 EST): Npgsql 11.0.0, Confluent.Kafka 2.16.0, Testcontainers.PostgreSql 4.17.0,
+  .NET 10.0.15; PostgreSQL 19.0 is in Azure preview in one region, so 18.7, by digest, arm64.
+- PostgreSQL's memory alone (`docker stats`, `memory.peak`, the real run's events loaded by COPY,
+  15:38–15:39 EST): 50.3 MiB idle, 62.6 MiB with one store-day, 150.4 MiB with ten, peak 333.2 MiB;
+  under a 256 MiB limit no out-of-memory kill. Table in ADR 013.
+- Cloud tests: 48/48 five runs in a row, 3.5–4.2 s each (16:03 EST). `dotnet test`: 242 (194 edge
+  agent, 48 cloud); Python 62; no vulnerable packages (16:11 EST).
+- `python3 -I tools/mutate.py "$PWD" cloud-envelope cloud-store cloud-schema cloud-schema-code
+  cloud-consumer cloud-kafka cloud-setup`: 33 bugs, 33 caught (16:05–16:10 EST).
+- `python3 -I tools/run_agent.py "$PWD"`: 29/29 (16:11–16:14 EST), 12,211 messages for 12,191
+  events, 20 repeats. `python3 -I tools/docker_check.py "$PWD"`: 20/20 (16:14–16:17 EST); Kafka
+  379.7 MiB (peak 394), agent 160.7 MiB. Both unchanged: the cloud service is not in them until 5d.
+
+### Learned
+
+- Kafka's consumer has two switches: which messages count as done (store) and when that is
+  written to Kafka (commit). Automatic commit is safe only with the store done by hand.
+- A driver (Npgsql, psycopg) and Spark are different layers; Spark writes through a driver too.
+- PostgreSQL lets superusers and a table's owner past row-level security; a setting made with
+  `set_config(…, true)` ends with its transaction, so pooled connections do not leak a store.
+- After `await`, code continues on the thread that finished the awaited task. A fake clock
+  finishes it on the test's thread.
+
+### Broke, and how it was fixed
+
+- The consumer tests hung: the fake clock resumed the consumer on the test's thread, and its loop,
+  which blocks on reads, never gave it back. `await Task.Yield()` at each turn; the tests now have
+  a 60 s timeout, and N4 (the yield removed) is caught.
+- A message PostgreSQL refused (`\u0000` in `jsonb`, 22P05) was rejected without its store and
+  key. The rejected row now keeps both; D7 puts the bug back and is caught.
+- E7's first version did not build (an unused variable); fixed and run again, caught.
 
 ---
 

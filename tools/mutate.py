@@ -4,6 +4,8 @@ Usage (from the repo root):  python3 -I tools/mutate.py "$PWD" [target ...]
 Targets: scanner, ledger, connector, csv, outbox, sender, kafka-setup, options, worker, sensor-parser,
 timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all of these);
 real-run-sender, real-run-publisher (through tools/run_agent.py, about 3 minutes a bug: only when named).
+Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-code,
+cloud-consumer, cloud-kafka, cloud-setup.
 Each mutation is applied to the original source, the tests for that class are run, and the
 original file is always restored, even if the script is interrupted. A pattern that no longer
 matches stops the run: update it rather than let a mutation go untested.
@@ -348,16 +350,97 @@ TARGETS = {
         "A6 updated_since ignored": ('(since is None or s["updated_at"] >= since)', "True"),
         "A7 503 never injected": ("self._calls % self._fail_every == 0", "self._calls % self._fail_every < 0"),
     }),
+    # The cloud service (ADR 013). Its tests start PostgreSQL in Docker. A target may name several
+    # test classes, space-separated: a schema bug can be caught by the RLS, schema or store tests.
+    "cloud-envelope": ("src/CloudService/Ingest/Envelope.cs", "EnvelopeTests", {
+        "E1 StoreId not checked against the Kafka key": ("if (storeId != storeKey)", "if (storeId == null)"),
+        "E2 a property named twice allowed": ("AllowDuplicateProperties = false", "AllowDuplicateProperties = true"),
+        "E3 any envelope version read": ("if (number != Version)", "if (number < 0)"),
+        "E4 Data.StoreId not compared": (
+            "(dataStore.ValueKind != JsonValueKind.String || dataStore.GetString() != storeId)",
+            "(dataStore.ValueKind != JsonValueKind.String)"),
+        "E5 a time with no offset accepted": ("\n            && (s[^1] == 'Z' || (s[^6] is '+' or '-' && s[^3] == ':'))", ""),
+        "E6 control characters allowed in IDs": (" && !id.Any(char.IsControl)", ""),
+        "E7 the reason quotes the message": (
+            '$"not valid JSON (line {e.LineNumber + 1}, byte {e.BytePositionInLine + 1})"',
+            '$"not valid JSON (byte {e.BytePositionInLine + 1}): {Encoding.UTF8.GetString(value)}"'),
+    }),
+    "cloud-store": ("src/CloudService/Storage/EventStore.cs", "EventStoreTests", {
+        "D1 a message read again counted as a repeat": (
+            "if (first.Topic == m.Topic && first.Partition == m.Partition && first.Offset == m.Offset)", "if (first.Topic.Length < 0)"),
+        "D2 different content taken for a repeat": ("if (first.Sha256.AsSpan().SequenceEqual(sha))", "if (sha.Length > 0)"),
+        "D3 no one-at-a-time retry": ("catch (PostgresException e) when (MayBeOneMessage(e))", "catch (PostgresException e) when (e.SqlState == \"none\")"),
+        "D4 the retry rejects every message": (
+            "total += await InOneTransaction([one], ct).ConfigureAwait(false);",
+            "total += await InOneTransaction([one with { Reason = \"refused\" }], ct).ConfigureAwait(false);"),
+        "D5 the hash taken of the key": ("SHA256.HashData(m.Value ?? [])", "SHA256.HashData(m.Key ?? [])"),
+        "D6 a rejected message stored cut": ("m.Topic, m.Partition, m.Offset, storeId, key, reason, m.Value ?? [], sha",
+                                             "m.Topic, m.Partition, m.Offset, storeId, key, reason, (m.Value ?? []).Take(16).ToArray(), sha"),
+        "D7 a refused message loses its store and key": (
+            "envelope?.StoreId ?? EnvelopeReader.StoreIdOf(m.Key), envelope?.Key,", "EnvelopeReader.StoreIdOf(m.Key), null,"),
+    }),
+    "cloud-schema": ("src/CloudService/Storage/Schema/001_events.sql", "RowLevelSecurityTests SchemaTests EventStoreTests", {
+        "S1 the reader sees every store's events": (
+            "ON events   FOR SELECT TO storebridge_reader\n  USING (store_id = current_setting('storebridge.store_id', true));",
+            "ON events   FOR SELECT TO storebridge_reader\n  USING (true);"),
+        "S2 row-level security not forced on events": ("ALTER TABLE events   FORCE ROW LEVEL SECURITY;\n", ""),
+        "S3 row-level security off on rejected": ("ALTER TABLE rejected ENABLE ROW LEVEL SECURITY;\n", ""),
+        "S4 the consumer may change and delete rows": (
+            "GRANT SELECT, INSERT ON events, repeats, rejected TO storebridge_ingest;",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON events, repeats, rejected TO storebridge_ingest;"),
+        "S5 the key unique on its own": ("  PRIMARY KEY (store_id, key),\n", "  PRIMARY KEY (key),\n  UNIQUE (store_id, key),\n"),
+        "S6 no store set is an error, not an empty answer": (
+            "ON repeats  FOR SELECT TO storebridge_reader\n  USING (store_id = current_setting('storebridge.store_id', true));",
+            "ON repeats  FOR SELECT TO storebridge_reader\n  USING (store_id = current_setting('storebridge.store_id'));"),
+    }),
+    "cloud-schema-code": ("src/CloudService/Storage/Schema.cs", "SchemaTests RowLevelSecurityTests", {
+        "C1 the store kept for the whole session": (
+            "\"SELECT set_config('storebridge.store_id', $1, true)\"", "\"SELECT set_config('storebridge.store_id', $1, false)\""),
+        "C2 a superuser login accepted": (
+            "if (await row.ReadAsync(ct).ConfigureAwait(false) && row.GetBoolean(1))",
+            "if (await row.ReadAsync(ct).ConfigureAwait(false) && row.GetBoolean(1) && row.GetString(0) == \"nobody\")"),
+        "C3 a newer schema not refused": ("if (current > Version)", "if (current > Version + 100)"),
+        "C4 an older schema accepted at startup": ("if (found != Version)", "if (found > Version)"),
+        "C5 short passwords accepted": ("password.Length < MinPasswordLength", "password.Length < 1"),
+    }),
+    "cloud-consumer": ("src/CloudService/Ingest/EventConsumer.cs", "EventConsumerTests", {
+        "N1 marked done before it is stored": [
+            ("            _source.Done(batch);\n", ""),
+            ("                outcome = await _store.StoreAsync(", "                _source.Done(batch);\n                outcome = await _store.StoreAsync(")],
+        "N2 a failed batch skipped": (
+            "await Task.Delay(pause, _time, stoppingToken).ConfigureAwait(false);\n                continue;", "_source.Done(batch);\n                return;"),
+        "N3 not closed on stop": ("            _source.Close();\n", ""),
+        "N4 a turn may run on the thread that ended a pause": ("                await Task.Yield();\n", ""),
+    }),
+    "cloud-kafka": ("src/CloudService/Ingest/KafkaSource.cs", "KafkaSettingsTests", {
+        "K1 Kafka's automatic store left on": ("EnableAutoOffsetStore = false,", "EnableAutoOffsetStore = true,"),
+        "K2 a new group starts at the newest message": ("AutoOffsetReset = AutoOffsetReset.Earliest,", "AutoOffsetReset = AutoOffsetReset.Latest,"),
+        "K3 plain Kafka always": (
+            "SecurityProtocol = o.AllowPlaintext ? SecurityProtocol.Plaintext : SecurityProtocol.SaslSsl,", "SecurityProtocol = SecurityProtocol.Plaintext,"),
+    }),
+    "cloud-setup": ("src/CloudService/CloudSetup.cs", "KafkaSettingsTests", {
+        "U1 TLS credentials not required": (
+            ".Validate(o => o.AllowPlaintext || (o.SaslUsername.Length > 0 && o.SaslPassword.Length > 0),", ".Validate(o => true,"),
+    }),
 }
 
 root = Path(sys.argv[1])
 chosen = sys.argv[2:] or [t for t, (_, tests, _) in TARGETS.items() if tests != REAL_RUN]
-build = ["dotnet", "build", str(root / "tests/EdgeAgent.Tests"), "-v", "q", "-nologo"]
-exe = root / "tests/EdgeAgent.Tests/bin/Debug/net10.0/EdgeAgent.Tests"
 
-base = subprocess.run(build, capture_output=True, text=True)
-if base.returncode:
-    sys.exit("the unmutated code does not build; fix that first:\n" + base.stdout[-800:])
+
+def project(rel: str) -> str:
+    """The .NET project a source file belongs to; its tests are in tests/<project>.Tests."""
+    return "CloudService" if rel.startswith("src/CloudService/") else "EdgeAgent"
+
+
+def build(p: str) -> list[str]:
+    return ["dotnet", "build", str(root / f"tests/{p}.Tests"), "-v", "q", "-nologo"]
+
+
+for p in sorted({project(TARGETS[t][0]) for t in chosen if TARGETS[t][1] != REAL_RUN and not TARGETS[t][1].endswith(".py")}):
+    base = subprocess.run(build(p), capture_output=True, text=True)
+    if base.returncode:
+        sys.exit(f"the unmutated {p} does not build; fix that first:\n" + base.stdout[-800:])
 
 for target in chosen:
     rel, test_class, mutations = TARGETS[target]
@@ -383,13 +466,18 @@ for target in chosen:
                 failed = sorted(set(re.findall(r"FAILED \S+::(\w+)", r.stdout)))
                 print(f"{name}: {'CAUGHT by ' + ', '.join(failed) if failed else 'SURVIVED'}")
                 continue
-            b = subprocess.run(build, capture_output=True, text=True)
+            p, classes = project(rel), test_class.split()
+            b = subprocess.run(build(p), capture_output=True, text=True)
             if b.returncode:
                 print(f"{name}: BUILD FAILED (mutation not tested)\n{b.stdout[-600:]}")
                 continue
-            r = subprocess.run([str(exe), "-class", f"EdgeAgent.Tests.{test_class}", "-noColor"],
-                               capture_output=True, text=True, timeout=120)
-            failed = sorted(set(re.findall(rf"{test_class}\.(\w+).*? \[FAIL\]", r.stdout)))
+            exe = root / f"tests/{p}.Tests/bin/Debug/net10.0/{p}.Tests"
+            r = subprocess.run([str(exe), *[a for c in classes for a in ("-class", f"{p}.Tests.{c}")], "-noColor"],
+                               capture_output=True, text=True, timeout=180)
+            failed = sorted(set(re.findall(rf"((?:{'|'.join(classes)})\.\w+).*? \[FAIL\]", r.stdout)))
+            if not failed and not re.search(r"Total: [1-9]\d*, Errors: 0, Failed: 0", r.stdout):
+                print(f"{name}: TESTS DID NOT RUN (mutation not tested)\n{r.stdout[-600:]}")
+                continue
             print(f"{name}: {'CAUGHT by ' + ', '.join(failed) if failed else 'SURVIVED'}")
     finally:
         src.write_text(original)

@@ -1,8 +1,10 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/CloudService/CloudService.csproj" />
     <Project Path="src/EdgeAgent/EdgeAgent.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/CloudService.Tests/CloudService.Tests.csproj" />
     <Project Path="tests/EdgeAgent.Tests/EdgeAgent.Tests.csproj" />
   </Folder>
 </Solution>
