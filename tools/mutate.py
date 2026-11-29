@@ -2,7 +2,8 @@
 
 Usage (from the repo root):  python3 -I tools/mutate.py "$PWD" [target ...]
 Targets: scanner, ledger, connector, csv, outbox, sender, kafka-setup, options, worker, sensor-parser,
-timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all).
+timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all of these);
+real-run-sender, real-run-publisher (through tools/run_agent.py, about 3 minutes a bug: only when named).
 Each mutation is applied to the original source, the tests for that class are run, and the
 original file is always restored, even if the script is interrupted. A pattern that no longer
 matches stops the run: update it rather than let a mutation go untested.
@@ -12,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+REAL_RUN = "tools/run_agent.py"
 TARGETS = {
     "scanner": ("src/EdgeAgent/FileDrop/DropFolderScanner.cs", "DropFolderScannerTests", {
         "M1 ready on first sighting": (
@@ -198,6 +200,25 @@ TARGETS = {
             "_outbox.RecordBatch(sent, dead);", "if (failed == 0) _outbox.RecordBatch(sent, dead);"),
         "S9 a stop does not wait for the batch in flight": (
             "await Task.WhenAny(all, Task.Delay(StopGrace, _time, CancellationToken.None)).ConfigureAwait(false);", "_ = all;"),
+        "S10 the envelope stamped when sent, not when stored": (
+            'json.WriteString("StoredAt", e.StoredAt);',
+            'json.WriteString("StoredAt", DateTimeOffset.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture));'),
+    }),
+    # What only real Kafka shows: a refused link, a paused broker, how long closing the producer takes.
+    "real-run-sender": ("src/EdgeAgent/Sending/OutboxSender.cs", REAL_RUN, {
+        "R1 any answer from Kafka taken as an acknowledgement, even an error": (
+            "if (outcome.IsCompleted && outcome.Result is null)", "if (outcome.IsCompleted)"),
+        "R2 a stop waits for the batch in flight, however long": (
+            "await Task.WhenAny(all, Task.Delay(StopGrace, _time, CancellationToken.None)).ConfigureAwait(false);",
+            "await all.ConfigureAwait(false);"),
+        "R3 the envelope stamped when sent, not when stored": (
+            'json.WriteString("StoredAt", e.StoredAt);',
+            'json.WriteString("StoredAt", DateTimeOffset.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture));'),
+    }),
+    "real-run-publisher": ("src/EdgeAgent/Sending/KafkaSetup.cs", REAL_RUN, {
+        "R4 the producer flushed before it closes": (
+            "public void Dispose() => _producer.Dispose();",
+            "public void Dispose()\n    {\n        _producer.Flush(TimeSpan.FromSeconds(30));\n        _producer.Dispose();\n    }"),
     }),
     "kafka-setup": ("src/EdgeAgent/Sending/KafkaSetup.cs", "KafkaSetupTests", {
         "Q1 plaintext without being allowed": (
@@ -330,7 +351,7 @@ TARGETS = {
 }
 
 root = Path(sys.argv[1])
-chosen = sys.argv[2:] or list(TARGETS)
+chosen = sys.argv[2:] or [t for t, (_, tests, _) in TARGETS.items() if tests != REAL_RUN]
 build = ["dotnet", "build", str(root / "tests/EdgeAgent.Tests"), "-v", "q", "-nologo"]
 exe = root / "tests/EdgeAgent.Tests/bin/Debug/net10.0/EdgeAgent.Tests"
 
@@ -349,6 +370,13 @@ for target in chosen:
                 assert original.count(old) == 1, f"{name}: pattern found {original.count(old)} times"
                 mutated = mutated.replace(old, new)
             src.write_text(mutated)
+            if test_class == REAL_RUN:  # it builds the agent itself; a mutation that does not build fails the run
+                r = subprocess.run([sys.executable, "-I", str(root / REAL_RUN), str(root)], capture_output=True, text=True, timeout=900)
+                failed = re.findall(r"^FAIL  (.+)$", r.stdout, re.M)  # each with its numbers
+                verdict = ("CAUGHT by " + "; ".join(failed) if failed else "SURVIVED" if r.returncode == 0
+                           else "RUN FAILED (mutation not tested)\n" + (r.stdout + r.stderr)[-600:])
+                print(f"{name}: {verdict}")
+                continue
             if test_class.endswith(".py"):
                 r = subprocess.run([str(root / ".venv/bin/python"), "-m", "pytest", test_class, "-q", "-p", "no:cacheprovider"],
                                    cwd=root, capture_output=True, text=True, timeout=300)

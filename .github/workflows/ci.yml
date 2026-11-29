@@ -58,7 +58,7 @@ jobs:
         run: python3 -I tools/docker_check.py "$PWD"
 
   real-run:
-    name: Real run through a hard kill and an API outage
+    name: Real run through hard kills and API and Kafka outages
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -72,7 +72,8 @@ jobs:
       - name: Generate a simulated store-day
         run: python -m sim.run --seed 1 --date 2026-11-23 --stores 1
       # The built agent, its shipped settings, the faulty API over real HTTP, a SIGKILL mid-read, a
-      # restart and a hung link, sending to a Kafka broker in Docker (the image compose.yaml pins).
+      # restart and a hung link, sending to a Kafka broker in Docker (the image compose.yaml pins),
+      # which is then stopped and paused, with a SIGKILL and a SIGTERM mid-send.
       # It found two bugs that every unit test passed (PROGRESS.md, Nov 27).
       - name: Real run (fails on any wrong number)
         run: python3 -I tools/run_agent.py "$PWD"

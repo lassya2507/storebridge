@@ -60,6 +60,8 @@ public sealed class OutboxSenderTests : IDisposable
     public async Task Every_event_is_sent_oldest_first_keyed_by_its_store_in_an_envelope_and_marked_sent()
     {
         Store(Line("A1"), Line("A2"), Line("A3"));
+        var storedAt = _outbox.Unsent(1)[0].StoredAt;
+        _time.Advance(TimeSpan.FromHours(1)); // sent an hour after it was stored: a repeat must carry the same time
         using var sender = Sender(batchSize: 2);
 
         await sender.StartAsync(CancellationToken.None);
@@ -69,8 +71,9 @@ public sealed class OutboxSenderTests : IDisposable
         Assert.Equal(["key-A1", "key-A2", "key-A3"], Sent());
         Assert.All(_kafka.Acknowledged, m => Assert.Equal("STORE-001", m.Key)); // one store, one partition, in order
         var first = _kafka.Acknowledged.First().Message;
-        Assert.Equal((OutboxSender.EnvelopeVersion, "STORE-001", "POS", "pos_0730.csv"), (first.GetProperty("Version").GetInt32(),
-            first.GetProperty("StoreId").GetString(), first.GetProperty("Connector").GetString(), first.GetProperty("Source").GetString()));
+        Assert.Equal((OutboxSender.EnvelopeVersion, "STORE-001", "PosLine", "POS", "pos_0730.csv", storedAt),
+            (first.GetProperty("Version").GetInt32(), first.GetProperty("StoreId").GetString(), first.GetProperty("Type").GetString(),
+             first.GetProperty("Connector").GetString(), first.GetProperty("Source").GetString(), first.GetProperty("StoredAt").GetString()));
         Assert.Equal("A1", first.GetProperty("Data").GetProperty("Invoice").GetString()); // the stored event itself, not a string of it
     }
 

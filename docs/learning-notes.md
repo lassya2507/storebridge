@@ -691,3 +691,24 @@ one taught three more things:
 | `Task.Delay(pause, _time, token)` | waits on an injected clock, so tests move time instead of waiting | `await clock.sleep(pause)` |
 | `new Utf8JsonWriter(buffer)` | writes JSON straight to bytes, field by field | `json.dumps(...).encode()` |
 | `class PublishException(string message, bool fatal) : Exception(message)` | a primary constructor: the parameters are the fields | `@dataclass class PublishError(Exception)` |
+
+### Taking Kafka away on purpose (item 4c, ADR 011)
+
+- **Two kinds of outage.** A *refused* link: nothing listens, so a connection fails at once and the
+  client knows (`docker stop` on the broker). A *quiet* link: something still accepts the
+  connection and never answers, so the client finds out only when its own timeout runs out
+  (`docker pause`: the broker's processes are frozen, but the operating system still accepts
+  connections on its port and takes in what is sent). Dead Wi-Fi behind a working router looks
+  like the second, and it is the harder one: every wait must have a limit.
+- **The at-least-once window, seen.** While the broker was paused, the agent sent a batch and was
+  killed. Kafka woke, found the batch in its socket and wrote it, and nobody heard: in Kafka, never
+  marked sent. The restart sent it again. So the cloud will see repeats, and a consumer must keep
+  one per key.
+- **A repeat must be a copy.** The envelope carries the time the event was *stored*, not sent,
+  so both copies are byte for byte the same, and it does not matter which one the consumer keeps.
+- **Docker's stop budget.** `docker stop` sends SIGTERM, waits 10 s, then sends SIGKILL. .NET's
+  host would wait 30 s for its services, so the sender's own limit (5 s for the batch in flight)
+  is what keeps the stop inside Docker's 10. Measured with Kafka paused: 5.1 s.
+- **"Flush before you close" is not always right.** Kafka examples flush the producer before
+  disposing it. With Kafka gone, a flush waits out its whole timeout; here the events are already
+  safe in the outbox, so closing without one loses nothing (mutation R4).

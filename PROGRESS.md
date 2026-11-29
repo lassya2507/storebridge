@@ -2,11 +2,63 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** **item 4c** (ADR 011, decision 6): the real run takes Kafka away (paused, as a quiet
-link; stopped, as a refused one) and kills the agent with `SIGKILL` mid-send. It passes only if
-every event arrives and a consumer keeping one per key ends with exactly the outbox's events. Check
-there that a stop with Kafka gone still ends within Docker's 10 s. Then items 5 → 7, and the demo
-in `docs/demo-plan.md`.
+**Next step:** **item 5**, the cloud service (Roadmap, Fri Nov 13): an ASP.NET Core consumer of
+`store-events` that drops repeats by the envelope's `Key` (the real run now makes 20 every time),
+stores events in PostgreSQL with row-level security per store, and runs 2–3 alert rules. Done when
+the rules fire on the simulator's labelled incidents. Write its ADR first: the database, the
+de-duplication table, and what the consumer commits to Kafka, and when. Then items 6 → 7, and the
+demo in `docs/demo-plan.md`.
+
+---
+
+## Sun Nov 29, 2026 — item 4c: Kafka taken away, the agent killed mid-send; nothing lost, repeats kept once
+
+### Built
+
+- `run_agent.py`, run 3: Kafka stopped while the agent runs (its port refuses), then back; then
+  paused (its port accepts, nothing answers). With Kafka paused, the agent is killed with
+  `SIGKILL` while a batch is on the wire. Run 3b sends that batch again and is stopped with
+  `SIGTERM` the same way; run 3c sends the rest. The run now ends by acting as the cloud's
+  consumer: keeping one message per key, it must hold exactly the outbox's events (key, type,
+  connector, source, stored time, data), and every repeat must be an identical copy. The repeats
+  must be exactly the batches Kafka wrote after the agent stopped. 29 checks (was 22).
+- `mutate.py`: S10 (the envelope stamped when sent), and two targets that put each bug through the
+  real run, used only when named: `real-run-sender` (R1–R3) and `real-run-publisher` (R4).
+- `OutboxSenderTests`: the envelope's type and stored time are checked, with the event sent an
+  hour after it was stored.
+- ADR 011, decision 6 as built, three alternatives. Learning notes, CLAUDE.md, the CI job's name.
+
+### Numbers measured (and how)
+
+- `python3 -I tools/run_agent.py "$PWD"`: 29/29 at 00:58, 01:19 and 01:22 EST, 2 min 20–29 s
+  each. The same each time:
+  - Kafka refused: an export was still read (3.7–4.0 s), and the warning came 30.0–30.2 s later.
+  - Kafka back: everything was sent 0.1 s after it was ready, with no restart.
+  - Killed with Kafka paused: Kafka wrote the 10 events in flight when it woke.
+  - The stop with Kafka paused: exit code 0 after 5.1–5.2 s.
+  - The topic: 12,211 messages for 12,191 events, 20 repeats, exactly the two paused batches.
+- `python3 -I tools/mutate.py "$PWD" sender`: 10 bugs, 10 caught (01:02–01:03). S10 run against
+  the test as it was yesterday: survived.
+- `python3 -I tools/mutate.py "$PWD" real-run-sender real-run-publisher` (01:03–01:19): 4 bugs, 4
+  caught. R4 (flush before closing) made the stop take 29.2 s.
+- `python3 -I tools/docker_check.py "$PWD"`: 20/20 (01:24–01:27). Kafka 378.8 MiB, peak 394 MiB.
+- Tests: .NET 194, Python 62 (01:05).
+
+### Learned
+
+- A paused broker still takes in what is sent, and writes it when it wakes, even after the sender
+  has died. That is the at-least-once window made visible: in Kafka, never marked sent. The real
+  run had never seen a repeat (4b, three runs: 0); now it makes 20 every run, on purpose.
+- A quiet link is the harder outage: a refused one fails at once, a quiet one only at the end of a
+  timeout. Every wait needs a limit.
+- `docker stop` sends `SIGTERM`, waits 10 s, then `SIGKILL`; .NET's host would wait 30 s. The
+  sender's 5 s limit on the batch in flight is what keeps the agent inside Docker's 10.
+
+### Broke, and how it was fixed
+
+- Nothing in the agent: run 3 passed the first time, and all four bugs put through it were caught.
+- A test gap: no unit test checked the envelope's stored time, so stamping the send time passed
+  (S10 survived). `OutboxSenderTests` now sends an hour after storing and checks it.
 
 ---
 

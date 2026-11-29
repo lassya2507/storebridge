@@ -1,4 +1,4 @@
-"""Run the real edge agent on the simulated store-day, three times, and check what it saved and sent.
+"""Run the real edge agent on the simulated store-day through crashes and outages, and check what it saved and sent.
 
 Usage (from the repo root):  python3 -I tools/run_agent.py "$PWD"
 Needs the simulator output:  python -m sim.run --seed 1 --date 2026-11-23 --stores 1
@@ -14,8 +14,15 @@ the agent, and part-way the API's port goes quiet for longer than the agent's re
 connections and never answers, as a dropped Wi-Fi link does. While it is quiet a shift is
 cancelled and the till resends an export. Then a fresh API comes back, knowing none of the tokens
 it issued before. Two till files nobody designed for are in the day: a quote that never closes,
-mid-file, and a line of 3,000,000 characters. Everything is counted in the agent's outbox,
-data/agent-state/outbox.db, and in the Kafka topic it sends to.
+mid-file, and a line of 3,000,000 characters.
+
+Run 3 takes Kafka away while the agent runs: stopped (its port refuses connections), back, then
+paused (its port still accepts, and nothing answers: a dead Wi-Fi link). While Kafka is paused the
+agent is killed with SIGKILL with a batch on the wire, which Kafka writes once it wakes: in Kafka,
+never marked sent. Run 3b sends it again, then is stopped with SIGTERM while Kafka is paused, and
+must exit within Docker's 10 s. Everything is counted in the agent's outbox,
+data/agent-state/outbox.db, and in the Kafka topic, where a consumer keeping one message per key
+must end with exactly the outbox's events.
 """
 import hashlib
 import json
@@ -170,7 +177,7 @@ def start_kafka():
     subprocess.run(["docker", "run", "-d", "--name", KAFKA, "-p", f"127.0.0.1:{kafka_port}:19092",
                     *(a for name, value in settings.items() for a in ("-e", f"{name}={value}")), kafka_image],
                    check=True, capture_output=True)
-    if wait_for(lambda: kafka_tool("kafka-topics.sh", "--list").returncode == 0, 120) is None:
+    if wait_for(broker_ready, 120) is None:
         log = subprocess.run(["docker", "logs", KAFKA], capture_output=True, text=True)
         lines = (log.stdout + log.stderr).splitlines()
         sys.exit("Kafka did not start. Its errors, then the end of its log:\n"
@@ -180,6 +187,26 @@ def start_kafka():
         sys.exit(f"could not make the topic:\n{made.stdout}{made.stderr}")
 
 
+def broker_ready():
+    return kafka_tool("kafka-topics.sh", "--list").returncode == 0
+
+
+def broker(action):
+    """docker stop, start, pause or unpause on the run's broker. Paused, its process is frozen; its port still accepts."""
+    subprocess.run(["docker", action, KAFKA], check=True, capture_output=True)
+
+
+def link():
+    """What a client meets at Kafka's port: "refused", or "accepted" (by a broker that may never answer)."""
+    try:
+        with socket.create_connection(("127.0.0.1", kafka_port), timeout=2):
+            return "accepted"
+    except ConnectionRefusedError:
+        return "refused"
+    except OSError as e:
+        return type(e).__name__
+
+
 def topic():
     """Every message in the topic, oldest first, as (message key, envelope)."""
     r = kafka_tool("kafka-console-consumer.sh", "--topic", "store-events", "--from-beginning", "--timeout-ms", "10000",
@@ -187,9 +214,36 @@ def topic():
     return [(key, json.loads(value)) for key, value in (line.split("\t", 1) for line in r.stdout.splitlines() if "\t" in line)]
 
 
+def offsets():
+    """How many messages the topic holds: its partitions' end offsets ("store-events:0:4050"), added up."""
+    r = kafka_tool("kafka-get-offsets.sh", "--topic", "store-events")
+    if r.returncode:
+        raise RuntimeError(f"kafka-get-offsets failed:\n{r.stderr}")
+    return sum(int(line.rsplit(":", 1)[1]) for line in r.stdout.split())
+
+
+def written_after(before):
+    """Messages Kafka wrote beyond `before`, with no agent running: what it took in while frozen."""
+    wait_for(lambda: offsets() > before, 10, step=0)
+    return offsets() - before
+
+
 def ledger(s, name):
     """A file connector's ledger: (file name, outcome) per entry, oldest first."""
     return [(Path(path).name, outcome) for connector, path, outcome in s.files if connector == name]
+
+
+def export(name, first):
+    """A new till export of ten sales, invoices from `first` on. Returns a check that the agent has read it."""
+    (feeds / "pos" / name).write_text("\n".join([pos_header, *(till_row(n) for n in range(first, first + 10))]) + "\n")
+    return lambda: any(f == name for f, _ in ledger(saved(), "POS"))
+
+
+def outbox_events():
+    """Every event in the outbox, by key: what its message must carry."""
+    with closing(sqlite3.connect(f"{outbox.as_uri()}?mode=ro", uri=True, timeout=10)) as db:
+        return {key: (t, c, s, at, json.loads(p)) for key, t, c, s, at, p
+                in db.execute("SELECT key, type, connector, source, stored_at, payload FROM events")}
 
 
 def listening():
@@ -398,7 +452,7 @@ try:
     api = Api("api-run2-after")  # a fresh process: every token it issued before is forgotten
     caught_up = wait_for(lambda: not shifts_missing(saved()), 60, unless=agent.exited)
     alive(agent)
-    drained = wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)
+    wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)  # run 3 starts with nothing waiting
     alive(agent)
     code = agent.stop()
     lines2 = list(agent.lines)
@@ -428,18 +482,107 @@ try:
           f"401 x{served2['401']}")
     check("run 2: stops cleanly on SIGTERM, like docker stop", code == 0, f"exit code {code}")
 
+    # --- Run 3: Kafka goes away while the agent runs: refused, back, then quiet --------------------
+    api = Api("api-run3")
+    agent = Agent("3")
+    # Something sent first, so the producer has a live connection when Kafka goes.
+    read = export("pos_kafka_up.csv", 10)
+    up = wait_for(lambda: read() and saved().pending == 0, 60, unless=agent.exited)
+    alive(agent)
+
+    broker("stop")
+    refused = link()
+    read_refused = wait_for(export("pos_kafka_refused.csv", 20), 60, unless=agent.exited)
+    alive(agent)
+    waiting_refused = saved().pending
+    warned = wait_for(lambda: agent.logged("not acknowledged"), 60, unless=agent.exited)  # after its 30 s ack timeout
+    alive(agent)
+    broker("start")
+    back = wait_for(broker_ready, 120)
+    recovered = wait_for(lambda: saved().pending == 0 and agent.logged("Kafka: sending again after"), 90, unless=agent.exited)
+    alive(agent)
+
+    # Paused, Kafka takes the next batch into its socket and never answers. The agent dies with it on
+    # the wire; Kafka writes it once it wakes, and the agent never heard.
+    before = offsets()
+    broker("pause")
+    quiet_link = link()
+    PAUSED_KILL, PAUSED_STOP = "pos_kafka_paused_kill.csv", "pos_kafka_paused_stop.csv"
+    read_paused = wait_for(export(PAUSED_KILL, 30), 60, unless=agent.exited)
+    alive(agent)
+    time.sleep(2)  # the sender looks every second; this puts the batch well on the wire
+    unsent_at_kill = saved().pending
+    killed3_code = agent.kill()
+    lines3 = list(agent.lines)
+    broker("unpause")
+    written_kill = written_after(before)
+    after_kill3 = saved()
+
+    agent = Agent("3b")
+    resent = wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)
+    alive(agent)
+    before = offsets()
+    broker("pause")
+    wait_for(export(PAUSED_STOP, 40), 60, unless=agent.exited)
+    alive(agent)
+    time.sleep(2)
+    unsent_at_stop = saved().pending
+    t = time.monotonic()
+    stop_code = agent.stop()
+    stop_seconds = round(time.monotonic() - t, 1)
+    lines3 += agent.lines
+    broker("unpause")
+    written_stop = written_after(before)
+
+    agent = Agent("3c")
+    drained = wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)
+    alive(agent)
+    code = agent.stop()
+    lines3 += agent.lines
+    errors, failed = errors_and_failed_polls(lines3)
+    agent = None
+    api.stop()
+    api = None
+
+    check("run 3: Kafka stopped: its port refused, the till was still read, its events waited",
+          up is not None and refused == "refused" and read_refused is not None and waiting_refused >= 10,
+          f"an export sent {up} s after start; then port {refused}, the next export read {read_refused} s after, "
+          f"{waiting_refused} events waiting")
+    check("run 3: the agent warned, then sent by itself once Kafka was back",
+          warned is not None and back is not None and recovered is not None,
+          f"warned {warned} s after; Kafka back {back} s after its start; all sent {recovered} s later, no restart")
+    check("run 3: killed mid-send, Kafka paused: the batch on the wire reached Kafka, never marked sent",
+          killed3_code == -signal.SIGKILL and quiet_link == "accepted" and read_paused is not None
+          and 0 < written_kill <= unsent_at_kill == after_kill3.pending,
+          f"port {quiet_link}; SIGKILL with {unsent_at_kill} events unacknowledged; Kafka wrote {written_kill} once it woke")
+    check("run 3b: restarted, it sent again what Kafka never acknowledged", resent is not None, f"{resent} s after start")
+    stopping = f"stopping; {unsent_at_stop} events waiting"
+    check("run 3b: SIGTERM with Kafka paused and a batch in flight: exit 0 within Docker's 10 s",
+          stop_code == 0 and stop_seconds < 10 and any(stopping in l for l in lines3),
+          f"exit code {stop_code} after {stop_seconds} s, logged '{stopping}'; Kafka wrote {written_stop} of them once it woke")
+    check("run 3c: everything sent; Kafka's outages were warnings, never errors", drained is not None and code == 0
+          and errors == failed == 0, f"nothing waiting {drained} s after start; exit code {code}; {errors} errors")
+
     # --- What reached Kafka, read back from the topic --------------------------------------------
     messages = topic()
-    sent = {envelope["Key"]: envelope for _, envelope in messages}  # a repeat is the same event sent again
+    after_all, events = saved(), outbox_events()
+    kept = {}  # what a consumer keeping one message per key ends with
+    for _, envelope in messages:
+        kept.setdefault(envelope["Key"], envelope)
+    repeats = Counter(e["Source"] for _, e in messages) - Counter(e["Source"] for e in kept.values())
     check("every event reached Kafka, keyed by its store; none waiting, none dead",
-          drained is not None and sorted(sent) == sorted(after2.keys) and after2.pending == 0 and after2.dead == 0
+          kept.keys() == events.keys() and after_all.pending == 0 and after_all.dead == 0
           and all(key == "STORE-001" for key, _ in messages),
-          f"{len(messages):,} messages for {len(after2.keys):,} events, {len(messages) - len(sent)} of them sent twice "
-          f"(at least once: the kill can land between Kafka's acknowledgement and the mark)")
-    from_bad_quote = Counter(e["Type"] for e in sent.values() if e["Source"] == BAD_QUOTE)
+          f"{len(messages):,} messages for {len(events):,} events")
+    check("a consumer keeping one per key has exactly the outbox's events; each repeat is a copy",
+          all((e["Type"], e["Connector"], e["Source"], e["StoredAt"], e["Data"]) == events.get(k) for k, e in kept.items())
+          and all(e == kept[e["Key"]] for _, e in messages)
+          and repeats[PAUSED_KILL] == written_kill and repeats[PAUSED_STOP] == written_stop,
+          f"{len(messages) - len(kept)} repeats, by file: {dict(repeats)}")
+    from_bad_quote = Counter(e["Type"] for e in kept.values() if e["Source"] == BAD_QUOTE)
     check("an unclosed quote cost its own row, not the rows after it",
           from_bad_quote == Counter(PosLine=5, Quarantined=1), f"{dict(from_bad_quote)} from {BAD_QUOTE}")
-    parts = sorted((e["Data"] for e in sent.values() if e["Source"] == LONG_LINE and e["Type"] == "Quarantined"),
+    parts = sorted((e["Data"] for e in kept.values() if e["Source"] == LONG_LINE and e["Type"] == "Quarantined"),
                    key=lambda data: data["Part"])
     joined = "".join(part["Content"] for part in parts)
     check(f"a line of {len(long_line):,} characters reached Kafka whole, in parts",
@@ -448,7 +591,7 @@ try:
           and hashlib.sha256(joined.encode()).hexdigest() == parts[0]["ContentSha256"],
           f"{len(parts)} parts, {len(joined):,} characters joined, SHA-256 checked")
 
-    logs = lines1 + lines2
+    logs = lines1 + lines2 + lines3
     check("logs never contain a staff ID or the secret",
           not any("EMP-" in l or secret in l for l in logs), f"{len(logs)} log lines")
     print(f"API answers: run 1 {dict(sorted(served1.items()))}; run 2 {dict(sorted(served2.items()))}")

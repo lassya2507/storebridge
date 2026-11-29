@@ -1,8 +1,8 @@
 # 011 — A SQLite outbox on the edge agent, sent to Kafka
 
 - **Date:** 2026-11-27
-- **Status:** accepted; 4a (decisions 1–3) built 2026-11-27, 4b (decisions 4–5) 2026-11-28, 4c to
-  come; what a quarantined row's content may be, 012
+- **Status:** accepted; 4a (decisions 1–3) built 2026-11-27, 4b (decisions 4–5) 2026-11-28, 4c
+  (decision 6) 2026-11-29; what a quarantined row's content may be, 012
 
 ## Context
 
@@ -56,8 +56,15 @@ development Mac has about 4 GB of memory for everything, Kafka included.
    ports. Topic auto-creation is off; `kafka-init` makes `store-events` (3 partitions) and exits,
    because the agent may only send. Azure Event Hubs' Kafka endpoint (Should tier) uses the same
    client code; Microsoft documents that it takes the idempotent producer.
-6. **Proof:** the real run kills the agent with `SIGKILL` mid-send and takes Kafka away, as a Wi-Fi
-   drop would. It passes only if every event reaches Kafka and the consumer keeps exactly one per key.
+6. **Proof:** the real run takes Kafka away twice while the agent runs. First stopped: its port
+   refuses, as when the store's internet is down. Then paused: its port accepts and nothing
+   answers, as with dead Wi-Fi behind a working router. With Kafka paused, the agent is killed
+   with `SIGKILL` while a batch is on the wire, and later stopped with `SIGTERM` the same way. It
+   passes only if:
+   - every event reaches Kafka;
+   - a consumer keeping one message per key ends with exactly the outbox's events, and every
+     repeat is an identical copy;
+   - the stop exits cleanly within Docker's 10 s.
 
 ## Alternatives considered
 
@@ -90,6 +97,13 @@ development Mac has about 4 GB of memory for everything, Kafka included.
   refused there too.
 - **Kafka's default heap (1 GiB):** measured, its memory grows towards it; a quarter of Docker's
   memory on the development Mac, for one store's events.
+- **A fault-injecting proxy (Toxiproxy) between the agent and Kafka:** one more container and
+  tool. `docker stop` and `docker pause` give the two outages that matter, refused and quiet, on
+  the real broker.
+- **Flush the producer before closing it:** with Kafka gone, the flush waits out its whole timeout,
+  past Docker's 10 s, for events already safe in the outbox (measured below, R4).
+- **A short acknowledgement timeout in the real run, to save time:** a stop that waited for the
+  batch in flight would then still end inside 10 s and pass. The run keeps the shipped 30 s.
 
 ## Why (the short version)
 
@@ -158,6 +172,28 @@ and replayed. Duplicates stop at the edge. The dashboard's "outbox depth" is one
 - `python3 -I tools/mutate.py "$PWD" csv connector outbox sender kafka-setup scheduling options`:
   85 injected bugs, 85 caught; 29 new (K5–K8, B16–B24, S1–S9, Q1–Q6, H13), G2 turned round by 012.
 
+**Measured** (2026-11-29, 4c):
+
+- `python3 -I tools/run_agent.py "$PWD"`: **29/29** at 00:58, 01:19 and 01:22 EST (2 min 20 s to
+  2 min 29 s each). The same each time:
+  - **Kafka stopped:** its port refused. An export was read 3.7–4.0 s later, and its 10 events
+    waited. The warning came 30.0–30.2 s after, the shipped acknowledgement timeout.
+  - **Kafka back:** ready 3.1–3.3 s after `docker start`. Everything was sent 0.1 s later, with no
+    restart.
+  - **Killed with Kafka paused**, 10 events unacknowledged: Kafka wrote all 10 when it woke, and the
+    restart sent them again 1.2–1.3 s after starting.
+  - **Stopped with Kafka paused:** exit code 0 after 5.1–5.2 s.
+  - **In the topic:** 12,211 messages for 12,191 events. The 20 repeats were exactly those two
+    batches, each a copy of the first. No errors in run 3's logs.
+- `python3 -I tools/mutate.py "$PWD" real-run-sender real-run-publisher`: 4 bugs put through the
+  real run, 4 caught (01:03–01:19 EST). R1 (any answer from Kafka taken as an acknowledgement)
+  lost the events sent while Kafka refused. R2 (a stop that waits for the batch in flight however
+  long) and R4 (the producer flushed before it closes) failed the 10 s stop; R4 took 29.2 s. R3
+  (the envelope stamped when sent) made repeats that were not copies. The unit tests also missed
+  R3 until `OutboxSenderTests` checked the stored time (S10: survived the old test, caught by the
+  new one).
+- `python3 -I tools/docker_check.py "$PWD"`: 20/20 (01:24–01:27 EST), unchanged by 4c.
+
 **Harder:** a native library (SQLite) in the image, and schema changes need a version number
 (`PRAGMA user_version`) and a migration. The agent's image has no SQLite tools, so the container
 check reads the outbox through a throwaway Python container. SQLite takes one writer at a time, so
@@ -171,7 +207,10 @@ store-day and run 2's changes: 12,112 events, 32 ledger entries), `outbox.db` wa
 kept: [fill in].
 
 The local broker keeps one copy, so `acks=all` there means one broker has the message, not that it
-would survive that broker's disk; Event Hubs keeps copies. A batch tried again after a partial
+would survive that broker's disk; Event Hubs keeps copies. Repeats are not theoretical: a batch on
+the wire when the agent stops can still be written, so the cloud's consumer must drop repeats by
+key (item 5). A stop with Kafka gone spends 5 s of Docker's 10 waiting for the batch in flight;
+anything added to shutdown must fit in the other 5. A batch tried again after a partial
 failure can put an event behind later ones, so the cloud must order by each event's own time, not
 by arrival. The image is built for one platform at a time. Kafka's image logs a CDS (class data
 sharing) error at start, as the stock image does; the JVM carries on without it.
