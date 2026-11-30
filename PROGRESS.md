@@ -2,11 +2,66 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** **item 6**, the store dashboard (`docs/demo-plan.md` item 1), the last Must item,
-in slices that each work on their own: first each new alert (the `alerts` table, ADRs 014–015,
-four rules) pushed live over SignalR to a React + TypeScript page, read through
-`storebridge_reader`, one store at a time; then cooler temperatures against the limit, the
-data-health panel, and sales per half hour. Then item 7, and the rest of the demo plan.
+**Next step:** item 6 slice **a2** (ADR 016, decision 4): the consumer calls `pg_notify` in the
+transactions that store a batch or raise alerts; `serve` listens on one connection that never opens
+a transaction, reconnects, and tells that store's SignalR connections which panel changed; the hub
+takes the store from the cookie, checks `Origin`, has no methods the browser can call. Then the
+replayer (`sim/replay.py`: the day arrives over time), a3 (the React page), a4 (Compose, the real
+run, CI); then slices b, c (the backlog status first, its design proposed before building) and d.
+
+---
+
+## Mon Nov 30, 2026 (early morning) — item 6a1: the dashboard's server, the store check, the session cookie
+
+### Built
+
+- ADR 016 (proposed), written before any code: the dashboard's server is its own container from
+  the cloud image, logged in as `storebridge_reader` only; the store comes from a session cookie,
+  never the address; one origin, so no CORS headers; live updates as a database notice, then a read
+  (a2); rate limits; the front-end stack; npm's 7-day rule (also in CLAUDE.md).
+- `CloudService serve` (`src/CloudService/Dashboard/`): `POST`, `GET` and `DELETE /api/session` (a
+  store's key, compared in constant time, for an encrypted cookie: `HttpOnly`, `SameSite=Strict`,
+  `Secure` and `__Host-` unless the local-demo switch is on, 8 hours, not extended by use) and
+  `GET /api/stores/{storeId}/alerts` (the newest 200 by when they were stored). Every URL under
+  `/api/stores/{storeId}` passes one store check, 404 for any other store; reads run under RLS for
+  the cookie's store, with no `WHERE store_id` of their own. 5 sign-in tries and 120 requests a
+  minute per client address, then 429; `nosniff`; `no-store`. It refuses to start as any role but
+  the reader, without store keys, with a key under 16 characters, or without a keys folder.
+- `Schema.RequireReadyAsync` can require one role. Tests: `DashboardTests` (17), TestHost 10.0.15.
+  Mutations W1–W19, R1–R4, S7, C6; C2's pattern follows the changed check.
+
+### Measured
+
+- Versions (npm registry, nodejs.org, NuGet; about 01:35 EST): in ADR 016.
+- Tests (02:25 EST): `dotnet test` 293/293 (276 + 17); `pytest sim/tests/` 74/74; no vulnerable
+  packages.
+- `python3 -I tools/mutate.py "$PWD" cloud-dashboard cloud-store-reader cloud-schema-alerts
+  cloud-schema-code` (02:20:58–02:24:24 EST): 30 bugs, 30 caught.
+- `python3 -I tools/run_agent.py "$PWD"` (02:26:05–02:29:32 EST): 33/33; the same 4 alerts.
+- `python3 -I tools/docker_check.py "$PWD"` (02:29:42–02:33:16 EST): 24/24; agent 107.5 MiB,
+  Kafka 383.9 MiB (peak 400), PostgreSQL 50.2 MiB (peak 140), cloud 72.9 MiB (peak 82).
+- Not measured yet: the size of an alerts answer (a4, from the real run's alerts).
+
+### Learned
+
+- The store check is three walls, each with a bug that removes it and a test that catches it: the
+  filter (W1), the read scoped to the cookie's store (R1), RLS itself (S7).
+- A "send me only what is new" cursor on time can skip an alert forever, because transactions
+  commit out of order; re-reading the newest 200 and merging by key cannot.
+- PostgreSQL: a notice is delivered only on commit, and if its queue fills, "transactions calling
+  NOTIFY will fail at commit". Only a listener sitting in a transaction can fill it (a2 guards it).
+- A stateless cookie cannot be taken back: signing out deletes the browser's copy only.
+
+### Broke and fixed
+
+- The first test run wrote a cookie key to `~/.aspnet/DataProtection-Keys`: told to keep its keys in
+  memory, ASP.NET Core still saved one at startup. The file (02:17:18, its ID matching the log) was
+  removed; the keys folder is now a required setting, and a test restarts the server on it.
+- A test expected `<` escaped in the answer; a `JsonElement` read from PostgreSQL is written as it
+  came. The assertion went; the defence (`application/json`, `nosniff`, the page) is in ADR 016.
+- Reviewing before the mutations: ordering by stored time, and the session's 8 hours, had no test
+  that could fail. A late-arriving alert and a fake clock now pin them (R4, W18, W19 caught).
+- A 403 handler that nothing could reach was removed; it returns with roles, with a test.
 
 ---
 

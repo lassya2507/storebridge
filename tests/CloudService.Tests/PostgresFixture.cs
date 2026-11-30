@@ -69,6 +69,11 @@ public sealed class PostgresFixture : IAsyncLifetime
 /// <summary>One test's database, with a connection pool for each login.</summary>
 public sealed class TestDatabase(string admin, string ingest, string reader) : IAsyncDisposable
 {
+    /// <summary>The logins as connection strings, for a program under test that opens its own pool.</summary>
+    public string IngestConnection => ingest;
+
+    public string ReaderConnection => reader;
+
     public NpgsqlDataSource Admin { get; } = NpgsqlDataSource.Create(admin);
     public NpgsqlDataSource Ingest { get; } = NpgsqlDataSource.Create(ingest);
     public NpgsqlDataSource Reader { get; } = NpgsqlDataSource.Create(reader);

@@ -64,16 +64,25 @@ public static partial class Schema
     /// row-level security, or the database is not at this code's schema.
     /// </summary>
     /// <exception cref="InvalidOperationException">A superuser or BYPASSRLS login, or the schema is missing, older or newer.</exception>
-    public static async Task RequireReadyAsync(NpgsqlDataSource db, CancellationToken ct)
+    public static Task RequireReadyAsync(NpgsqlDataSource db, CancellationToken ct) => RequireReadyAsync(db, null, ct);
+
+    /// <summary>As above, and the login must be <paramref name="role"/> when one is given: the dashboard requires <see cref="ReaderRole"/>.</summary>
+    /// <exception cref="InvalidOperationException">Logged in as another role, as one that passes row-level security, or the schema is not this code's.</exception>
+    public static async Task RequireReadyAsync(NpgsqlDataSource db, string? role, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(db);
         await using var connection = await db.OpenConnectionAsync(ct).ConfigureAwait(false);
-        await using (var role = new NpgsqlCommand("SELECT rolname, rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user", connection))
-        await using (var row = await role.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        await using (var login = new NpgsqlCommand("SELECT current_user::text, coalesce((SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user), false)", connection))
+        await using (var row = await login.ExecuteReaderAsync(ct).ConfigureAwait(false))
         {
-            if (await row.ReadAsync(ct).ConfigureAwait(false) && row.GetBoolean(1))
+            await row.ReadAsync(ct).ConfigureAwait(false);
+            if (row.GetBoolean(1))
             {
                 throw new InvalidOperationException($"logged in as {row.GetString(0)}, which passes row-level security; use {IngestRole} or {ReaderRole}");
+            }
+            if (role is not null && row.GetString(0) != role)
+            {
+                throw new InvalidOperationException($"logged in as {row.GetString(0)}; this command must log in as {role}");
             }
         }
         int found;

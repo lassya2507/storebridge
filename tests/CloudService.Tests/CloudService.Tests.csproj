@@ -8,6 +8,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- The dashboard's server in memory, with no port: requests go straight to it. Matches the
+         ASP.NET Core runtime (10.0.15). Python equivalent: FastAPI's TestClient. -->
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="10.0.15" />
     <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="11.0.1" />
     <!-- Starts a throwaway PostgreSQL container for the tests and removes it after. -->
     <PackageReference Include="Testcontainers.PostgreSql" Version="4.17.0" />

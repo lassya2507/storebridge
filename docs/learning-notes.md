@@ -824,3 +824,48 @@ one taught three more things:
 | --- | --- | --- |
 | `lag(state) OVER (…) … WHERE before IS DISTINCT FROM state` | keep only the rows where a state changes | `[b for a, b in zip(rows, rows[1:]) if a != b]` |
 | `least(lead(at) OVER (…), at + interval '40 minutes')` | each defrost's end: the next change, capped (`least` skips a NULL) | `min(x for x in (next_at, at + cap) if x)` |
+
+## Part 7 — The store dashboard
+
+### The store check, the session cookie and the limits (item 6a1, ADR 016)
+
+- **BOLA is the bug to design out.** Broken object-level authorization: the API trusts the store
+  in the address, so changing `STORE-001` to `STORE-002` shows another store. Here the store comes
+  only from the session cookie. Every URL under `/api/stores/{storeId}` passes one filter that
+  compares the two and answers 404 (as for a store that does not exist), and the handlers never
+  read the address's store at all. A test walks every endpoint under that prefix, so one added
+  later is checked without anyone remembering to.
+- **Three walls, each tested on its own.** The filter; the read run under RLS for the cookie's
+  store (`StoreScope`); and RLS itself, which is why the query has no `WHERE store_id`. Mutations
+  take each away: without the filter a foreign address gets 200, without the scope a store sees
+  nothing, without the policy it sees every store.
+- **What the cookie's flags do.** `HttpOnly`: no script in the page can read it, so an XSS bug
+  cannot steal the session. `SameSite=Strict`: another site cannot make the browser send it, which
+  is what stops cross-site request forgery. `Secure`: only over TLS. The `__Host-` prefix: the
+  browser keeps it only if it is `Secure`, for path `/`, with no `Domain`, so no subdomain or
+  plain-HTTP page can plant one. The local demo on plain HTTP has a named switch for the last two.
+- **Cookies are encrypted with keys that must live somewhere.** ASP.NET Core Data Protection keeps
+  them in a folder. Set to "in memory", it still saved a key at startup in `~/.aspnet` (found by the
+  first test run), so the folder is now a required setting. A restarted server reads the same keys
+  and accepts yesterday's cookie; a test checks it.
+- **A stateless cookie cannot be revoked.** Signing out tells the browser to delete it; a copy
+  someone kept stays valid until it expires (8 hours, not extended by use: a test moves a fake
+  clock past it). A server-side session store would fix that.
+- **Same origin means no CORS at all.** CORS headers are how a server *allows* another site to read
+  it. Sending none, the browser lets no other site read a response. A test sends a foreign `Origin`
+  and checks that no `Access-Control-*` header comes back.
+- **Compare secrets in constant time.** `==` on strings stops at the first wrong character, so the
+  time it takes leaks how much was right. Both sides are hashed to the same length and compared with
+  `CryptographicOperations.FixedTimeEquals`; an unknown store is compared with a random stand-in, so
+  the answer takes the same path either way.
+- **JSON from the database is written as it came.** System.Text.Json escapes `<` in strings it
+  writes itself, but a `JsonElement` read from PostgreSQL goes out byte for byte. The defence is the
+  content type (`application/json`), `nosniff`, and the page showing text as text, not escaping.
+
+| C# / ASP.NET Core | What it is | Python equivalent |
+| --- | --- | --- |
+| `app.MapGroup("/api/stores/{storeId}").AddEndpointFilter(...)` | routes sharing a prefix and a check | FastAPI `APIRouter(dependencies=[...])` |
+| `AddCookie()` + `SignInAsync(principal)` | an encrypted session cookie holding claims | Flask-Login with `itsdangerous` |
+| `AddRateLimiter` + `RequireRateLimiting("api")` | a fixed window per client address | slowapi's `@limiter.limit("120/minute")` |
+| `CryptographicOperations.FixedTimeEquals` | compare secrets in constant time | `hmac.compare_digest` |
+| `UseTestServer()` + `GetTestClient()` | the real app in memory, no port | FastAPI's `TestClient(app)` |

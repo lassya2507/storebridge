@@ -1,0 +1,205 @@
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.RateLimiting;
+using CloudService.Ingest;
+using CloudService.Storage;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.Options;
+using Npgsql;
+
+namespace CloudService.Dashboard;
+
+/// <summary>The body of <c>POST /api/session</c>: which store, and its key.</summary>
+public sealed record SignInRequest(string? Store, string? Key);
+
+/// <summary>What <c>GET /api/session</c> answers: the session's store.</summary>
+public sealed record SessionView(string Store);
+
+/// <summary>
+/// The dashboard's server, <c>CloudService serve</c> (ADR 016): its API now; the live hub and the page
+/// join it. It logs in as <c>storebridge_reader</c> and refuses to run as anything else. Python
+/// equivalent: a FastAPI app with a session-cookie dependency on every store route.
+/// </summary>
+public static class DashboardApp
+{
+    public const string ReaderConnection = "Reader";
+    public const string StoreClaim = "store";
+
+    /// <summary>Every URL that reads a store's data is under this prefix, and so passes the store check.</summary>
+    public const string StoreRoutes = "/api/stores/{storeId}";
+
+    private const string SignInLimit = "sign-in";
+    private const string ApiLimit = "api";
+
+    // What a key is compared with when the store has none, so a wrong store and a wrong key take the same path.
+    private static readonly byte[] NoStoreKey = RandomNumberGenerator.GetBytes(32);
+
+    /// <summary>
+    /// The server, checked and ready to run: its settings, then its login (it must be the reader role)
+    /// and the schema. Nothing is served before both pass. <paramref name="before"/> lets tests put in a
+    /// test server and their database before anything is registered.
+    /// </summary>
+    /// <param name="contentRoot">Where <c>appsettings.json</c> is: the program's folder, or the source folder in tests.</param>
+    public static async Task<WebApplication> BuildAsync(string[] args, string contentRoot, Action<WebApplicationBuilder>? before = null, CancellationToken ct = default)
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = args, ContentRootPath = contentRoot });
+        before?.Invoke(builder);
+        AddServices(builder);
+        var app = builder.Build();
+        try
+        {
+            _ = app.Services.GetRequiredService<IOptions<DashboardOptions>>().Value;
+            await Schema.RequireReadyAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), Schema.ReaderRole, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            await app.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+        MapEndpoints(app);
+        return app;
+    }
+
+    /// <summary>The session's store: the only store any request in it may read.</summary>
+    public static string? StoreOf(ClaimsPrincipal user) => user?.FindFirst(StoreClaim)?.Value;
+
+    private static void AddServices(WebApplicationBuilder builder)
+    {
+        var reader = builder.Configuration.GetConnectionString(ReaderConnection);
+        if (string.IsNullOrWhiteSpace(reader))
+        {
+            throw new InvalidOperationException($"ConnectionStrings:{ReaderConnection} is not set (environment: ConnectionStrings__{ReaderConnection})");
+        }
+        var services = builder.Services;
+        services.AddSingleton(_ => NpgsqlDataSource.Create(reader));
+        services.AddSingleton(sp => new StoreReader(sp.GetRequiredService<NpgsqlDataSource>()));
+
+        services.AddOptions<DashboardOptions>()
+            .Bind(builder.Configuration.GetSection(DashboardOptions.SectionName))
+            .ValidateDataAnnotations()
+            .Validate(o => o.StoreKeys.Count > 0,
+                $"{DashboardOptions.SectionName}: no StoreKeys; set CloudService__Dashboard__StoreKeys__<store ID> for each store")
+            .Validate(o => o.StoreKeys.All(k => EnvelopeReader.IsId(k.Key) && k.Value.Length >= Schema.MinPasswordLength),
+                $"{DashboardOptions.SectionName}: each store key needs a valid store ID and at least {Schema.MinPasswordLength} characters")
+            .ValidateOnStart();
+
+        // The keys that encrypt the cookie, in the folder named in the settings and nowhere else. Held
+        // in memory they are still saved at startup, to a folder in the user's home (found by the tests).
+        var keys = builder.Configuration[$"{DashboardOptions.SectionName}:{nameof(DashboardOptions.KeysFolder)}"];
+        if (string.IsNullOrWhiteSpace(keys))
+        {
+            throw new InvalidOperationException($"{DashboardOptions.SectionName}:KeysFolder is not set (environment: CloudService__Dashboard__KeysFolder)");
+        }
+        services.AddDataProtection().SetApplicationName("storebridge-dashboard").PersistKeysToFileSystem(new DirectoryInfo(keys));
+
+        // Python equivalent: Flask-Login's signed session cookie, here encrypted too.
+        services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie();
+        services.AddOptions<CookieAuthenticationOptions>(CookieAuthenticationDefaults.AuthenticationScheme)
+            .Configure<IOptions<DashboardOptions>>((cookie, dashboard) =>
+            {
+                var insecure = dashboard.Value.AllowInsecureHttp;
+                // __Host-: the browser keeps it only if it came over TLS, for this host and path /, so
+                // no subdomain and no plain-HTTP page can set or replace it.
+                cookie.Cookie.Name = insecure ? "storebridge-session" : "__Host-storebridge-session";
+                cookie.Cookie.HttpOnly = true;                // no script in the page can read it
+                cookie.Cookie.SameSite = SameSiteMode.Strict; // no other site can make the browser send it
+                cookie.Cookie.SecurePolicy = insecure ? CookieSecurePolicy.SameAsRequest : CookieSecurePolicy.Always;
+                cookie.Cookie.Path = "/";
+                cookie.ExpireTimeSpan = TimeSpan.FromHours(dashboard.Value.SessionHours);
+                cookie.SlidingExpiration = false;
+                // An API answers 401; the default redirects to a sign-in page this app does not have.
+                // (403, for roles, comes with sign-in.)
+                cookie.Events.OnRedirectToLogin = c => Status(c.Response, StatusCodes.Status401Unauthorized);
+            });
+        services.AddAuthorization();
+
+        // Python equivalent: slowapi's per-address limits.
+        services.AddRateLimiter(limiter =>
+        {
+            limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests; // the default is 503
+            limiter.AddPolicy(SignInLimit, http => PerClientPerMinute(http, o => o.SignInTriesPerMinute));
+            limiter.AddPolicy(ApiLimit, http => PerClientPerMinute(http, o => o.RequestsPerMinute));
+        });
+    }
+
+    private static void MapEndpoints(WebApplication app)
+    {
+        app.Use(async (http, next) =>
+        {
+            http.Response.Headers.XContentTypeOptions = "nosniff"; // a JSON answer is never run as a page or a script
+            if (http.Request.Path.StartsWithSegments("/api"))
+            {
+                http.Response.Headers.CacheControl = "no-store"; // a store's data stays out of shared and browser caches
+            }
+            await next(http).ConfigureAwait(false);
+        });
+        app.UseRouting();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.UseRateLimiter();
+
+        // Python equivalent of a group: a FastAPI APIRouter with its dependencies.
+        var api = app.MapGroup("/api");
+        api.MapPost("/session", SignInAsync).RequireRateLimiting(SignInLimit);
+        api.MapGet("/session", (ClaimsPrincipal user) => Results.Ok(new SessionView(StoreOf(user)!)))
+            .RequireAuthorization().RequireRateLimiting(ApiLimit);
+        api.MapDelete("/session", async (HttpContext http) =>
+        {
+            await http.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme).ConfigureAwait(false);
+            return Results.NoContent();
+        }).RequireRateLimiting(ApiLimit);
+
+        // Each handler reads the session's store; none takes the address's. The filter compares the two.
+        var store = app.MapGroup(StoreRoutes).RequireAuthorization().RequireRateLimiting(ApiLimit).AddEndpointFilter(OnlyTheSessionsStore);
+        store.MapGet("/alerts", async (ClaimsPrincipal user, StoreReader reader, CancellationToken ct) =>
+            Results.Ok(await reader.AlertsAsync(StoreOf(user)!, ct).ConfigureAwait(false)));
+    }
+
+    /// <summary>
+    /// The store check, on every URL under <see cref="StoreRoutes"/>: the store in the address must be
+    /// the session's, or the answer is 404, as for a store that does not exist. Python equivalent: a
+    /// FastAPI dependency on the router.
+    /// </summary>
+    private static async ValueTask<object?> OnlyTheSessionsStore(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var session = StoreOf(context.HttpContext.User);
+        var asked = context.HttpContext.GetRouteValue("storeId") as string;
+        return session is not null && asked == session ? await next(context).ConfigureAwait(false) : Results.NotFound();
+    }
+
+    private static async Task<IResult> SignInAsync(SignInRequest body, HttpContext http, IOptions<DashboardOptions> options, ILoggerFactory logs)
+    {
+        var store = body.Store ?? "";
+        var known = options.Value.StoreKeys.TryGetValue(store, out var key);
+        // In constant time, over hashes of equal length, and against a random stand-in for a store
+        // with no key: how long the answer takes says nothing about which stores exist. Python
+        // equivalent: hmac.compare_digest.
+        var given = SHA256.HashData(Encoding.UTF8.GetBytes(body.Key ?? ""));
+        var expected = known ? SHA256.HashData(Encoding.UTF8.GetBytes(key!)) : NoStoreKey;
+        if (!(CryptographicOperations.FixedTimeEquals(given, expected) && known))
+        {
+            logs.CreateLogger("CloudService.Dashboard").LogWarning("Dashboard: a sign-in for {Store} refused",
+                EnvelopeReader.IsId(store) ? store : "(not a store ID)");
+            return Results.Unauthorized();
+        }
+        var identity = new ClaimsIdentity([new Claim(StoreClaim, store)], CookieAuthenticationDefaults.AuthenticationScheme);
+        await http.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, new ClaimsPrincipal(identity)).ConfigureAwait(false);
+        return Results.NoContent();
+    }
+
+    private static RateLimitPartition<string> PerClientPerMinute(HttpContext http, Func<DashboardOptions, int> limit)
+    {
+        var options = http.RequestServices.GetRequiredService<IOptions<DashboardOptions>>().Value;
+        return RateLimitPartition.GetFixedWindowLimiter(http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            _ => new FixedWindowRateLimiterOptions { PermitLimit = limit(options), Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
+    }
+
+    private static Task Status(HttpResponse response, int status)
+    {
+        response.StatusCode = status;
+        return Task.CompletedTask;
+    }
+}

@@ -36,7 +36,16 @@ if (args is ["rules", .. var options])
     return;
 }
 
-// The service: reads Kafka, stores in PostgreSQL. The API and SignalR (item 6) join this host.
+// `CloudService serve`: the dashboard's server (ADR 016), its own container. It logs in as
+// storebridge_reader only, so the process with the open port can read one store at a time.
+if (args is ["serve", .. var serveArgs])
+{
+    await using var app = await CloudService.Dashboard.DashboardApp.BuildAsync(serveArgs, AppContext.BaseDirectory);
+    await app.RunAsync();
+    return;
+}
+
+// The consumer: reads Kafka, stores in PostgreSQL, logged in as storebridge_ingest. No port.
 var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddCloudService(builder.Configuration);

@@ -5,8 +5,8 @@ Targets: scanner, ledger, connector, csv, outbox, sender, kafka-setup, options, 
 timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all of these);
 real-run-sender, real-run-publisher, real-run-consumer (through tools/run_agent.py, about 3 minutes a
 bug: only when named).
-Simulator: sim-generator. Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-code,
-cloud-consumer, cloud-rules, cloud-kafka, cloud-setup.
+Simulator: sim-generator. Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-alerts,
+cloud-schema-code, cloud-consumer, cloud-rules, cloud-kafka, cloud-setup, cloud-dashboard, cloud-store-reader.
 Each mutation is applied to the original source, the tests for that class are run, and the
 original file is always restored, even if the script is interrupted. A pattern that no longer
 matches stops the run: update it rather than let a mutation go untested.
@@ -430,15 +430,64 @@ TARGETS = {
             "ON repeats  FOR SELECT TO storebridge_reader\n  USING (store_id = current_setting('storebridge.store_id', true));",
             "ON repeats  FOR SELECT TO storebridge_reader\n  USING (store_id = current_setting('storebridge.store_id'));"),
     }),
-    "cloud-schema-code": ("src/CloudService/Storage/Schema.cs", "SchemaTests RowLevelSecurityTests", {
+    "cloud-schema-alerts": ("src/CloudService/Storage/Schema/002_alerts.sql", "AlertRulesTests DashboardTests", {
+        "S7 the reader sees every store's alerts": (
+            "FOR SELECT TO storebridge_reader\n    USING (store_id = current_setting('storebridge.store_id', true));",
+            "FOR SELECT TO storebridge_reader\n    USING (true);"),
+    }),
+    "cloud-schema-code": ("src/CloudService/Storage/Schema.cs", "SchemaTests RowLevelSecurityTests DashboardTests", {
         "C1 the store kept for the whole session": (
             "\"SELECT set_config('storebridge.store_id', $1, true)\"", "\"SELECT set_config('storebridge.store_id', $1, false)\""),
         "C2 a superuser login accepted": (
-            "if (await row.ReadAsync(ct).ConfigureAwait(false) && row.GetBoolean(1))",
-            "if (await row.ReadAsync(ct).ConfigureAwait(false) && row.GetBoolean(1) && row.GetString(0) == \"nobody\")"),
+            "            if (row.GetBoolean(1))\n", "            if (row.GetBoolean(1) && row.GetString(0) == \"nobody\")\n"),
         "C3 a newer schema not refused": ("if (current > Version)", "if (current > Version + 100)"),
         "C4 an older schema accepted at startup": ("if (found != Version)", "if (found > Version)"),
         "C5 short passwords accepted": ("password.Length < MinPasswordLength", "password.Length < 1"),
+        "C6 the dashboard starts as any role": (
+            "if (role is not null && row.GetString(0) != role)", "if (role is not null && row.GetString(0) == \"nobody\")"),
+    }),
+    # The dashboard's server (ADR 016): the store check, the cookie, the limits, the startup checks.
+    "cloud-dashboard": ("src/CloudService/Dashboard/DashboardApp.cs", "DashboardTests", {
+        "W1 another store's address served": (
+            "return session is not null && asked == session ?", "return session is not null ?"),
+        "W2 the address's store read (BOLA)": [
+            ("return session is not null && asked == session ?", "return session is not null ?"),
+            ("store.MapGet(\"/alerts\", async (ClaimsPrincipal user, StoreReader reader, CancellationToken ct) =>\n"
+             "            Results.Ok(await reader.AlertsAsync(StoreOf(user)!, ct).ConfigureAwait(false)));",
+             "store.MapGet(\"/alerts\", async (string storeId, StoreReader reader, CancellationToken ct) =>\n"
+             "            Results.Ok(await reader.AlertsAsync(storeId, ct).ConfigureAwait(false)));")],
+        "W3 store URLs open without a session": ("app.MapGroup(StoreRoutes).RequireAuthorization()", "app.MapGroup(StoreRoutes)"),
+        "W4 a redirect instead of 401": (
+            "                cookie.Events.OnRedirectToLogin = c => Status(c.Response, StatusCodes.Status401Unauthorized);\n", ""),
+        "W5 the limiter answers 503": (
+            "            limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests; // the default is 503\n", ""),
+        "W6 sign-in tries not limited": (
+            "api.MapPost(\"/session\", SignInAsync).RequireRateLimiting(SignInLimit);", "api.MapPost(\"/session\", SignInAsync);"),
+        "W7 store URLs not limited": (".RequireRateLimiting(ApiLimit).AddEndpointFilter(", ".AddEndpointFilter("),
+        "W8 the cookie readable by script": ("cookie.Cookie.HttpOnly = true;", "cookie.Cookie.HttpOnly = false;"),
+        "W9 the cookie sent from other sites' links": ("SameSiteMode.Strict", "SameSiteMode.Lax"),
+        "W10 the cookie sent without TLS as shipped": (
+            "CookieSecurePolicy.SameAsRequest : CookieSecurePolicy.Always", "CookieSecurePolicy.SameAsRequest : CookieSecurePolicy.SameAsRequest"),
+        "W11 any key opens a known store": (
+            "if (!(CryptographicOperations.FixedTimeEquals(given, expected) && known))", "if (!known)"),
+        "W12 no store keys accepted": (".Validate(o => o.StoreKeys.Count > 0,", ".Validate(o => true,"),
+        "W13 short store keys accepted": ("k.Value.Length >= Schema.MinPasswordLength", "k.Value.Length >= 1"),
+        "W14 the dashboard starts as any role": ("Schema.ReaderRole, ct)", "null, ct)"),
+        "W15 API answers cached": ("                http.Response.Headers.CacheControl = \"no-store\";", "                _ = http;"),
+        "W16 no nosniff": ("http.Response.Headers.XContentTypeOptions = \"nosniff\";", "_ = http.Response;"),
+        "W17 a restart signs everyone out": (
+            ".PersistKeysToFileSystem(new DirectoryInfo(keys));",
+            ".PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(keys, Guid.NewGuid().ToString(\"N\"))));"),
+        "W18 a session used all day never ends": ("cookie.SlidingExpiration = false;", "cookie.SlidingExpiration = true;"),
+        "W19 a session lasts a day, not a shift": (
+            "cookie.ExpireTimeSpan = TimeSpan.FromHours(dashboard.Value.SessionHours);", "cookie.ExpireTimeSpan = TimeSpan.FromHours(24);"),
+    }),
+    "cloud-store-reader": ("src/CloudService/Dashboard/StoreReader.cs", "DashboardTests", {
+        "R1 a read not scoped to a store": ("        await StoreScope.EnterAsync(tx, storeId, ct).ConfigureAwait(false);\n", ""),
+        "R2 no cap on alerts": ("LIMIT $1", "LIMIT $1 * 10"),
+        "R3 oldest first": ("ORDER BY created_at DESC, raised_at DESC", "ORDER BY created_at, raised_at DESC"),
+        "R4 by event time, so a late arrival drops out": (
+            "ORDER BY created_at DESC, raised_at DESC", "ORDER BY raised_at DESC, created_at DESC"),
     }),
     "cloud-consumer": ("src/CloudService/Ingest/EventConsumer.cs", "EventConsumerTests", {
         "N1 marked done before it is stored": [

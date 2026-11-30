@@ -136,7 +136,8 @@ public static class EnvelopeReader
     private static string? Text(JsonElement root, string name) =>
         root.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
 
-    private static bool IsId(string? id) =>
+    /// <summary>A valid store ID or key: 1–128 characters, no control characters, no space at either end. The dashboard checks its store IDs with it too.</summary>
+    public static bool IsId(string? id) =>
         id is { Length: > 0 and <= MaxIdLength } && !id.Any(char.IsControl) && id.Trim().Length == id.Length;
 
     /// <summary>An ISO 8601 time that states its offset. One without would be read in the server's zone: a guess.</summary>
