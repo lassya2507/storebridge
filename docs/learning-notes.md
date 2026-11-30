@@ -909,3 +909,21 @@ one taught three more things:
 | `BackgroundService` | a task that runs as long as the app does | an asyncio task started on app startup |
 | `Channel.CreateBounded<bool>(1)` with `DropWrite` | a doorbell: one ring waits, more are dropped | `asyncio.Event` |
 | `partial class` | one class written in two files | none: a mixin class is the nearest |
+
+### Replaying a day over time (ADR 017)
+
+- **Compressing time compresses the gaps between writes, not the reader's delays.** At 120x, the
+  missing-export rule's 15 minutes of grace last 7.5 real seconds, while the agent still waits its
+  settle time before reading a file. A replay that keeps only the timestamps right can still deliver
+  data in an order a real store never would.
+- **So the replay keeps the order, not just the times.** Readings run one tick behind the till: the
+  export for a slot is always written a full tick before any reading after that slot. A test checks
+  this at every tick, also when the replay starts at noon and the morning arrives in one burst.
+- **"Changes when, never what" is testable.** When the replay ends, every file's SHA-256 matches the
+  simulator's. A whole file appears at once by writing it under another name and renaming it
+  (`os.replace`): a rename within one folder is atomic, so the agent sees no file or the whole file.
+- **Inject the clock.** `replay()` takes `now` and `sleep`; tests pass a fake clock where sleeping
+  moves time forward, so a whole day replays in milliseconds and every tick can be checked.
+- **An end-to-end check of the same day.** Run 5 replays the day through the real agent, Kafka and
+  cloud and compares the alerts with the ones raised when the day arrived at once: equal sets, each
+  alert appearing while the replay is still running.

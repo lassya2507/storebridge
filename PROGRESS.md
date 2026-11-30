@@ -2,17 +2,63 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** the replayer (`sim/replay.py`): the simulated day arrives in the agent's feed
-folder over time, so alerts appear live; propose its design first. Then item 6 slice a3 (the React
-page: alerts in plain words with what to check, merged by key; Vitest; CSP; no source maps), a4
-(Compose `dashboard` service, the real run, Playwright, CI with `npm ci` and `npm audit`; measure
-an alerts answer's size from the real run's alerts); then slices b (the stored batch's notice joins
-then), c (the backlog status first, its design proposed before building) and d.
+**Next step:** item 6 slice **a3**: the React page (alerts in plain words with what to check,
+merged by key; Vitest; CSP; no source maps), developed against a replayed day. Then a4 (Compose
+`dashboard` service with the replayer for the one-command demo, the real run, Playwright, CI with
+`npm ci` and `npm audit`; measure an alerts answer's size and "evidence written → alert on screen");
+then slices b (the stored batch's notice joins then), c (the backlog status first, its design
+proposed before building) and d. Later, if wanted: shorten run 5 (now 1 min 16 s of the real run).
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Mon Nov 30, 2026 (afternoon) — the replayer: a simulated day delivered over time (ADR 017)
+
+### Built
+
+- `sim/replay.py`: copies a finished day into a live folder over time (default 120x, a 10 s tick,
+  from 07:00): exports whole at their slots (hidden name, then renamed), cooler logs grown by whole
+  lines; at the end byte for byte the simulator's. Readings run one tick behind the till, so an
+  export always arrives a tick before any reading that could call it missing. Refuses a folder with
+  files, a live folder inside the feeds, any file that is not a feed, a log out of order or without
+  time zones.
+- `sim/tests/test_replay.py` (25, on a fake clock). Mutations P1–P11 (`replay`), and P1 through the
+  real run (`real-run-replay`).
+- `tools/run_agent.py` run 5: the day replayed at 1,200x through a fresh agent, topic, consumer group
+  and emptied cloud; the alerts must equal run 4's for the day, each first seen while the replay runs.
+
+### Measured
+
+- `pytest sim/tests/` 99/99; `dotnet test` 312/312 (13:17 EST).
+- `python3 -I tools/mutate.py "$PWD" replay` (13:05:44–13:06:03 EST): 11 bugs, 11 caught.
+- `python3 -I tools/run_agent.py "$PWD"` (13:07:21–13:11:58 EST): 37/37, 4 min 37 s (was 3 min 21 s).
+  Run 5: the day in 60.1 s; 9,214 sales and 2,898 readings, each stored once; cooler logs read 10
+  times each as they grew; the warm cooler (store 12:49) in PostgreSQL 27.5 s in, the missing export
+  (store 19:15) 45.6 s in, the same two alerts as run 4's day.
+- `python3 -I tools/mutate.py "$PWD" real-run-replay` (13:12:32–13:16:56 EST): P1 (no lag) **survived**
+  the whole real run. Negative result, in ADR 017: the unit test guards the lag, run 5 does not.
+- `python3 -I tools/docker_check.py "$PWD"` (13:18:02–13:21:29 EST): 24/24; agent 105.9 MiB, Kafka
+  383.2 MiB (peak 398), PostgreSQL 50.1 MiB (peak 145), cloud 84.2 MiB (peak 91).
+
+### Learned
+
+- Compressing time shrinks the gaps between writes but not the reader's delays: at 120x the rule's
+  15-minute grace is 7.5 seconds. A replay must keep the order data arrives in, not just its times.
+- A check that passes with the bug planted is a finding: the race needs a write between two folder
+  scans milliseconds apart, so only a deterministic test of the ordering rule can guard it.
+
+### Broke and fixed
+
+- With the "folder must be empty" check removed (P7), the CLI test's refusal call replayed for real
+  at 120x and the mutation run hit its 5-minute limit. That call now runs fast too.
+- P11 survived: "the feeds inside the live folder" can never pass the "must be empty" check, so that
+  part was dead code. Removed; P11 now plants "the live folder inside the feeds" and is caught.
+- A sanity count in a per-tick test assumed many ticks; from noon at 1,200x a day is 8. The per-tick
+  tests now run at both paces.
 
 ---
 

@@ -3,9 +3,9 @@
 Usage (from the repo root):  python3 -I tools/mutate.py "$PWD" [target ...]
 Targets: scanner, ledger, connector, csv, outbox, sender, kafka-setup, options, worker, sensor-parser,
 timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all of these);
-real-run-sender, real-run-publisher, real-run-consumer (through tools/run_agent.py, about 3 minutes a
-bug: only when named).
-Simulator: sim-generator. Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-alerts,
+real-run-sender, real-run-publisher, real-run-consumer, real-run-replay (through tools/run_agent.py, about
+5 minutes a bug: only when named).
+Simulator: sim-generator, replay. Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-alerts,
 cloud-schema-code, cloud-consumer, cloud-rules, cloud-kafka, cloud-setup, cloud-dashboard, cloud-store-reader,
 cloud-changes, cloud-listener, cloud-hub.
 Each mutation is applied to the original source, the tests for that class are run, and the
@@ -238,6 +238,10 @@ TARGETS = {
             "public void Dispose() => _producer.Dispose();",
             "public void Dispose()\n    {\n        _producer.Flush(TimeSpan.FromSeconds(30));\n        _producer.Dispose();\n    }"),
     }),
+    "real-run-replay": ("sim/replay.py", REAL_RUN, {
+        "P1 readings not held back a tick, through run 5": (
+            "readings_until = min([previous or clock, *(e.slot for e in due)])", "readings_until = clock"),
+    }),
     "kafka-setup": ("src/EdgeAgent/Sending/KafkaSetup.cs", "KafkaSetupTests", {
         "Q1 plaintext without being allowed": (
             "SecurityProtocol = o.AllowPlaintext ? SecurityProtocol.Plaintext : SecurityProtocol.SaslSsl,",
@@ -369,6 +373,27 @@ TARGETS = {
     # The cloud service (ADR 013). Its tests start PostgreSQL in Docker. A target may name several
     # test classes, space-separated: a schema bug can be caught by the RLS, schema or store tests.
     # The answer key's integrity: what the alert evaluation grades against (ADR 004, ADR 014).
+    "replay": ("sim/replay.py", "sim/tests/test_replay.py", {
+        "P1 readings not held back a tick": (
+            "readings_until = min([previous or clock, *(e.slot for e in due)])", "readings_until = clock"),
+        "P2 the first burst not held back": (
+            "readings_until = min([previous or clock, *(e.slot for e in due)])", "readings_until = previous or clock"),
+        "P3 an export written a tick early": ("due = [e for e in pending if e.slot <= clock]", "due = [e for e in pending if e.slot <= clock + step]"),
+        "P4 readings from the future": ("log.rows[end][0] <= until", "log.rows[end][0] <= until + timedelta(minutes=30)"),
+        "P5 an export written in place": (
+            "    partial = path.with_name(f\".{path.name}.partial\")\n    partial.write_bytes(data)\n    os.replace(partial, path)",
+            "    path.write_bytes(data)"),
+        "P6 the last readings never written": ("    while pending or any(log.written < len(log.rows) for log in logs):", "    while pending:"),
+        "P7 a folder with files written into": (
+            "if target.exists() and (not target.is_dir() or any(target.iterdir())):", "if target.exists() and not target.is_dir():"),
+        "P8 an unknown file left out quietly": (
+            "raise ReplayError(f\"{rel}: not a feed file (<store>/pos/pos_*_<YYYYMMDD_HHMM>.csv or <store>/sensors/cooler_*.csv)\")",
+            "continue"),
+        "P9 a log out of order replayed": ("if rows and at < rows[-1][0]:", "if False:"),
+        "P10 a time without its zone read as local": ("if at.tzinfo is None:", "if False:"),
+        "P11 the live folder inside the feeds accepted": (
+            "    if target.resolve().is_relative_to(source.resolve()):", "    if False:"),
+    }),
     "sim-generator": ("sim/run.py", "sim/tests/test_generator.py", {
         "G1 held-out draws taken from the base plan": (
             'variant = stream(seed, f"held-out:{store_id}") if held_out else None', "variant = plan if held_out else None"),

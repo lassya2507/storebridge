@@ -29,6 +29,13 @@ killed with SIGKILL once it has stored its first batch, before Kafka has its off
 Whatever it had stored past the last commit it must read again and store nothing twice; PostgreSQL
 must end with exactly the outbox's events, the topic's repeats, and nothing rejected; and its alert
 rules must have raised the day's labelled incidents (data/out/truth, read here, never by the agent).
+
+Run 5 replays the same day as a store writes it (sim/replay.py, 07:00 to midnight at 1,200x): each
+export at its slot, each cooler log growing by whole lines. A fresh agent reads it into its own
+topic and a fresh consumer stores it in the emptied cloud, as it arrives. The cloud must store every
+row once and raise exactly the alerts run 4 raised for the day that arrived at once, each while the
+replay is still running: a reading that overtook an export would raise a missing-export alert the
+day never had.
 """
 import hashlib
 import json
@@ -129,6 +136,18 @@ cloud_env = dict(os.environ,
 # What the cloud holds, as one JSON value: the events' keys, then how many repeats and rejects. The admin is not filtered by RLS.
 READ_CLOUD = ("SELECT json_build_object('keys', (SELECT coalesce(json_agg(key), '[]') FROM events), "
               "'repeats', (SELECT count(*) FROM repeats), 'rejected', (SELECT count(*) FROM rejected))")
+READ_ALERTS = ("SELECT coalesce(json_agg(json_build_object('rule', rule, 'asset', asset_id, "
+               "'from', evidence_from, 'at', raised_at)), '[]') FROM alerts")
+# Run 5: the simulator's untouched day, replayed into its own folder, topic, agent state and
+# consumer group. No scheduling API: no shift raises an alert. 2 store hours a 6 s tick: longer than
+# the agent's settle time (1 s) and two of its ticks (2 s each), as the replayer requires.
+DAY_FEEDS = root / "data/out/feeds/2026-11-23"
+live, REPLAY_TOPIC, REPLAY_SPEED, REPLAY_TICK = work / "live", "store-events-replay", 1200, 6
+replay_env = dict(env, EdgeAgent__StateFolder=str(state / "replay"),
+                  EdgeAgent__PosDrop__DropFolder=str(live / "STORE-001/pos"),
+                  EdgeAgent__CoolerDrop__DropFolder=str(live / "STORE-001/sensors"),
+                  EdgeAgent__Scheduling__Enabled="false", EdgeAgent__Kafka__Topic=REPLAY_TOPIC)
+replay_cloud_env = dict(cloud_env, CloudService__Kafka__Topic=REPLAY_TOPIC, CloudService__Kafka__GroupId="storebridge-cloud-replay")
 results = []
 
 
@@ -151,7 +170,7 @@ Saved = namedtuple("Saved", "files counts shifts sources keys pending dead")
 NOTHING_SAVED = Saved([], Counter(), [], set(), [], 0, 0)
 
 
-def saved():
+def saved(db_path=outbox):
     """What the agent has saved so far, read in one transaction so every part is from the same moment.
 
     files: (connector, path, outcome) per ledger entry, oldest first. counts: events per
@@ -159,9 +178,9 @@ def saved():
     sources: (connector, file) with events. keys: every event's. pending: waiting to be sent. dead:
     dead-lettered.
     """
-    if not outbox.exists():
+    if not db_path.exists():
         return NOTHING_SAVED
-    with closing(sqlite3.connect(f"{outbox.as_uri()}?mode=ro", uri=True, timeout=10, autocommit=True)) as db:
+    with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=10, autocommit=True)) as db:
         db.execute("BEGIN")
         if db.execute("PRAGMA user_version").fetchone()[0] == 0:  # the agent is still creating its tables
             return NOTHING_SAVED
@@ -384,6 +403,30 @@ class Cloud(Agent):
     name, program, folder, environment = "cloud", "CloudService.dll", cloud_out, cloud_env
 
 
+class ReplayedAgent(Agent):
+    environment = replay_env
+
+
+class ReplayedCloud(Cloud):
+    environment = replay_cloud_env
+
+
+class Replayer:
+    """sim/replay.py as a process: each line it prints, with the seconds since it started."""
+
+    def __init__(self):
+        self.lines, self.started = [], time.monotonic()
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "sim.replay", "--source", str(DAY_FEEDS), "--to", str(live), "--speed", str(REPLAY_SPEED),
+             "--tick", str(REPLAY_TICK), "--from", "07:00"], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            self.lines.append((round(time.monotonic() - self.started, 1), line.rstrip("\n")))
+
+
 class AgentDied(Exception):
     """The agent (or the cloud service) exited by itself. Every later check needs it running, so the run stops here."""
 
@@ -429,7 +472,7 @@ def all_read(s):
     return all(len(ledger(s, name)) >= files for name, (files, _) in expected.items()) and not shifts_missing(s)
 
 
-agent = cloud = api = quiet = crashed = None
+agent = cloud = api = quiet = crashed = replayer = None
 try:
     start_kafka()
     start_postgres()
@@ -698,8 +741,7 @@ try:
     # The service's own alerts, raised after each batch it stored: the day's two labelled incidents
     # must be among them. Seed 1 is a tuning seed, so this checks the path, not the score (ADR 014).
     truth = json.loads((root / "data/out/truth/2026-11-23/incidents.json").read_text())["incidents"]
-    raised = json.loads(sql("SELECT coalesce(json_agg(json_build_object('rule', rule, 'asset', asset_id, "
-                            "'from', evidence_from, 'at', raised_at)), '[]') FROM alerts"))
+    raised = json.loads(sql(READ_ALERTS))
     def utc(text):
         t = datetime.fromisoformat(text)
         return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
@@ -716,7 +758,71 @@ try:
           f"{sum(map(found, truth))} of {len(truth)} labelled incidents alerted; {len(raised)} alerts in all: "
           + ", ".join(sorted(f"{a['rule']} {a['asset']}" for a in raised)))
 
-    logs = lines1 + lines2 + lines3 + lines4
+    # --- Run 5: the same day replayed over time, as a store writes it ----------------------------
+    # What run 4 raised for the day, less the alerts for the two files made up above.
+    made_up = {("rows_quarantined", BAD_QUOTE), ("rows_quarantined", LONG_LINE)}
+    def key(a):
+        return a["rule"], a["asset"], utc(a["from"]), utc(a["at"])
+    day_alerts = sorted(key(a) for a in raised if (a["rule"], a["asset"]) not in made_up)
+    day_rows = {folder: sum(f.read_bytes().count(b"\n") - 1 for f in (DAY_FEEDS / "STORE-001" / folder).glob("*.csv"))
+                for folder in ("pos", "sensors")}
+    day_exports = len(list((DAY_FEEDS / "STORE-001/pos").glob("*.csv")))
+    sql("TRUNCATE events, repeats, rejected, alerts")
+    made = kafka_tool("kafka-topics.sh", "--create", "--topic", REPLAY_TOPIC, "--partitions", "3", "--replication-factor", "1")
+    if made.returncode:
+        sys.exit(f"could not make the replay's topic:\n{made.stdout}{made.stderr}")
+
+    replayer = Replayer()
+    wait_for(lambda: replayer.lines or replayer.proc.poll() is not None, 30)  # the drop folders and the night are written
+    agent, cloud = ReplayedAgent("5"), ReplayedCloud("5")
+    first_seen = {}  # alert -> seconds after the replay began that PostgreSQL first held it
+
+    def watch():
+        for a in json.loads(sql(READ_ALERTS)):
+            first_seen.setdefault(key(a), round(time.monotonic() - replayer.started, 1))
+        return replayer.proc.poll() is not None
+
+    wait_for(watch, 180, unless=lambda: agent.exited() or cloud.exited(), step=0.5)
+    alive(agent)
+    alive(cloud)
+    replay_seconds = replayer.lines[-1][0] if replayer.lines else None
+    outbox5 = state / "replay/outbox.db"
+
+    def caught_up():
+        s = saved(outbox5)
+        return (s.counts[("POS", "PosLine")] == day_rows["pos"] and s.counts[("Cooler", "SensorReading")] == day_rows["sensors"]
+                and s.pending == 0 and in_cloud()[1] == len(s.keys))
+
+    caught = wait_for(lambda: (watch(), caught_up())[1], 60, unless=lambda: agent.exited() or cloud.exited())
+    alive(agent)
+    alive(cloud)
+    wait_for(lambda: (watch(), set(first_seen) >= set(day_alerts))[1], 15)  # the last batch's rules
+    s5 = saved(outbox5)
+    code5 = (agent.stop(), cloud.stop())
+    lines5 = agent.lines + cloud.lines
+    agent = cloud = None
+    held5 = in_cloud()[0]
+    replayed_alerts = sorted(key(a) for a in json.loads(sql(READ_ALERTS)))
+    grown = Counter(Path(path).name for connector, path, _ in s5.files if connector == "Cooler")
+    check("run 5: the day replayed over time; the agent read every export once and each cooler log as it grew",
+          replayer.proc.returncode == 0 and caught is not None and len(ledger(s5, "POS")) == day_exports
+          and all(outcome == "Processed" for _, outcome in ledger(s5, "POS")) and len(grown) == 2 and min(grown.values()) > 2
+          and s5.counts[("POS", "Quarantined")] == 0 and s5.counts[("Cooler", "Quarantined")] == 0 and s5.dead == 0,
+          f"07:00 to midnight at {REPLAY_SPEED:,}x in {replay_seconds} s; {len(ledger(s5, 'POS'))} exports; cooler logs read "
+          f"{', '.join(str(n) for n in sorted(grown.values()))} times as they grew; {day_rows['pos']:,} sales and "
+          f"{day_rows['sensors']:,} readings, none quarantined; caught up {caught} s after the replay ended")
+    check("run 5: the cloud stored every event once, as it arrived: the outbox's events, no repeats, none rejected",
+          sorted(held5["keys"]) == sorted(s5.keys) and held5["repeats"] == 0 and held5["rejected"] == 0,
+          f"{len(held5['keys']):,} events for {len(s5.keys):,} in the outbox; {held5['repeats']} repeats, {held5['rejected']} rejected")
+    check("run 5: the cloud raised exactly the alerts of the day that arrived at once, each while the replay ran",
+          replayed_alerts == day_alerts and replay_seconds is not None
+          and all(first_seen.get(a, replay_seconds + 1) < replay_seconds for a in day_alerts),
+          "; ".join(f"{r} {asset} (store {at:%H:%M}) at {first_seen.get((r, asset, f, at))} s" for r, asset, f, at in replayed_alerts)
+          + f"; the replay ended at {replay_seconds} s")
+    check("run 5: agent and cloud stop cleanly on SIGTERM; no errors logged",
+          code5 == (0, 0) and not any("fail: " in l for l in lines5), f"exit codes {code5}")
+
+    logs = lines1 + lines2 + lines3 + lines4 + lines5
     check("logs never contain a staff ID, the secret or a database password",
           not any("EMP-" in l or any(s in l for s in (secret, admin_password, ingest_password, reader_password)) for l in logs),
           f"{len(logs)} log lines")
@@ -732,7 +838,7 @@ except AgentDied as died:
         print(f"      | {line}")
 finally:
     # Never leave a process or a container behind, even when a step above fails.
-    for proc in (agent and agent.proc, cloud and cloud.proc, api and api.proc):
+    for proc in (agent and agent.proc, cloud and cloud.proc, api and api.proc, replayer and replayer.proc):
         if proc and proc.poll() is None:
             proc.kill()
     if quiet:
