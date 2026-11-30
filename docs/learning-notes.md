@@ -752,3 +752,23 @@ one taught three more things:
 | `await Task.Yield()` | continue later, on the thread pool | `await asyncio.sleep(0)` |
 | `readonly record struct BatchOutcome(...)` with `operator +` | a small value type you can add | a frozen `@dataclass` with `__add__` |
 | `[GeneratedRegex(@"…")]` | a regex compiled at build time | `re.compile(r"…")` at import |
+
+### The cloud in Compose and in the real run (item 5d, ADR 013)
+
+- **A one-shot container for the schema.** `cloud-migrate` runs `CloudService migrate` with the
+  admin password and exits; the service starts only after it exited 0
+  (`condition: service_completed_successfully`). The service that runs all day never holds the one
+  password that passes row-level security. Same idea as `kafka-init` making the topic.
+- **A health check can pass too early.** While PostgreSQL's image sets up a new volume, it runs a
+  temporary server on the socket only. `pg_isready` on the socket answers "ready" before the real
+  server starts; over TCP (`-h 127.0.0.1`) it waits for the real one.
+- **Run as the image's own user from the start.** PostgreSQL's start script begins as root only to
+  fix folder owners and switch to `postgres`; started as uid 999 it needs neither, so every Linux
+  capability can be dropped.
+- **Killed between "stored" and "committed".** The real run kills the cloud service right after its
+  first batch: PostgreSQL has rows Kafka has no offsets for. The restart re-reads them, finds their
+  Kafka positions already recorded, and stores nothing twice: "read again" must equal stored minus
+  committed, exactly.
+- **Ask Docker the question you mean.** `docker compose port postgres 5432` prints `:0` for a port
+  the image declares and compose does not publish; `docker port <container>` lists only what is
+  published, every port at once.

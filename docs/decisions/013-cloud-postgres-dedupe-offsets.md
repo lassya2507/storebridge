@@ -1,8 +1,8 @@
 # 013 — The cloud service: PostgreSQL, one row per Kafka message, offsets stored after the database commits
 
 - **Date:** 2026-11-29
-- **Status:** proposed; 5a (versions checked, memory measured), 5b (decisions 1, 2, 4) and 5c
-  (decisions 3, 5) built 2026-11-29; 5d puts the service in Compose and the real run
+- **Status:** accepted 2026-11-29; built in 5a (versions checked, memory measured), 5b (decisions
+  1, 2, 4), 5c (decisions 3, 5) and 5d (in Compose and the real run)
 
 ## Context
 
@@ -115,7 +115,23 @@ person.
   reader seeing every store (S1), RLS not forced (S2), the key unique on its own (S5), the store
   kept for the whole session on a pooled connection (C1), a batch marked done before it is stored
   (N1), Kafka's automatic store left on (K1). Not testable without a broker: the offset stored is
-  the message's plus one; that bug goes through the real run in 5d.
+  the message's plus one; that bug goes through the real run (5d, below).
+- In Compose (5d): `postgres` runs as its image's own user (uid 999) with no capabilities, a
+  read-only image and 512 MiB; `cloud-migrate` sets the schema and exits; `cloud` logs in as
+  `storebridge_ingest` and never gets the admin password. `python3 -I tools/docker_check.py "$PWD"`
+  (18:06–18:10 EST): 24/24; 12,111 events for 12,111 messages; PostgreSQL 47.6 MiB after the day
+  (peak 135 MiB), the cloud service 64.9 MiB (peak 72 MiB).
+- Real run (5d): `python3 -I tools/run_agent.py "$PWD"` (18:02–18:06 EST): 32/32. The cloud
+  service, killed with SIGKILL after its first batch, had 500 messages stored and 0 committed; the
+  restart read those 500 again and PostgreSQL ended with the outbox's 12,191 events, the topic's 20
+  repeats, 0 rejected, for 12,211 messages; on SIGTERM it exited 0 in 0.8 s with 12,211 of 12,211
+  committed. `python3 -I tools/mutate.py "$PWD" real-run-consumer` (18:10–18:17 EST): the offset
+  stored without `+ 1` left 12,210 committed, with `+ 2` 12,212; both caught.
+- After a crash the restarted consumer waits for the dead one's Kafka session to end before it gets
+  the partitions: 43 s after SIGKILL against 3 s after SIGTERM (`docker kill`/`docker stop`, then
+  `docker start`, timed by `docker logs -t`, 18:18 EST). Kept: nothing is lost, the events wait in
+  Kafka. Static group membership (`group.instance.id`) would remove the wait, at the cost of a
+  stable, unique ID per replica.
 - Two bugs the tests found while it was built: a refused message lost its store and key in
   `rejected`; and the consumer's loop, resumed by the fake clock on the test's thread, kept that
   thread and hung the run (fixed by `Task.Yield()` at each turn; N4 puts it back, and a test with
@@ -125,9 +141,9 @@ person.
 Repeats and rejects are counted, not guessed.
 
 **Harder:** the cloud's tests need Docker (Testcontainers starts the pinned PostgreSQL), in CI too.
-Once the edge marks an event sent, Kafka holds the only copy until the cloud stores it; the image's
-settings keep messages 7 days (`log.retention.hours=168`; the running broker is checked in 5d), so
-a consumer down longer loses events. A database outage longer than Kafka's `max.poll.interval.ms`
+Once the edge marks an event sent, Kafka holds the only copy until the cloud stores it; the running
+broker keeps the topic 7 days with no size limit (`retention.ms=604800000`, `retention.bytes=-1`,
+read by `docker_check.py`), so a consumer down longer loses events. A database outage longer than Kafka's `max.poll.interval.ms`
 (300,000 ms) makes the consumer leave its group; it rejoins and re-reads, so nothing is lost.
 PostgreSQL keeps microseconds; the edge's stored times have seven decimals, so `stored_at` is
 rounded (the message's SHA-256 is of the exact bytes).

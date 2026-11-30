@@ -1,10 +1,10 @@
 # StoreBridge, one command: `docker compose up --build`.
-# The edge agent as it would run in a store, a simulated scheduling API for it to call, and one
-# Kafka broker that its events are sent to.
+# The edge agent as it would run in a store, a simulated scheduling API for it to call, one Kafka
+# broker that its events are sent to, and the cloud service that stores them in PostgreSQL.
 #
-# Before the first run, generate a store-day (simulated data) and the API's secret:
+# Before the first run, generate a store-day (simulated data) and the secrets:
 #   .venv/bin/python -m sim.run --seed 1 --date 2026-11-23 --stores 1
-#   cp .env.example .env   # then set SCHEDULING_CLIENT_SECRET in it (see the file)
+#   cp .env.example .env   # then set the four secrets in it (see the file)
 
 x-hardening: &hardening
   # The image's filesystem is read-only, every Linux capability is dropped, and no process can
@@ -141,6 +141,81 @@ services:
     depends_on:
       - kafka
 
+  # The cloud's database (ADR 013). In Azure, its managed PostgreSQL takes its place.
+  postgres:
+    <<: *hardening
+    image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    # Its own user (uid 999 in this image) from the start, so the start script needs no root and
+    # no capability to change owners or switch users.
+    user: "999:999"
+    # Measured 2026-11-29 on its own: 150 MiB with ten store-days loaded, peak 333 MiB (ADR 013).
+    mem_limit: 512m
+    environment:
+      # Not the default superuser name `postgres`, and no default password.
+      POSTGRES_USER: storebridge_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env (see .env.example)}
+      POSTGRES_DB: storebridge
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    tmpfs:
+      # Its socket and lock file.
+      - /run/postgresql:uid=999,gid=999,mode=03775
+      - /tmp:mode=1777
+    healthcheck:
+      # Over TCP: while a new volume is set up, a temporary server listens on the socket only, so a
+      # socket check would pass before the real server starts.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "storebridge_admin", "-d", "storebridge"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    # No `ports:`: only containers on this network can reach it.
+
+  # Applies the cloud's schema as the database's admin and sets the two roles' passwords, then
+  # exits (ADR 013). The service below never gets the admin password.
+  cloud-migrate:
+    <<: *hardening
+    restart: "no"
+    init: true
+    build:
+      context: .
+      dockerfile: src/CloudService/Dockerfile
+    image: storebridge-cloud:dev
+    command: ["migrate"]
+    environment:
+      # Plain connections on this private network only; in Azure, `SSL Mode=VerifyFull`. No Kerberos:
+      # without `GSS Encryption Mode=Disable`, Npgsql looks for its library and logs a (harmless) error.
+      ConnectionStrings__Admin: Host=postgres;Database=storebridge;Username=storebridge_admin;Password=${POSTGRES_PASSWORD:?set it in .env (see .env.example)};SSL Mode=Disable;GSS Encryption Mode=Disable
+      CloudService__Database__IngestPassword: ${CLOUD_INGEST_PASSWORD:?set it in .env (see .env.example)}
+      CloudService__Database__ReaderPassword: ${CLOUD_READER_PASSWORD:?set it in .env (see .env.example)}
+    tmpfs:
+      - /tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Reads the topic and stores each event once (ADR 013), logged in as storebridge_ingest, which
+  # may read and add rows but never change or delete one.
+  cloud:
+    <<: *hardening
+    init: true
+    build:
+      context: .
+      dockerfile: src/CloudService/Dockerfile
+    image: storebridge-cloud:dev
+    environment:
+      ConnectionStrings__Ingest: Host=postgres;Database=storebridge;Username=storebridge_ingest;Password=${CLOUD_INGEST_PASSWORD:?set it in .env (see .env.example)};SSL Mode=Disable;GSS Encryption Mode=Disable
+      CloudService__Kafka__BootstrapServers: kafka:19092
+      CloudService__Kafka__AllowPlaintext: "true"
+    tmpfs:
+      - /tmp
+    depends_on:
+      cloud-migrate:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+    # No `ports:` yet: its API and SignalR come in item 6.
+
 volumes:
   agent-state:
   kafka-data:
+  postgres-data:

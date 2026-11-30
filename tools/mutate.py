@@ -3,7 +3,8 @@
 Usage (from the repo root):  python3 -I tools/mutate.py "$PWD" [target ...]
 Targets: scanner, ledger, connector, csv, outbox, sender, kafka-setup, options, worker, sensor-parser,
 timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all of these);
-real-run-sender, real-run-publisher (through tools/run_agent.py, about 3 minutes a bug: only when named).
+real-run-sender, real-run-publisher, real-run-consumer (through tools/run_agent.py, about 3 minutes a
+bug: only when named).
 Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-code,
 cloud-consumer, cloud-kafka, cloud-setup.
 Each mutation is applied to the original source, the tests for that class are run, and the
@@ -216,6 +217,11 @@ TARGETS = {
         "R3 the envelope stamped when sent, not when stored": (
             'json.WriteString("StoredAt", e.StoredAt);',
             'json.WriteString("StoredAt", DateTimeOffset.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture));'),
+    }),
+    # What only a real broker shows: the offset Kafka keeps is the next message to read, not the last one read.
+    "real-run-consumer": ("src/CloudService/Ingest/KafkaSource.cs", REAL_RUN, {
+        "R5 the offset stored is the last message read, not the next": ("last.Offset + 1", "last.Offset"),
+        "R6 the offset stored skips a message": ("last.Offset + 1", "last.Offset + 2"),
     }),
     "real-run-publisher": ("src/EdgeAgent/Sending/KafkaSetup.cs", REAL_RUN, {
         "R4 the producer flushed before it closes": (

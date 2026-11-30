@@ -1,16 +1,17 @@
-"""Run the agent and its Kafka in Docker Compose from scratch and check what they can and cannot do.
+"""Run the agent, Kafka and the cloud service in Docker Compose from scratch and check what they can and cannot do.
 
 Usage (from the repo root):  python3 -I tools/docker_check.py "$PWD"
 Needs Docker running and the simulator output (.venv/bin/python -m sim.run --seed 1 --date 2026-11-23).
 Deletes the volumes first, so each run starts clean. Takes about four minutes.
-Uses SCHEDULING_CLIENT_SECRET from the environment, or makes one up for this run (never written down).
+Uses the four secrets in .env.example from the environment, or makes them up for this run (never written down).
 The agent's image has no SQLite tools, so its outbox is read by a throwaway container: the pinned
 Python image the scheduling API runs on, the agent's volume, the agent's user, no network. The topic
 is read the same way, by Kafka's own console consumer in a throwaway container, so no Java tool runs
-inside the broker's memory limit.
+inside the broker's memory limit. PostgreSQL is read with its own psql, as its admin.
 """
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -44,8 +45,12 @@ expected = {name: (len(list(folder.glob("*.csv"))),
 # The scheduling system's shifts, counted from its own data: each should arrive once.
 expected_shifts = len(json.loads((root / "data/out/systems/2026-11-23/STORE-001/shifts.json").read_text())["shifts"])
 env = dict(os.environ)
-env.setdefault("SCHEDULING_CLIENT_SECRET", secrets.token_urlsafe(32))
+for secret in ("SCHEDULING_CLIENT_SECRET", "POSTGRES_PASSWORD", "CLOUD_INGEST_PASSWORD", "CLOUD_READER_PASSWORD"):
+    env.setdefault(secret, secrets.token_urlsafe(32))
 results = []
+# One JSON value from PostgreSQL: the events' keys, then the repeats and rejects. The admin is not filtered by RLS.
+READ_CLOUD = ("SELECT json_build_object('keys', (SELECT coalesce(json_agg(key), '[]') FROM events), "
+              "'repeats', (SELECT count(*) FROM repeats), 'rejected', (SELECT count(*) FROM rejected))")
 
 
 def sh(*cmd, check=False):
@@ -84,6 +89,22 @@ def topic():
            kafka_image, "--bootstrap-server", "kafka:19092", "--topic", "store-events", "--from-beginning",
            "--timeout-ms", "15000", "--formatter-property", "print.key=true")
     return [(key, json.loads(value)) for key, value in (line.split("\t", 1) for line in r.stdout.splitlines() if "\t" in line)]
+
+
+def sql(query):
+    return sh("docker", "compose", "exec", "-T", "postgres", "psql", "-U", "storebridge_admin", "-d", "storebridge",
+              "-tAc", query).stdout.strip()
+
+
+def cloud():
+    """What the cloud stored. Empty until the schema exists."""
+    out = sql(READ_CLOUD)
+    return json.loads(out) if out.startswith("{") else {"keys": [], "repeats": 0, "rejected": 0}
+
+
+def read_only(service):
+    """The container's root filesystem is mounted read-only (a write test proves nothing where the user owns no folder)."""
+    return inside("awk '$2 == \"/\" {print $4}' /proc/mounts", service).stdout.startswith("ro")
 
 
 def wait_for(condition, timeout):
@@ -139,6 +160,37 @@ check("every event reached Kafka once, keyed by its store; none waiting, none de
       and all(key == "STORE-001" and envelope["Version"] == 1 for key, envelope in messages),
       f"{len(messages):,} messages for {len(first['keys']):,} events, {len(keys) - len(set(keys))} repeated, "
       f"{first['pending']} waiting, {first['dead']} dead, sent {round(drained - started) if drained else '-'} s after start")
+# Every message read lands in exactly one of the three tables (ADR 013).
+stored_at = wait_for(lambda: len(cloud()["keys"]) >= len(set(keys)), 60)
+held = cloud()
+check("cloud: every message stored once in PostgreSQL (events + repeats + rejected = messages); none rejected",
+      sorted(held["keys"]) == sorted(first["keys"]) and len(held["keys"]) + held["repeats"] + held["rejected"] == len(messages)
+      and held["rejected"] == 0,
+      f"{len(held['keys']):,} events, {held['repeats']} repeats, {held['rejected']} rejected for {len(messages):,} messages, "
+      f"{round(stored_at - started) if stored_at else '-'} s after start")
+migrated = sh("docker", "inspect", "--format", "{{.State.ExitCode}}", "storebridge-cloud-migrate-1").stdout.strip()
+sessions = sql("SELECT string_agg(DISTINCT usename, ',') FROM pg_stat_activity WHERE datname = 'storebridge' AND pid <> pg_backend_pid()")
+cloud_env = sh("docker", "inspect", "--format", "{{json .Config.Env}}", "storebridge-cloud-1").stdout
+check("cloud: schema set by the one-shot migrate container (exit 0); the service logs in as storebridge_ingest only, "
+      "and has no admin password",
+      migrated == "0" and "Schema at version 1" in sh("docker", "logs", "storebridge-cloud-migrate-1").stdout
+      and sessions == "storebridge_ingest" and "ConnectionStrings__Admin" not in cloud_env and env["POSTGRES_PASSWORD"] not in cloud_env,
+      f"migrate exit code {migrated}; logged in: {sessions or 'nobody'}")
+# Once the edge marks an event sent, Kafka holds the only copy until the cloud stores it (ADR 013).
+described = sh("docker", "run", "--rm", "--network", "storebridge_default", "--entrypoint", "/opt/kafka/bin/kafka-configs.sh",
+               kafka_image, "--bootstrap-server", "kafka:19092", "--entity-type", "topics", "--entity-name", "store-events",
+               "--describe", "--all").stdout
+retention = dict(re.findall(r"(retention\.(?:ms|bytes))=(-?\d+)", described))
+check("Kafka keeps the topic's messages 7 days, with no size limit: the cloud's time to catch up",
+      retention.get("retention.ms") == str(7 * 24 * 3600 * 1000) and retention.get("retention.bytes") == "-1",
+      ", ".join(f"{k}={v}" for k, v in retention.items()) or "no retention settings read")
+pg_uid, cloud_uid = inside("id -u", "postgres").stdout.strip(), inside("id -u", "cloud").stdout.strip()
+pg_limit = inside("cat /sys/fs/cgroup/memory.max", "postgres").stdout.strip()
+check("PostgreSQL and the cloud service: non-root, read-only image, no capabilities; PostgreSQL's memory capped at 512 MiB",
+      pg_uid not in ("", "0") and cloud_uid not in ("", "0") and read_only("postgres") and read_only("cloud")
+      and all("0000000000000000" in inside("grep CapEff /proc/1/status", s).stdout for s in ("postgres", "cloud"))
+      and pg_limit == str(512 * 1024 * 1024),
+      f"uids {pg_uid} and {cloud_uid}, PostgreSQL memory.max {pg_limit}")
 check("runs as non-root", inside("id -u").stdout.strip() != "0", "uid " + inside("id -u").stdout.strip())
 check("no capabilities", "0000000000000000" in inside("grep CapEff /proc/1/status").stdout)
 # `test -w` asks "could I write here?" without writing, so a failure leaves nothing behind.
@@ -157,24 +209,34 @@ check("Kafka: non-root, read-only image, no capabilities, memory capped at 768 M
       f"uid {kafka_uid}, memory.max {kafka_limit}")
 leak = inside("ls /truth 2>&1; find / -name 'incidents*' -not -path '/proc/*' 2>/dev/null").stdout
 check("answer key not reachable", "incidents" not in leak and "No such file" in leak)
-check("no ports published", all(sh("docker", "compose", "port", service, port).stdout.strip() == ""
-                                for service, port in (("edge-agent", "80"), ("scheduling-api", "8081"), ("kafka", "19092"))))
-memory = {c: sh("docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", f"storebridge-{c}-1").stdout.strip() for c in ("edge-agent", "kafka")}
-kafka_peak = int(inside("cat /sys/fs/cgroup/memory.peak", "kafka").stdout.strip() or 0) // 2**20
+# Every published port of each container. Not `docker compose port`: for a port the image declares and
+# compose does not publish (PostgreSQL's 5432) it prints ":0", and it only asks about the port named.
+published = {s: sh("docker", "port", f"storebridge-{s}-1").stdout.strip()
+             for s in ("edge-agent", "scheduling-api", "kafka", "postgres", "cloud")}
+check("no ports published", not any(published.values()), "; ".join(f"{s}: {p}" for s, p in published.items() if p))
+memory = {c: sh("docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", f"storebridge-{c}-1").stdout.strip()
+          for c in ("edge-agent", "kafka", "postgres", "cloud")}
+peak = {c: int(inside("cat /sys/fs/cgroup/memory.peak", c).stdout.strip() or 0) // 2**20 for c in ("kafka", "postgres", "cloud")}
 print(f"      machine type {inside('uname -m').stdout.strip()}; memory after the day: agent {memory['edge-agent']}, "
-      f"Kafka {memory['kafka']} (peak {kafka_peak} MiB)")
+      f"Kafka {memory['kafka']} (peak {peak['kafka']} MiB), PostgreSQL {memory['postgres']} (peak {peak['postgres']} MiB), "
+      f"cloud {memory['cloud']} (peak {peak['cloud']} MiB)")
 
 sh("docker", "compose", "stop", check=True)
-code = sh("docker", "inspect", "--format", "{{.State.ExitCode}}", "storebridge-edge-agent-1").stdout.strip()
-check("docker stop exits cleanly", code == "0", f"exit code {code}")
+codes = {c: sh("docker", "inspect", "--format", "{{.State.ExitCode}}", f"storebridge-{c}-1").stdout.strip()
+         for c in ("edge-agent", "cloud", "postgres")}
+check("docker stop exits cleanly (agent, cloud service, PostgreSQL)", set(codes.values()) == {"0"},
+      ", ".join(f"{c} {code}" for c, code in codes.items()))
 
 sh("docker", "compose", "start", check=True)
 time.sleep(75)  # two 30 s ticks: a restarted agent would have re-read and re-sent everything by now
-again = len(topic())
-check("restart reads and sends nothing again", state() == first and again == len(messages),
-      ", ".join(f"{n} {len(first[n][0])} files" for n in FEEDS) + f", {shifts} shifts, {again:,} messages")
-errors = [l for l in sh("docker", "compose", "logs", "edge-agent").stdout.splitlines() if "fail" in l.lower() or "error" in l.lower()]
-check("no errors in the log", not errors, f"{len(errors)} lines")
+again, held_again = len(topic()), cloud()
+check("restart reads, sends and stores nothing again", state() == first and again == len(messages)
+      and sorted(held_again["keys"]) == sorted(held["keys"]) and held_again["repeats"] == held["repeats"],
+      ", ".join(f"{n} {len(first[n][0])} files" for n in FEEDS)
+      + f", {shifts} shifts, {again:,} messages, {len(held_again['keys']):,} events in PostgreSQL")
+errors = [l for s in ("edge-agent", "cloud-migrate", "cloud") for l in sh("docker", "compose", "logs", s).stdout.splitlines()
+          if "fail" in l.lower() or "error" in l.lower()]
+check("no errors in the logs (agent, migrate, cloud service)", not errors, f"{len(errors)} lines" + (f": {errors[0][:160]}" if errors else ""))
 
 sh("docker", "compose", "stop")
 

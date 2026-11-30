@@ -2,13 +2,62 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** **item 5d**: PostgreSQL (`mem_limit` 512 MiB, measured again) and the cloud service
-in Compose, locked down like the rest; `CloudService migrate` as a one-shot container with the
-admin password, the service with the ingest login only. The real run then reads the topic with its
-20 repeats: PostgreSQL must hold exactly the outbox's 12,191 events, 20 repeats, 0 rejected, also
-after the consumer is killed mid-batch; and the stored offset's `+ 1` goes through it as a
-mutation. Check the running broker's retention. Then 5e (ADR 014, the alert rules, thresholds
-written first) and 5f (scored on held-out seeds); items 6 → 7, and the demo in `docs/demo-plan.md`.
+**Next step:** **item 5e**: ADR 014, the alert rules in the cloud service, over the events in
+PostgreSQL. Write each rule's threshold and the precision/recall/time-to-detect targets down
+before scoring anything; tune on some seeds, then 5f scores them on held-out seeds and an incident
+variant never used for tuning, against `data/out/truth/`. Then item 6 (the SignalR dashboard, the
+last Must item) → 7, and the demo in `docs/demo-plan.md`.
+
+---
+
+## Sun Nov 29, 2026 (evening) — item 5d: the cloud service in Compose and in the real run
+
+### Built
+
+- `src/CloudService/Dockerfile`: the edge's pattern (SDK 10.0.404 to build, ASP.NET Core runtime
+  10.0.15 to run, non-root). `compose.yaml`: `postgres` (pinned digest, its own uid 999, no
+  capabilities, read-only image, 512 MiB, health check over TCP), `cloud-migrate` (one-shot, the
+  only holder of the admin password), `cloud` (the ingest login, no ports). `.env.example`: three
+  PostgreSQL passwords; every `docker compose` command now needs all four secrets.
+- `docker_check.py`: 24 checks. New: every message stored once; the one-shot migrate and an
+  ingest-only login; Kafka's retention; PostgreSQL and the cloud locked down. Ports are read with
+  `docker port`.
+- `run_agent.py`: run 4, the real cloud service on the real run's topic, killed with SIGKILL after
+  its first batch and restarted (three new checks); the log check covers the database passwords.
+  `mutate.py`: `real-run-consumer` (R5, R6). ADR 013 accepted; CLAUDE.md, the CI comment, learning
+  notes.
+
+### Numbers measured (and how)
+
+- `python3 -I tools/run_agent.py "$PWD"`: 32/32 (18:02–18:06 EST). Killed with 500 messages stored
+  and 0 committed; the restart read those 500 again; PostgreSQL holds the outbox's 12,191 events,
+  20 repeats, 0 rejected, for 12,211 messages; SIGTERM: exit 0 in 0.8 s, 12,211 of 12,211 committed.
+- `python3 -I tools/docker_check.py "$PWD"`: 24/24 (18:06–18:10 EST). After the day: PostgreSQL
+  47.6 MiB (peak 135), cloud 64.9 MiB (peak 72), Kafka 354.9 MiB (peak 370), agent 80.1 MiB.
+- `python3 -I tools/mutate.py "$PWD" real-run-consumer` (18:10–18:17 EST): R5 left 12,210 of 12,211
+  committed, R6 12,212; both caught.
+- After a crash the restarted consumer got its partitions 43 s later, after a stop 3 s later
+  (`docker kill`/`docker stop`, `docker start`, `docker logs -t`; 18:18 EST): Kafka waits for the
+  dead member's 45 s session. Kept; ADR 013.
+- `dotnet test` 242/242, Python 62 (18:20 EST). The cloud image: 405 MB (`docker image ls`, arm64).
+
+### Learned
+
+- While PostgreSQL's image sets up a new volume, a temporary server answers on the socket only, so
+  the health check asks over TCP.
+- `docker compose port` prints `:0` for a port the image declares and compose does not publish;
+  `docker port <container>` lists only what is published.
+- Npgsql 10 and later look for Kerberos (GSSAPI) by default and log an error where its library is
+  missing; harmless (Npgsql's docs), removed with `GSS Encryption Mode=Disable`.
+
+### Broke, and how it was fixed
+
+- The first container check failed "no ports published": PostgreSQL's `:0`. Now `docker port`;
+  checked that it reports a published port (`-p 127.0.0.1:0:5432` gave `5432/tcp -> 127.0.0.1:55000`).
+- The first real run crashed in run 4: a new helper named `stored` was replaced by run 1b's
+  variable `stored`. Renamed `in_cloud()`; the other new names checked for the same clash.
+- The cloud's log had `Cannot load library libgssapi_krb5.so.2`: `GSS Encryption Mode=Disable` in
+  both connection strings, so the "no errors in the logs" check stays strict.
 
 ---
 

@@ -2,7 +2,7 @@
 
 Usage (from the repo root):  python3 -I tools/run_agent.py "$PWD"
 Needs the simulator output:  python -m sim.run --seed 1 --date 2026-11-23 --stores 1
-Needs Docker, for one Kafka broker (the image compose.yaml pins) on a local port.
+Needs Docker, for one Kafka broker and one PostgreSQL (the images compose.yaml pins) on local ports.
 Prints PASS or FAIL per check and exits 1 if any fails; CI runs it on every push. If the agent
 exits by itself, the run stops there with one FAIL and the end of the agent's log: every later
 check needs it running. Rebuilds data/agent-state/ (git-ignored): the outbox and each run's log.
@@ -23,6 +23,11 @@ never marked sent. Run 3b sends it again, then is stopped with SIGTERM while Kaf
 must exit within Docker's 10 s. Everything is counted in the agent's outbox,
 data/agent-state/outbox.db, and in the Kafka topic, where a consumer keeping one message per key
 must end with exactly the outbox's events.
+
+Run 4 is the real cloud service, its schema applied by its own `migrate`: it reads the topic, is
+killed with SIGKILL once it has stored its first batch, before Kafka has its offsets, and restarts.
+Whatever it had stored past the last commit it must read again and store nothing twice; PostgreSQL
+must end with exactly the outbox's events, the topic's repeats, and nothing rejected.
 """
 import hashlib
 import json
@@ -45,6 +50,7 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 out = root / "src/EdgeAgent/bin/Debug/net10.0"
+cloud_out = root / "src/CloudService/bin/Debug/net10.0"
 state = root / "data/agent-state"
 outbox = state / "outbox.db"
 # Copies of the store's feeds and the scheduling system's data: the run adds a file and cancels a
@@ -53,7 +59,8 @@ work = Path(tempfile.mkdtemp(prefix="storebridge-run-"))
 feeds, api_data = work / "feeds", work / "systems"
 FEEDS = {"POS": ("pos", "PosLine"), "Cooler": ("sensors", "SensorReading")}  # connector: (folder, event type)
 
-subprocess.run(["dotnet", "build", str(root / "src/EdgeAgent"), "-v", "q", "-nologo"], check=True, capture_output=True)
+for project in ("src/EdgeAgent", "src/CloudService"):
+    subprocess.run(["dotnet", "build", str(root / project), "-v", "q", "-nologo"], check=True, capture_output=True)
 shutil.rmtree(state, ignore_errors=True)  # start from a clean state folder
 shutil.copytree(root / "data/out/feeds/2026-11-23/STORE-001", feeds)
 shutil.copytree(root / "data/out/systems/2026-11-23", api_data)
@@ -78,13 +85,16 @@ expected = {name: (len(list((feeds / folder).glob("*.csv"))),
                    sum(f.read_bytes().count(b"\n") - 1 for f in (feeds / folder).glob("*.csv")))
             for name, (folder, _) in FEEDS.items()}
 
-with socket.socket() as s, socket.socket() as k:  # free ports for the API and Kafka
-    s.bind(("127.0.0.1", 0))
-    k.bind(("127.0.0.1", 0))
-    port, kafka_port = s.getsockname()[1], k.getsockname()[1]
-KAFKA = "storebridge-run-kafka"
-kafka_image = re.search(r"apache/kafka:\S+@sha256:[0-9a-f]{64}", (root / "compose.yaml").read_text()).group(0)
-secret = secrets.token_urlsafe(32)  # made up per run; never written to disk
+with socket.socket() as s, socket.socket() as k, socket.socket() as p:  # free ports for the API, Kafka and PostgreSQL
+    for sock in (s, k, p):
+        sock.bind(("127.0.0.1", 0))
+    port, kafka_port, pg_port = s.getsockname()[1], k.getsockname()[1], p.getsockname()[1]
+KAFKA, POSTGRES = "storebridge-run-kafka", "storebridge-run-postgres"
+compose = (root / "compose.yaml").read_text()
+kafka_image = re.search(r"apache/kafka:\S+@sha256:[0-9a-f]{64}", compose).group(0)
+postgres_image = re.search(r"postgres:\S+@sha256:[0-9a-f]{64}", compose).group(0)
+# Made up per run; never written to disk.
+secret, admin_password, ingest_password, reader_password = (secrets.token_urlsafe(32) for _ in range(4))
 env = dict(os.environ,
            EdgeAgent__HeartbeatSeconds="2",
            EdgeAgent__StateFolder=str(state),
@@ -104,6 +114,20 @@ env = dict(os.environ,
            EdgeAgent__Kafka__Enabled="true",
            EdgeAgent__Kafka__BootstrapServers=f"127.0.0.1:{kafka_port}",
            EdgeAgent__Kafka__AllowPlaintext="true")
+
+
+def connection(user, password):
+    return (f"Host=127.0.0.1;Port={pg_port};Database=storebridge;Username={user};Password={password};"
+            "SSL Mode=Disable;GSS Encryption Mode=Disable")
+
+
+cloud_env = dict(os.environ,
+                 ConnectionStrings__Ingest=connection("storebridge_ingest", ingest_password),
+                 CloudService__Kafka__BootstrapServers=f"127.0.0.1:{kafka_port}",
+                 CloudService__Kafka__AllowPlaintext="true")
+# What the cloud holds, as one JSON value: the events' keys, then how many repeats and rejects. The admin is not filtered by RLS.
+READ_CLOUD = ("SELECT json_build_object('keys', (SELECT coalesce(json_agg(key), '[]') FROM events), "
+              "'repeats', (SELECT count(*) FROM repeats), 'rejected', (SELECT count(*) FROM rejected))")
 results = []
 
 
@@ -189,6 +213,44 @@ def start_kafka():
 
 def broker_ready():
     return kafka_tool("kafka-topics.sh", "--list").returncode == 0
+
+
+def start_postgres():
+    """PostgreSQL with compose.yaml's image on a free local port; then the schema, by the real `CloudService migrate`."""
+    subprocess.run(["docker", "rm", "-f", POSTGRES], capture_output=True)
+    # The password by name only: docker reads its value from this environment, so it is on no command line.
+    subprocess.run(["docker", "run", "-d", "--name", POSTGRES, "-p", f"127.0.0.1:{pg_port}:5432", "-e", "POSTGRES_PASSWORD",
+                    "-e", "POSTGRES_USER=storebridge_admin", "-e", "POSTGRES_DB=storebridge", postgres_image],
+                   check=True, capture_output=True, env=dict(os.environ, POSTGRES_PASSWORD=admin_password))
+    # Over TCP: while it sets up a new database, a temporary server listens on the socket only.
+    ready = ["docker", "exec", POSTGRES, "pg_isready", "-h", "127.0.0.1", "-U", "storebridge_admin", "-d", "storebridge"]
+    if wait_for(lambda: subprocess.run(ready, capture_output=True).returncode == 0, 60) is None:
+        sys.exit("PostgreSQL did not start:\n" + subprocess.run(["docker", "logs", POSTGRES], capture_output=True, text=True).stderr[-1500:])
+    migrated = subprocess.run(["dotnet", "CloudService.dll", "migrate"], cwd=cloud_out, capture_output=True, text=True,
+                              env=dict(os.environ, ConnectionStrings__Admin=connection("storebridge_admin", admin_password),
+                                       CloudService__Database__IngestPassword=ingest_password,
+                                       CloudService__Database__ReaderPassword=reader_password))
+    if migrated.returncode:
+        sys.exit(f"CloudService migrate failed:\n{migrated.stdout}{migrated.stderr}")
+
+
+def sql(query):
+    """One query as the database's admin, through psql inside PostgreSQL's container."""
+    return subprocess.run(["docker", "exec", POSTGRES, "psql", "-U", "storebridge_admin", "-d", "storebridge", "-tAc", query],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def in_cloud():
+    """What the cloud stored, and how many messages that accounts for (every one lands in exactly one table)."""
+    held = json.loads(sql(READ_CLOUD))
+    return held, len(held["keys"]) + held["repeats"] + held["rejected"]
+
+
+def committed():
+    """Messages the cloud's consumer group has committed in Kafka, over every partition ("-" is none yet)."""
+    r = kafka_tool("kafka-consumer-groups.sh", "--describe", "--group", "storebridge-cloud")
+    rows = (line.split() for line in r.stdout.splitlines())
+    return sum(int(f[3]) for f in rows if len(f) > 3 and f[1] == "store-events" and f[3].isdigit())
 
 
 def broker(action):
@@ -279,10 +341,11 @@ class Api:
 
 class Agent:
     """The real agent, started from its build output as WORKDIR /app is in the container."""
+    name, program, folder, environment = "agent", "EdgeAgent.dll", out, env
 
     def __init__(self, run):
         self.run, self.lines, self.started = run, [], time.monotonic()
-        self.proc = subprocess.Popen(["dotnet", "EdgeAgent.dll"], cwd=out, env=env,
+        self.proc = subprocess.Popen(["dotnet", self.program], cwd=self.folder, env=self.environment,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -311,15 +374,20 @@ class Agent:
         code = self.proc.wait(timeout=30)
         self.reader.join(timeout=10)
         state.mkdir(parents=True, exist_ok=True)  # an agent that crashed at startup never made it
-        (state / f"agent-run{self.run}.log").write_text("\n".join(self.lines) + "\n")  # git-ignored
+        (state / f"{self.name}-run{self.run}.log").write_text("\n".join(self.lines) + "\n")  # git-ignored
         return code
 
 
+class Cloud(Agent):
+    """The real cloud service, from its build output, logged in as storebridge_ingest."""
+    name, program, folder, environment = "cloud", "CloudService.dll", cloud_out, cloud_env
+
+
 class AgentDied(Exception):
-    """The agent exited by itself. Every later check needs it running, so the run stops here."""
+    """The agent (or the cloud service) exited by itself. Every later check needs it running, so the run stops here."""
 
     def __init__(self, agent):
-        super().__init__(f"agent run {agent.run} exited by itself")
+        super().__init__(f"{agent.name} run {agent.run} exited by itself")
         self.agent, self.after = agent, round(time.monotonic() - agent.started, 1)
 
 
@@ -360,9 +428,10 @@ def all_read(s):
     return all(len(ledger(s, name)) >= files for name, (files, _) in expected.items()) and not shifts_missing(s)
 
 
-agent = api = quiet = crashed = None
+agent = cloud = api = quiet = crashed = None
 try:
     start_kafka()
+    start_postgres()
     # --- Run 1: killed hard part-way through the day, then started again ------------------------
     api = Api("api-run1")
     agent = Agent("1")
@@ -591,27 +660,62 @@ try:
           and hashlib.sha256(joined.encode()).hexdigest() == parts[0]["ContentSha256"],
           f"{len(parts)} parts, {len(joined):,} characters joined, SHA-256 checked")
 
-    logs = lines1 + lines2 + lines3
-    check("logs never contain a staff ID or the secret",
-          not any("EMP-" in l or secret in l for l in logs), f"{len(logs)} log lines")
+    # --- Run 4: the cloud service reads the topic, is killed mid-batch, and restarts -------------
+    cloud = Cloud("4")
+    # Watched closely, so the kill lands with the next batch on its way and its first offsets not yet committed.
+    wait_for(lambda: cloud.logged("Stored ") >= 1, 60, unless=cloud.exited, step=0.005)
+    alive(cloud)
+    cloud_killed = cloud.kill()
+    lines4 = list(cloud.lines)
+    (_, held_at_kill), committed_at_kill = in_cloud(), committed()
+    cloud = Cloud("4b")
+    caught_up = wait_for(lambda: in_cloud()[1] >= len(messages), 60, unless=cloud.exited)
+    alive(cloud)
+    t = time.monotonic()
+    cloud_code = cloud.stop()
+    cloud_stop_seconds = round(time.monotonic() - t, 1)
+    lines4b = list(cloud.lines)
+    lines4 += lines4b
+    cloud = None
+    (held, accounted), committed_end, end = in_cloud(), committed(), offsets()
+    # Each batch logs "Stored N events; R repeats, A read again, J rejected".
+    read_again = sum(int(n) for l in lines4b for n in re.findall(r"(\d+) read again", l))
+    cloud_errors = sum("fail: " in l for l in lines4)
+    check("run 4: the cloud service, killed mid-batch, had stored more than Kafka had committed",
+          cloud_killed == -signal.SIGKILL and held_at_kill > committed_at_kill,
+          f"SIGKILL with {held_at_kill:,} messages stored and {committed_at_kill:,} committed")
+    check("run 4b: restarted, it read those again and stored nothing twice: the outbox's events, "
+          "the topic's repeats, none rejected",
+          caught_up is not None and sorted(held["keys"]) == sorted(events) and held["repeats"] == len(messages) - len(kept)
+          and held["rejected"] == 0 and accounted == len(messages) and read_again == held_at_kill - committed_at_kill,
+          f"{len(held['keys']):,} events, {held['repeats']} repeats, {held['rejected']} rejected for {len(messages):,} "
+          f"messages; {read_again:,} read again; caught up {caught_up} s after the restart")
+    check("run 4b: SIGTERM: exit 0 within 10 s, its offsets committed to the topic's end; no errors logged",
+          cloud_code == 0 and cloud_stop_seconds < 10 and committed_end == end and cloud_errors == 0,
+          f"exit code {cloud_code} after {cloud_stop_seconds} s; {committed_end:,} of {end:,} committed; {cloud_errors} errors")
+
+    logs = lines1 + lines2 + lines3 + lines4
+    check("logs never contain a staff ID, the secret or a database password",
+          not any("EMP-" in l or any(s in l for s in (secret, admin_password, ingest_password, reader_password)) for l in logs),
+          f"{len(logs)} log lines")
     print(f"API answers: run 1 {dict(sorted(served1.items()))}; run 2 {dict(sorted(served2.items()))}")
 except AgentDied as died:
     # One FAIL with the cause, rather than a FAIL for every check that needed a running agent.
     crashed = died.agent
     code = crashed.stop()
-    check(f"run {crashed.run}: the agent kept running", False,
+    check(f"run {crashed.run}: the {crashed.name} kept running", False,
           f"it exited by itself {died.after} s after starting, exit code {describe(code)}")
-    print(f"      the end of its log (all of it in {state / f'agent-run{crashed.run}.log'}):")
+    print(f"      the end of its log (all of it in {state / f'{crashed.name}-run{crashed.run}.log'}):")
     for line in crashed.lines[-15:]:
         print(f"      | {line}")
 finally:
     # Never leave a process or a container behind, even when a step above fails.
-    for proc in (agent and agent.proc, api and api.proc):
+    for proc in (agent and agent.proc, cloud and cloud.proc, api and api.proc):
         if proc and proc.poll() is None:
             proc.kill()
     if quiet:
         quiet.close()
-    subprocess.run(["docker", "rm", "-f", KAFKA], capture_output=True)
+    subprocess.run(["docker", "rm", "-f", KAFKA, POSTGRES], capture_output=True)
     shutil.rmtree(work, ignore_errors=True)
 
 print(f"{sum(results)}/{len(results)} checks passed" + ("; stopped at the crash, the later checks were not run" if crashed else ""))
