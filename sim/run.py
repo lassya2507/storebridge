@@ -344,12 +344,16 @@ def build_cooler_series(
     *,
     door: tuple[int, int, float, float] | None = None,
     blip: tuple[int, int] | None = None,
-) -> tuple[list[dict], list[BenignExcursion]]:
-    """One cooler's day of readings, and its benign warm spells.
+    stuck: tuple[int, int] | None = None,
+) -> tuple[list[dict], list[BenignExcursion], list[dict], tuple[int, int, int] | None]:
+    """One cooler's day: its readings, its benign warm spells, its controller's defrost states.
 
     `fault`: a compressor failure (start, repair) in minutes after midnight. `door`: a door left
     ajar (start, close, plateau °C, time constant). `blip`: a power blip (off, back on), benign.
-    A defrost inside a fault's window is part of that incident, so it is not disclosed as benign.
+    `stuck`: a stuck defrost (ADR 015): the first defrost starting at or after `stuck[0]` keeps its
+    heater on until `stuck[1]` minutes after it should have ended; returned as (start, should
+    have ended, fixed). A defrost inside a fault's window is part of that incident, so it is not
+    disclosed as benign. The states are the controller's: its state at midnight, then each change.
     """
     rng = stream(seed, f"cooler:{store_id}:{asset_id}")
     cycle_phase = rng.randrange(COOLER_CYCLE_MINUTES)
@@ -357,14 +361,27 @@ def build_cooler_series(
     defrost_minutes = rng.randint(*DEFROST_MINUTES_RANGE)
     defrost_rise = rng.uniform(*DEFROST_RISE_C_RANGE)
     midnight = datetime.combine(day, datetime.min.time())
+    stuck_window = None
+    if stuck:
+        period = DEFROST_EVERY_HOURS * 60
+        start = defrost_phase + -(-(stuck[0] - defrost_phase) // period) * period  # the first at or after stuck[0]
+        stuck_window = (start, start + defrost_minutes, start + defrost_minutes + stuck[1])
     # Minutes that belong to a labelled incident: from its start to 120 minutes after it ends,
     # the window an alert is matched in (ADR 014).
-    incident = (fault[0], (fault[1] if fault[1] is not None else 24 * 60) + 120) if fault else (
-        (door[0], door[1] + 120) if door else None)
+    if fault:
+        incident = (fault[0], (fault[1] if fault[1] is not None else 24 * 60) + 120)
+    elif door:
+        incident = (door[0], door[1] + 120)
+    elif stuck_window:
+        incident = (stuck_window[1], stuck_window[2] + 120)
+    else:
+        incident = None
 
     readings: list[dict] = []
+    states: list[dict] = []
     excursions: list[BenignExcursion] = []
     open_excursion: dict | None = None
+    was_defrosting: bool | None = None
 
     step = COOLER_READING_SECONDS // 60 or 1
     for minute in range(0, 24 * 60, step):
@@ -374,6 +391,12 @@ def build_cooler_series(
             2 * math.pi * ((minute + cycle_phase) % COOLER_CYCLE_MINUTES) / COOLER_CYCLE_MINUTES
         )
         d_offset, defrosting = defrost_offset(minute, defrost_phase, defrost_minutes, defrost_rise)
+        if stuck_window and stuck_window[0] <= minute < stuck_window[2]:
+            # The heater stays on: the cooler rises as in a defrost, then holds that peak.
+            into = min(minute - stuck_window[0], defrost_minutes / 2)
+            d_offset, defrosting = defrost_rise * math.sin(math.pi * into / defrost_minutes), True
+        elif stuck_window and minute >= stuck_window[2]:
+            d_offset += defrost_rise * math.exp(-(minute - stuck_window[2]) / RECOVERY_TAU_MINUTES)
         f_offset = fault_offset(minute, *fault) if fault else 0.0
         f_offset += door_offset(minute, *door) if door else 0.0
         f_offset += fault_offset(minute, *blip) if blip else 0.0
@@ -387,6 +410,10 @@ def build_cooler_series(
             "metric": "air_temperature_c",
             "value": f"{reading:.2f}",
         })
+        if defrosting != was_defrosting:
+            states.append({"timestamp": readings[-1]["timestamp"], "store_id": store_id, "asset_id": asset_id,
+                           "metric": "defrost_active", "value": "1" if defrosting else "0"})
+            was_defrosting = defrosting
 
         # Track defrost windows so they can be disclosed as benign, not scored as faults.
         if defrosting and open_excursion is None:
@@ -418,10 +445,11 @@ def build_cooler_series(
                 store_id=store_id, asset_id=asset_id, cause="power_blip",
                 started_at=warm[0][0], ended_at=warm[-1][0] + timedelta(minutes=step),
                 peak_c=round(max(v for _, v in warm), 2)))
-    return readings, excursions
+    return readings, excursions, states, stuck_window
 
 
-def write_cooler_csv(out_dir: Path, store_id: str, asset_id: str, readings: list[dict]) -> Path:
+def write_cooler_csv(out_dir: Path, store_id: str, asset_id: str, readings: list[dict], states: list[dict]) -> Path:
+    """Readings and defrost states in one file, in time order; a reading first when both share a minute."""
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"cooler_{store_id}_{asset_id}.csv"
     with path.open("w", newline="", encoding="utf-8") as fh:
@@ -429,7 +457,7 @@ def write_cooler_csv(out_dir: Path, store_id: str, asset_id: str, readings: list
             fh, fieldnames=["timestamp", "store_id", "asset_id", "metric", "value"]
         )
         writer.writeheader()
-        writer.writerows(readings)
+        writer.writerows(sorted(readings + states, key=lambda r: r["timestamp"]))  # stable: readings first
     return path
 
 
@@ -458,11 +486,14 @@ def _minutes_at_risk(readings: list[dict], fault_start: datetime) -> int:
     return count
 
 
-def generate_store_day(seed: int, day: Date, store_id: str, feeds_root: Path, held_out: bool = False) -> dict:
-    """One store's day. `held_out` adds the faults and benign cases kept out of tuning (ADR 014).
+def generate_store_day(seed: int, day: Date, store_id: str, feeds_root: Path, held_out: bool = False,
+                       stuck_defrost: bool = False) -> dict:
+    """One store's day. `held_out` adds the faults and benign cases kept out of tuning (ADR 014);
+    `stuck_defrost` adds the stuck defrost to the held-out faults drawn from (ADR 015).
 
     The held-out draws come from a stream of their own, so the base plan, and every number
-    recorded from it, is the same with or without them.
+    recorded from it, is the same with or without them. Without `stuck_defrost` the held-out
+    draws are the same as before it existed, so seeds 6-25 are the days ADR 014 scored.
     """
     plan = stream(seed, f"incidents:{store_id}")
     variant = stream(seed, f"held-out:{store_id}") if held_out else None
@@ -477,16 +508,20 @@ def generate_store_day(seed: int, day: Date, store_id: str, feeds_root: Path, he
     faulted = plan.choice(coolers)
     fault_start = plan.randrange(11 * 60, 18 * 60)        # during trading hours
     fault_repair = fault_start + plan.randrange(70, 190)  # someone notices and fixes it
-    cause, door, blip = "compressor_failure", None, None
+    cause, door, blip, stuck = "compressor_failure", None, None, None
     if variant:
-        # ASSUMPTIONS, no source (ADR 014): how each held-out fault and blip behaves.
-        cause = variant.choice(["compressor_failure", "door_ajar", "compressor_failure_overnight"])
+        # ASSUMPTIONS, no source (ADRs 014, 015): how each held-out fault and blip behaves.
+        causes = ["compressor_failure", "door_ajar", "compressor_failure_overnight"]
+        cause = variant.choice(causes + ["stuck_defrost"] if stuck_defrost else causes)
         if cause == "compressor_failure_overnight":
             fault_start = variant.randrange(0, 5 * 60)                       # nobody in the store
             fault_repair = OPEN_HOUR * 60 + variant.randrange(15, 91)         # found after opening
         elif cause == "door_ajar":
             fault_repair = fault_start + variant.randrange(120, 301)          # shut 2-5 hours later
             door = (fault_start, fault_repair, variant.uniform(2.5, 6.0), variant.uniform(30.0, 60.0))
+        elif cause == "stuck_defrost":
+            # The first defrost from 06:00-14:00 on, fixed 1-3 hours after it should have ended.
+            stuck = (variant.randrange(6 * 60, 14 * 60), variant.randrange(60, 181))
         blip_start = variant.randrange(0, 24 * 60 - 90)
         blip = (blip_start, blip_start + variant.randrange(10, 26))           # off 10-25 minutes
 
@@ -494,16 +529,19 @@ def generate_store_day(seed: int, day: Date, store_id: str, feeds_root: Path, he
     readings_written = 0
     for asset_id in coolers:
         is_faulted = asset_id == faulted
-        fault = (fault_start, fault_repair) if is_faulted and door is None else None
-        readings, excursions = build_cooler_series(
+        fault = (fault_start, fault_repair) if is_faulted and door is None and stuck is None else None
+        readings, excursions, states, stuck_window = build_cooler_series(
             seed, day, store_id, asset_id, fault,
-            door=door if is_faulted else None, blip=None if is_faulted else blip)
-        write_cooler_csv(sensors_dir, store_id, asset_id, readings)
-        readings_written += len(readings)
+            door=door if is_faulted else None, blip=None if is_faulted else blip, stuck=stuck if is_faulted else None)
+        write_cooler_csv(sensors_dir, store_id, asset_id, readings, states)
+        readings_written += len(readings) + len(states)
         benign.extend(excursions)
 
         if not is_faulted:
             continue
+        if stuck_window:
+            # A stuck defrost is a fault from the minute it should have ended (ADR 015).
+            fault_start, fault_repair = stuck_window[1], stuck_window[2]
         # detectable_at comes from the data we just wrote: the first reading at or above
         # the limit after the fault began. Never modelled, so the label cannot drift.
         started = midnight + timedelta(minutes=fault_start)
@@ -529,6 +567,7 @@ def generate_store_day(seed: int, day: Date, store_id: str, feeds_root: Path, he
                 "peak_c": round(max(v for _, v in window), 2),  # this fault's peak, not a defrost's
                 "minutes_above_limit": _minutes_at_risk(readings, started),
                 "cause": cause,
+                **({"defrost_started_at": (midnight + timedelta(minutes=stuck_window[0])).isoformat()} if stuck_window else {}),
             },
         ))
 
@@ -592,7 +631,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--held-out", action="store_true",
                         help="Add the faults and benign cases kept out of tuning (ADR 014): door ajar, "
                              "overnight failure, two exports missing, a power blip, a zero-sales export.")
+    parser.add_argument("--stuck-defrost", action="store_true",
+                        help="With --held-out: a defrost whose heater stays on is one of the cooler faults "
+                             "drawn from (ADR 015). Never used for tuning.")
     args = parser.parse_args(argv)
+    if args.stuck_defrost and not args.held_out:
+        parser.error("--stuck-defrost adds to the held-out faults: give --held-out too")
 
     feeds_root = args.out / "feeds" / args.date.isoformat()
     truth_root = args.out / "truth" / args.date.isoformat()
@@ -600,7 +644,8 @@ def main(argv: list[str] | None = None) -> int:
     truth_root.mkdir(parents=True, exist_ok=True)
 
     results = [
-        generate_store_day(args.seed, args.date, f"STORE-{n:03d}", feeds_root, held_out=args.held_out)
+        generate_store_day(args.seed, args.date, f"STORE-{n:03d}", feeds_root, held_out=args.held_out,
+                           stuck_defrost=args.stuck_defrost)
         for n in range(args.first_store, args.first_store + args.stores)
     ]
     systems_root = args.out / "systems" / args.date.isoformat()
@@ -628,6 +673,7 @@ def main(argv: list[str] | None = None) -> int:
         "date": args.date.isoformat(),
         "seed": args.seed,
         "held_out": args.held_out,
+        "stuck_defrost": args.stuck_defrost,
         "stores": [r["store_id"] for r in results],
         "pos_files": sum(r["pos_files"] for r in results),
         "pos_rows": sum(r["pos_rows"] for r in results),
@@ -648,9 +694,10 @@ def main(argv: list[str] | None = None) -> int:
             "prices standing in for grocery prices.",
             "Cooler thermal model (baseline, cycling, fault ramp) is MODELLED, not fitted: "
             "no public supermarket cooler telemetry was found. Defrost length and rise are "
-            "from manufacturers' documents (ADR 014).",
-            "Held-out faults (door ajar, overnight failure, power blip, zero-sales export): "
-            "MODELLED, no source.",
+            "from manufacturers' documents (ADR 014). The defrost state rows are the "
+            "controller's, as a monitoring system would log them (ADR 015).",
+            "Held-out faults (door ajar, overnight failure, power blip, zero-sales export, "
+            "stuck defrost): MODELLED, no source.",
             "Staff rota, headcount and call-outs (sim/schedule.py): not measured.",
         ],
     }, indent=2) + "\n")

@@ -189,7 +189,7 @@ def start_kafka():
     inside the container can be given one as its own port; only the host side of the mapping is free-
     chosen. With the listener on the free port itself, one start in nine stopped 2 s in (2026-11-28).
     """
-    subprocess.run(["docker", "rm", "-f", KAFKA], capture_output=True)
+    subprocess.run(["docker", "rm", "-f", "-v", KAFKA], capture_output=True)
     settings = {"KAFKA_HEAP_OPTS": "-Xmx256m -Xms256m", "KAFKA_NODE_ID": "1", "KAFKA_PROCESS_ROLES": "broker,controller",
                 "KAFKA_LISTENERS": "CONTROLLER://:29093,HOST://:19092,INSIDE://:19093",
                 "KAFKA_ADVERTISED_LISTENERS": f"HOST://127.0.0.1:{kafka_port},INSIDE://localhost:19093",
@@ -218,7 +218,7 @@ def broker_ready():
 
 def start_postgres():
     """PostgreSQL with compose.yaml's image on a free local port; then the schema, by the real `CloudService migrate`."""
-    subprocess.run(["docker", "rm", "-f", POSTGRES], capture_output=True)
+    subprocess.run(["docker", "rm", "-f", "-v", POSTGRES], capture_output=True)
     # The password by name only: docker reads its value from this environment, so it is on no command line.
     subprocess.run(["docker", "run", "-d", "--name", POSTGRES, "-p", f"127.0.0.1:{pg_port}:5432", "-e", "POSTGRES_PASSWORD",
                     "-e", "POSTGRES_USER=storebridge_admin", "-e", "POSTGRES_DB=storebridge", postgres_image],
@@ -708,8 +708,11 @@ try:
             return any(a["rule"] == "missing_export" and utc(a["from"]) == utc(i["started_at"]) for a in raised)
         return any(a["rule"] == "cooler_warm" and a["asset"] == i["asset_id"]
                    and utc(i["detectable_at"]) <= utc(a["at"]) <= utc(i["ended_at"]) + timedelta(minutes=120) for a in raised)
-    check("run 4b: the cloud's own rules raised the day's labelled incidents",
-          len(truth) == 2 and all(found(i) for i in truth),
+    # Besides those, exactly one alert for each till file with rows set aside: the two made above.
+    others = sorted((a["rule"], a["asset"]) for a in raised if a["rule"] not in ("cooler_warm", "missing_export"))
+    check("run 4b: the cloud's own rules raised the day's labelled incidents, and one alert per file with quarantined rows",
+          len(truth) == 2 and all(found(i) for i in truth)
+          and others == sorted([("rows_quarantined", BAD_QUOTE), ("rows_quarantined", LONG_LINE)]),
           f"{sum(map(found, truth))} of {len(truth)} labelled incidents alerted; {len(raised)} alerts in all: "
           + ", ".join(sorted(f"{a['rule']} {a['asset']}" for a in raised)))
 
@@ -734,7 +737,7 @@ finally:
             proc.kill()
     if quiet:
         quiet.close()
-    subprocess.run(["docker", "rm", "-f", KAFKA, POSTGRES], capture_output=True)
+    subprocess.run(["docker", "rm", "-f", "-v", KAFKA, POSTGRES], capture_output=True)
     shutil.rmtree(work, ignore_errors=True)
 
 print(f"{sum(results)}/{len(results)} checks passed" + ("; stopped at the crash, the later checks were not run" if crashed else ""))

@@ -243,7 +243,7 @@ sh("docker", "compose", "stop")
 # A state folder in memory must stop the agent at startup, and its container with it: /tmp is a
 # tmpfs in compose.yaml. Without an init as PID 1 the crash never ended (the agent spun at 100% CPU).
 probe = "storebridge-state-on-tmpfs"
-sh("docker", "rm", "-f", probe)
+sh("docker", "rm", "-f", "-v", probe)
 sh("docker", "compose", "run", "-d", "--no-deps", "--name", probe, "-e", "EdgeAgent__StateFolder=/tmp", "edge-agent", check=True)
 probe_started = time.time()
 while time.time() - probe_started < 30 and sh("docker", "inspect", "--format", "{{.State.Running}}", probe).stdout.strip() == "true":
@@ -251,7 +251,7 @@ while time.time() - probe_started < 30 and sh("docker", "inspect", "--format", "
 probe_took = time.time() - probe_started
 running, code = sh("docker", "inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", probe).stdout.split()
 said = sh("docker", "logs", probe)
-sh("docker", "rm", "-f", probe)
+sh("docker", "rm", "-f", "-v", probe)
 check("refuses a state folder in memory (tmpfs), and its container stops",
       running == "false" and code != "0" and "is on tmpfs (Ram)" in said.stdout + said.stderr,
       f"exit code {code} after {probe_took:.1f} s" if running == "false" else "still running after 30 s")

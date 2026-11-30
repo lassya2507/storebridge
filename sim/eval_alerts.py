@@ -1,9 +1,11 @@
-"""Score the alert rules against the simulator's labelled incidents (ADR 014). All data is simulated.
+"""Score the alert rules against the simulator's labelled incidents (ADRs 014, 015). All data is simulated.
 
 Usage (from the repo root):
-  python3 -I sim/eval_alerts.py "$PWD" tune       seeds 1-5: score every candidate N and pick one
-  python3 -I sim/eval_alerts.py "$PWD" held-out   seeds 6-25 with the held-out faults, at the N in
-                                                  src/CloudService/appsettings.json; exit 1 below a target
+  python3 -I sim/eval_alerts.py "$PWD" tune       seeds 1-25 (6-25 with ADR 014's held-out faults, spent
+                                                  since their results were read): score every candidate N, pick one
+  python3 -I sim/eval_alerts.py "$PWD" held-out   seeds 26-45 with the held-out faults and the stuck defrost,
+                                                  never tuned on, at the N in src/CloudService/appsettings.json;
+                                                  exit 1 below a target
 Needs Docker (one Kafka and one PostgreSQL, the images compose.yaml pins) and the .NET SDK.
 
 Each seed's store-day is a store of its own (seed 6 is STORE-006). The real edge agent reads it, the
@@ -31,9 +33,9 @@ from pathlib import Path
 root, split = Path(sys.argv[1]), sys.argv[2]
 assert split in ("tune", "held-out"), "split: tune or held-out"
 DAY = "2026-11-23"
-SEEDS = range(1, 6) if split == "tune" else range(6, 26)
-CANDIDATES = [15, 30, 45, 60, 90]  # minutes, frozen in ADR 014 before tuning
-# Frozen in ADR 014 before any scoring; checked on the held-out seeds only.
+SEEDS = range(1, 26) if split == "tune" else range(26, 46)  # ADR 015
+CANDIDATES = [15, 30, 45, 60, 90]  # minutes, frozen in ADR 014 before tuning, again in ADR 015
+# Frozen in ADR 014 before any scoring, kept in ADR 015; checked on the held-out seeds only.
 TARGETS = {"cooler_warm": {"recall": 0.95, "precision": 0.90}, "missing_export": {"recall": 0.95, "precision": 0.95}}
 MATCH_AFTER_END = timedelta(minutes=120)
 PARALLEL_AGENTS = 5
@@ -84,7 +86,7 @@ def sql(query):
 
 def start_stack():
     """Kafka and PostgreSQL with compose.yaml's images on free local ports; the topic; the schema by the real migrate."""
-    run("docker", "rm", "-f", KAFKA, POSTGRES)
+    run("docker", "rm", "-f", "-v", KAFKA, POSTGRES)
     settings = {"KAFKA_HEAP_OPTS": "-Xmx256m -Xms256m", "KAFKA_NODE_ID": "1", "KAFKA_PROCESS_ROLES": "broker,controller",
                 "KAFKA_LISTENERS": "CONTROLLER://:29093,HOST://:19092,INSIDE://:19093",
                 "KAFKA_ADVERTISED_LISTENERS": f"HOST://127.0.0.1:{kafka_port},INSIDE://localhost:19093",
@@ -120,7 +122,9 @@ def generate(seed):
     """The seed's store-day, in its own folder: feeds/ for the agent, truth/ for this script only."""
     out = work / f"seed-{seed}"
     args = ["--seed", str(seed), "--date", DAY, "--stores", "1", "--first-store", str(seed), "--out", str(out)]
-    made = run(sys.executable, "-m", "sim.run", *args, *(["--held-out"] if split == "held-out" else []), cwd=root)
+    # Seeds 6-25 carry ADR 014's held-out faults, now tuning data; seeds 26-45 add the stuck defrost.
+    flags = (["--held-out"] if seed >= 6 else []) + (["--stuck-defrost"] if split == "held-out" else [])
+    made = run(sys.executable, "-m", "sim.run", *args, *flags, cwd=root)
     if made.returncode:
         sys.exit(f"the simulator failed for seed {seed}:\n{made.stderr}")
     return out
@@ -294,7 +298,7 @@ try:
             print(f"N = {minutes}:")
             for kind in TARGETS:
                 show(kind, results[minutes][kind])
-        # Frozen in ADR 014: the highest cooler F1; a tie goes to the smaller N.
+        # Frozen in ADRs 014 and 015: the highest cooler F1; a tie goes to the smaller N.
         pick = max(CANDIDATES, key=lambda n: (results[n]["cooler_warm"]["f1"], -n))
         print(f"\nPICK: N = {pick} (cooler F1 {results[pick]['cooler_warm']['f1']})")
         report = {"split": split, "seeds": list(SEEDS), "candidates": results, "pick": pick}
@@ -322,7 +326,7 @@ try:
     out.write_text(json.dumps(report, indent=2, default=str) + "\n")
     print(f"\n{out.relative_to(root)} written; {time.monotonic() - started:.0f} s in all")
 finally:
-    run("docker", "rm", "-f", KAFKA, POSTGRES)
+    run("docker", "rm", "-f", "-v", KAFKA, POSTGRES)
     subprocess.run(["rm", "-rf", str(work)])
 
 sys.exit(1 if failed else 0)

@@ -2,9 +2,70 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** **item 6**, the SignalR dashboard, the last Must item: the cloud service pushes
-each new alert (the `alerts` table, ADR 014) live to a React + TypeScript page, read through
-`storebridge_reader`, one store at a time. Then item 7, and the demo in `docs/demo-plan.md`.
+**Next step:** **item 6**, the store dashboard (`docs/demo-plan.md` item 1), the last Must item,
+in slices that each work on their own: first each new alert (the `alerts` table, ADRs 014–015,
+four rules) pushed live over SignalR to a React + TypeScript page, read through
+`storebridge_reader`, one store at a time; then cooler temperatures against the limit, the
+data-health panel, and sales per half hour. Then item 7, and the rest of the demo plan.
+
+---
+
+## Sun Nov 29, 2026 (late night) — a defrost-aware cooler rule; alerts for files not stored
+
+### Built
+
+- ADR 015 (accepted), its protocol written at 22:28 EST before any code or run: rule A no longer
+  counts time the cooler's controller reports a defrost, for at most 40 minutes a defrost. Seeds
+  6–25 became tuning data (their results were read); seeds 26–45 are the new held-out set, with a
+  fault never tuned on, a stuck defrost.
+- Simulator: the controller's defrost state in each cooler file (`defrost_active`: its state at
+  midnight, then each change); `--stuck-defrost` (with `--held-out`). The edge agent needed no
+  change: it passes any numeric metric through.
+- Cloud: rule C (`file_not_read`, warning: a file rejected whole, too large, refused or empty) and
+  rule D (`rows_quarantined`, info, with that read's count), ADR 014 decision 6. Before them, a
+  till update that renamed a column would have lost every export with no alert: rule B counts a
+  rejected file as received. `RuleOptions.DefrostMaxMinutes`.
+- Tests: 15 new rule tests (one runs the renamed column through the real edge parser, outbox and
+  envelope into the cloud); 5 new simulator tests; the real run now also checks one quarantine
+  alert per broken till file. Mutations A11–A21 and G7–G10.
+- Roadmap (Google Doc, the master): Status cells for items 5, 6 and the alert-eval row.
+
+### Measured
+
+- Tests 22:51–22:52 EST: `dotnet test` 276/276; `pytest sim/tests/` 74/74; no vulnerable packages.
+- Mutations: `cloud-rules` 21/21 caught (22:33–22:37 EST), `sim-generator` 10/10 (22:40–22:41 EST);
+  every default target 217/217 (23:11–23:29 EST, after the disk incident below), then
+  `docker_check.py` 24/24 again (23:29–23:32 EST).
+- Seeds 1–25 compared with the committed simulator's output (22:40 EST): 815 files, 0 differ once
+  the defrost rows are taken out.
+- Tune, seeds 1–25 (22:42–22:47 EST): N = 45 again; 11 false alarms at N = 15, all power blips.
+- Held out, seeds 26–45 (22:47–22:51 EST): cooler 20/20, 0 false alarms, stuck defrost 6/6;
+  exports 26/26, 0 false; median 47.5 minutes to detect, max 89. Table in ADR 015.
+- Real run, `python3 -I tools/run_agent.py "$PWD"` (22:52–22:56 EST): 33/33; the cloud's own rules
+  raised 4 alerts, the day's 2 labelled incidents and one `rows_quarantined` for each broken till
+  file (`pos_bad_quote.csv`, `pos_long_line.csv`).
+- `python3 -I tools/docker_check.py "$PWD"` (22:56–22:59 EST): 24/24; 12,160 events, 18 more than
+  item 5d's (the coolers' defrost states); PostgreSQL 50.6 MiB (peak 139), cloud 66.1 MiB (peak 74).
+
+### Learned
+
+- A held-out set is spent once its results are read; a fix needs fresh seeds and a new fault.
+- The fix left N where it was: power blips, not defrosts, set the floor. 0 in 20 does not prove
+  precision improved on 1 in 20.
+- "Received" and "stored" are different facts; a rule built on one needs a rule for the other.
+
+### Broke and fixed
+
+- The label checks read every row of a cooler file as a temperature; with defrost rows in the
+  file they now read `air_temperature_c` only, and the defrost states are kept out of the list
+  the labels are computed from.
+- The first full mutation run stopped at 23:05 EST with the disk full (1.8 GiB free), no summary
+  written, one mutation left in `FileDropSetup.cs` (restored from git). A cause found on the way:
+  the evaluation and the real run removed their Kafka and PostgreSQL containers but not the
+  containers' anonymous volumes, about 2 GB from tonight's six runs alone. Now `docker rm -f -v`;
+  the real run after the fix (23:07–23:11 EST, 33/33) left none (140 dangling volumes before and
+  after). The six already leaked (2,016 MB by `docker system df -v`) were removed on Nov 30 at
+  01:21 EST; 134 older dangling volumes (794 MB) are kept, as nothing shows they are this repo's.
 
 ---
 

@@ -378,6 +378,16 @@ TARGETS = {
             '"peak_c": round(max(v for _, v in window), 2),', '"peak_c": round(max(float(r["value"]) for r in readings), 2),'),
         "G6 a defrost inside a fault disclosed as benign": (
             "        excursions = [e for e in excursions if not (e.started_at < hi and lo < e.ended_at)]\n", ""),
+        # ADR 015: the controller's defrost state and the stuck defrost.
+        "G7 the stuck defrost changes the spent seeds": (
+            'cause = variant.choice(causes + ["stuck_defrost"] if stuck_defrost else causes)',
+            'cause = variant.choice(causes + ["stuck_defrost"])'),
+        "G8 no defrost states in the feed": (
+            "writer.writerows(sorted(readings + states, key=lambda r: r[\"timestamp\"]))", "writer.writerows(readings)"),
+        "G9 the controller reports a stuck defrost ended on time": (
+            "math.sin(math.pi * into / defrost_minutes), True", "math.sin(math.pi * into / defrost_minutes), minute < stuck_window[1]"),
+        "G10 a stuck defrost labelled from its start": (
+            "fault_start, fault_repair = stuck_window[1], stuck_window[2]", "fault_start, fault_repair = stuck_window[0], stuck_window[2]"),
     }),
     "cloud-envelope": ("src/CloudService/Ingest/Envelope.cs", "EnvelopeTests", {
         "E1 StoreId not checked against the Kafka key": ("if (storeId != storeKey)", "if (storeId == null)"),
@@ -449,7 +459,7 @@ TARGETS = {
     "cloud-rules": ("src/CloudService/Alerts/AlertRules.cs", "AlertRulesTests", {
         "A1 warm means above the limit, not at it": (">= $2 AS warm", "> $2 AS warm"),
         "A2 a minute more than N needed": (
-            "WHERE r.warm AND r.at >= s.evidence_from + make_interval", "WHERE r.warm AND r.at > s.evidence_from + make_interval"),
+            "), interval '0') >= make_interval(mins => $3::int)", "), interval '0') > make_interval(mins => $3::int)"),
         "A3 a cold reading does not start the count again": ("count(*) FILTER (WHERE NOT warm)", "count(*) FILTER (WHERE false)"),
         "A4 a value that is not a number reaches the cast": (
             "(CASE WHEN jsonb_typeof(data->'Value') = 'number' THEN (data->'Value')::numeric END) >= $2", "(data->'Value')::numeric >= $2"),
@@ -460,6 +470,23 @@ TARGETS = {
         "A8 the grace ignored": ("WHERE s.slot + make_interval(mins => $5::int) <= s.now", "WHERE s.slot <= s.now"),
         "A9 a 12-hour clock in the file name": ("'YYYYMMDD_HH24MI'", "'YYYYMMDD_HHMI'"),
         "A10 an alert stored twice": (" ON CONFLICT DO NOTHING\", connection, tx);", "\", connection, tx);"),
+        # The defrosts the controller reports (ADR 015).
+        "A11 reported defrosts ignored": ("            WHERE defrosting\n", "            WHERE false\n"),
+        "A12 a defrost that never ends excused for ever": (
+            "least(ended, started + make_interval(mins => $4::int)) AS ended", "ended"),
+        "A13 each repeated 1 starts the defrost again": ("WHERE before IS DISTINCT FROM state", "WHERE true"),
+        "A14 a 2 read as the end of a defrost": ("FROM states WHERE state IN (0, 1)) s", "FROM states WHERE state IS NOT NULL) s"),
+        "A15 a defrost before the run excused in full": ("greatest(d.started, s.evidence_from)", "d.started"),
+        "A16 a reading inside a defrost excuses all of it": ("sum(least(d.ended, r.at) - ", "sum(d.ended - "),
+        "A17 one cooler's defrost excuses its neighbour": (
+            "WHERE d.store_id = r.store_id AND d.asset_id = r.asset_id AND", "WHERE d.store_id = r.store_id AND"),
+        # Files that came but were not read, and rows set aside.
+        "A18 a rejected file (a renamed column) raises nothing": (
+            "IN ('Rejected', 'TooLarge', 'Refused', 'Empty')", "IN ('TooLarge', 'Refused', 'Empty')"),
+        "A19 a duplicate file alerted": (
+            "IN ('Rejected', 'TooLarge', 'Refused', 'Empty')", "IN ('Rejected', 'TooLarge', 'Refused', 'Empty', 'Duplicate')"),
+        "A20 quarantined rows raise nothing": ("(data->'Quarantined')::numeric END) > 0", "(data->'Quarantined')::numeric END) > 1000000"),
+        "A21 the file rules never run": ("        yield return (FileNotReadSql, Stores);\n", ""),
     }),
     "cloud-kafka": ("src/CloudService/Ingest/KafkaSource.cs", "KafkaSettingsTests", {
         "K1 Kafka's automatic store left on": ("EnableAutoOffsetStore = false,", "EnableAutoOffsetStore = true,"),

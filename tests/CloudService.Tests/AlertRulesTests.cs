@@ -15,7 +15,7 @@ public sealed class AlertRulesTests(PostgresFixture postgres)
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
     private static readonly DateTimeOffset Day = new(2026, 11, 23, 0, 0, 0, TimeSpan.Zero);
-    private static readonly RuleOptions TenMinutes = new() { CoolerMinutes = 10 };
+    private static readonly RuleOptions TenMinutes = new() { CoolerMinutes = 10, DefrostMaxMinutes = 40 };
     private long _offset;
 
     private static DateTimeOffset At(int hour, int minute) => Day.AddHours(hour).AddMinutes(minute);
@@ -37,11 +37,16 @@ public sealed class AlertRulesTests(PostgresFixture postgres)
 
     private static string[] Repeat(string value, int times) => [.. Enumerable.Repeat(value, times)];
 
-    private KafkaMessage Received(string store, DateTimeOffset slot, int lines = 12)
+    /// <summary>The cooler controller's defrost state, as one more metric in the cooler feed (ADR 015).</summary>
+    private KafkaMessage Defrost(string store, string cooler, DateTimeOffset at, string value) => Message(store, "SensorReading", "Cooler",
+        $"cooler_{store}_{cooler}.csv",
+        $$"""{"IdempotencyKey":"k","StoreId":"{{store}}","AssetId":"{{cooler}}","Metric":"defrost_active","Value":{{value}},"OccurredAtUtc":"{{at:O}}","SourceFile":"c.csv","SourceRow":1}""");
+
+    private KafkaMessage Received(string store, DateTimeOffset slot, int lines = 12, string outcome = "Processed", int quarantined = 0)
     {
         var file = $"pos_{store}_{slot:yyyyMMdd_HHmm}.csv";
         return Message(store, Outbox.FileReceivedType, "POS", file,
-            $$"""{"StoreId":"{{store}}","Source":"{{file}}","Outcome":"Processed","Lines":{{lines}},"Quarantined":0,"SizeBytes":900,"LastWriteUtc":"{{slot:O}}"}""");
+            $$"""{"StoreId":"{{store}}","Source":"{{file}}","Outcome":"{{outcome}}","Lines":{{lines}},"Quarantined":{{quarantined}},"SizeBytes":900,"LastWriteUtc":"{{slot:O}}"}""");
     }
 
     private KafkaMessage Sale(string store, DateTimeOffset at) => Message(store, "PosLine", "POS", "pos.csv",
@@ -127,6 +132,93 @@ public sealed class AlertRulesTests(PostgresFixture postgres)
         Assert.Equal((At(5, 0), At(5, 10)), (alert.EvidenceFrom, alert.RaisedAt)); // the two odd readings are skipped, not cold
     }
 
+    // --- defrosts the controller reports (ADR 015) ---
+
+    /// <summary>20 minutes of defrost inside a warm run: not counted, and it does not end the run. Its neighbour has no defrost rows.</summary>
+    [Fact]
+    public async Task A_reported_defrost_is_not_counted_and_does_not_end_the_warm_run()
+    {
+        await using var db = await postgres.DatabaseAsync();
+
+        var alerts = await Find(db, TenMinutes, [
+            .. Readings("STORE-001", "COOLER-01", At(5, 0), Repeat("6.4", 36)),
+            Defrost("STORE-001", "COOLER-01", At(5, 6), "1"), Defrost("STORE-001", "COOLER-01", At(5, 26), "0"),
+            .. Readings("STORE-001", "COOLER-02", At(5, 0), Repeat("6.4", 36))]);
+
+        Assert.Equal([("COOLER-01", At(5, 0), At(5, 30)), ("COOLER-02", At(5, 0), At(5, 10))],
+            alerts.OrderBy(a => a.AssetId).Select(a => (a.AssetId, a.EvidenceFrom, a.RaisedAt)));
+    }
+
+    /// <summary>ADR 014's held-out false alarm: a blip ran into a defrost. Warm 27 minutes, 20 of them defrosting.</summary>
+    [Fact]
+    public async Task A_short_warm_spell_around_a_defrost_raises_nothing()
+    {
+        await using var db = await postgres.DatabaseAsync();
+
+        var alerts = await Find(db, TenMinutes, [
+            .. Readings("STORE-001", "COOLER-01", At(5, 0), [.. Repeat("7.2", 28), .. Repeat("3.0", 5)]),
+            Defrost("STORE-001", "COOLER-01", At(5, 4), "1"), Defrost("STORE-001", "COOLER-01", At(5, 24), "0")]);
+
+        Assert.Empty(alerts);
+    }
+
+    /// <summary>A heater that stays on: the defrost counts for 40 minutes, then the time counts, reported once or every minute.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_defrost_that_never_ends_counts_again_after_its_longest(bool reportedEveryMinute)
+    {
+        await using var db = await postgres.DatabaseAsync();
+        IEnumerable<KafkaMessage> states = reportedEveryMinute
+            ? Enumerable.Range(0, 91).Select(m => Defrost("STORE-001", "COOLER-01", At(5, 0).AddMinutes(m), "1")).ToList()
+            : [Defrost("STORE-001", "COOLER-01", At(5, 0), "1")];
+
+        var alert = Assert.Single(await Find(db, TenMinutes,
+            [.. Readings("STORE-001", "COOLER-01", At(5, 0), Repeat("9.5", 91)), .. states]));
+
+        Assert.Equal((At(5, 0), At(5, 50)), (alert.EvidenceFrom, alert.RaisedAt));
+    }
+
+    /// <summary>Untrusted input: a 2 or a word is ignored; it neither starts a defrost nor ends one.</summary>
+    [Fact]
+    public async Task A_defrost_value_other_than_0_or_1_is_ignored()
+    {
+        await using var db = await postgres.DatabaseAsync();
+
+        var alert = Assert.Single(await Find(db, TenMinutes, [
+            .. Readings("STORE-001", "COOLER-01", At(5, 0), Repeat("6.0", 41)),
+            Defrost("STORE-001", "COOLER-01", At(5, 0), "1"), Defrost("STORE-001", "COOLER-01", At(5, 5), "2"),
+            Defrost("STORE-001", "COOLER-01", At(5, 6), "\"on\""), Defrost("STORE-001", "COOLER-01", At(5, 20), "0")]));
+
+        Assert.Equal(At(5, 30), alert.RaisedAt);
+    }
+
+    /// <summary>A defrost from 04:50 to 05:10 and a warm run from 05:00: only its 10 minutes inside the run are left out.</summary>
+    [Fact]
+    public async Task A_defrost_that_began_before_the_warm_run_is_left_out_only_from_the_run_start()
+    {
+        await using var db = await postgres.DatabaseAsync();
+
+        var alert = Assert.Single(await Find(db, TenMinutes, [
+            .. Readings("STORE-001", "COOLER-01", At(4, 45), [.. Repeat("3.0", 15), .. Repeat("6.0", 31)]),
+            Defrost("STORE-001", "COOLER-01", At(4, 50), "1"), Defrost("STORE-001", "COOLER-01", At(5, 10), "0")]));
+
+        Assert.Equal((At(5, 0), At(5, 20)), (alert.EvidenceFrom, alert.RaisedAt));
+    }
+
+    /// <summary>A sensor reporting every 20 minutes: a reading inside a defrost is judged on the defrost so far, not all of it.</summary>
+    [Fact]
+    public async Task A_reading_inside_a_defrost_leaves_out_only_the_defrost_so_far()
+    {
+        await using var db = await postgres.DatabaseAsync();
+
+        var alert = Assert.Single(await Find(db, TenMinutes, [
+            Reading("STORE-001", "COOLER-01", At(5, 0), "6.0"), Reading("STORE-001", "COOLER-01", At(5, 20), "6.0"),
+            Defrost("STORE-001", "COOLER-01", At(5, 15), "1"), Defrost("STORE-001", "COOLER-01", At(5, 30), "0")]));
+
+        Assert.Equal(At(5, 20), alert.RaisedAt); // 20 minutes warm, 5 of them defrosting
+    }
+
     [Fact]
     public async Task A_slot_with_no_file_raises_one_alert_at_its_time_plus_the_grace()
     {
@@ -178,6 +270,77 @@ public sealed class AlertRulesTests(PostgresFixture postgres)
             Sale("STORE-001", new DateTimeOffset(1999, 1, 1, 12, 0, 0, TimeSpan.Zero))]);
 
         Assert.Equal(At(19, 0), Assert.Single(alerts).EvidenceFrom);
+    }
+
+    // --- files that came but were not read, and rows set aside ---
+
+    /// <summary>The file came, so it is not missing; but none of its rows were stored, so it is not quietly accepted either.</summary>
+    [Theory]
+    [InlineData("Rejected", true)]
+    [InlineData("TooLarge", true)]
+    [InlineData("Refused", true)]
+    [InlineData("Empty", true)]
+    [InlineData("Duplicate", false)]
+    [InlineData("Processed", false)]
+    public async Task A_file_received_but_not_read_raises_one_warning_and_is_not_also_missing(string outcome, bool alerts)
+    {
+        await using var db = await postgres.DatabaseAsync();
+
+        var found = await Find(db, TenMinutes, [
+            .. ExportsExcept("STORE-001", At(19, 0)), Received("STORE-001", At(19, 0), lines: 0, outcome: outcome),
+            Reading("STORE-001", "COOLER-01", At(23, 59), "3.0")]);
+
+        Assert.Equal(alerts, found.Count == 1);
+        Assert.All(found, a => Assert.Equal(("STORE-001", AlertRules.FileNotRead, "pos_STORE-001_20261123_1900.csv", "warning"),
+            (a.StoreId, a.Rule, a.AssetId, a.Severity)));
+        Assert.All(found, a => Assert.Contains($"\"outcome\": \"{outcome}\"", a.Detail, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Quarantined_rows_raise_one_alert_per_read_with_that_reads_count()
+    {
+        await using var db = await postgres.DatabaseAsync();
+
+        var alert = Assert.Single(await Find(db, TenMinutes, [
+            .. ExportsExcept("STORE-001", At(19, 0)), Received("STORE-001", At(19, 0), lines: 11, quarantined: 2),
+            Reading("STORE-001", "COOLER-01", At(23, 59), "3.0")]));
+
+        Assert.Equal((AlertRules.RowsQuarantined, "pos_STORE-001_20261123_1900.csv", "info"), (alert.Rule, alert.AssetId, alert.Severity));
+        Assert.Contains("\"quarantined\": 2", alert.Detail, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The renamed column end to end, through the real parts: the edge's parser rejects the till's
+    /// file, its outbox records it, the envelope carries it, and the cloud raises the alert.
+    /// </summary>
+    [Fact]
+    public async Task A_till_file_with_a_renamed_column_reaches_the_cloud_as_a_file_not_read_alert()
+    {
+        await using var db = await postgres.DatabaseAsync();
+        var state = Directory.CreateTempSubdirectory("storebridge-renamed-");
+        try
+        {
+            const string file = "pos_STORE-001_20261123_1900.csv";
+            var csv = "Invoice,StockCode,Description,Quantity,InvoiceDate,UnitPrice,Customer ID,Country\n"
+                + "00132700001,4087,TOMATOES ON THE VINE 500G,2,2026-11-23 19:03:00,3.27,,United Kingdom\n";
+            using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(csv));
+            var parsed = EdgeAgent.Pos.PosCsvParser.Parse(stream, new EdgeAgent.Pos.PosColumnMap(), "STORE-001", file, TimeZoneInfo.Utc);
+            Assert.True(parsed.FileRejected);
+
+            using var outbox = new Outbox(state.FullName, "STORE-001", TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+            outbox.SaveFileRead<EdgeAgent.Pos.PosLine>("POS", new EdgeAgent.FileDrop.LedgerEntry($"/drop/{file}", csv.Length,
+                new DateTime(2026, 11, 23, 19, 0, 4, DateTimeKind.Utc), "aa11", EdgeAgent.FileDrop.FileOutcome.Rejected,
+                parsed.RejectedReason, DateTimeOffset.UtcNow), read: null);
+            var sent = Assert.Single(outbox.Unsent(10));
+
+            var alert = Assert.Single(await Find(db, TenMinutes, [Messages.Raw("STORE-001", OutboxSender.Envelope(sent, "STORE-001"), 0)]));
+
+            Assert.Equal((AlertRules.FileNotRead, file), (alert.Rule, alert.AssetId));
+        }
+        finally
+        {
+            state.Delete(recursive: true);
+        }
     }
 
     [Fact]

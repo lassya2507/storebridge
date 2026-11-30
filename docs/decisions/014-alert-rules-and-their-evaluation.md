@@ -2,7 +2,8 @@
 
 - **Date:** 2026-11-29
 - **Status:** accepted 2026-11-29; every number under "Frozen before tuning" was written before any
-  rule ran, and N before any held-out seed was generated
+  rule ran, and N before any held-out seed was generated; rule A made defrost-aware, and seeds 6–25
+  turned into tuning data, by ADR 015
 
 ## Context
 
@@ -43,6 +44,12 @@ so an alert within an hour of the first warm reading leaves time to save the foo
    and no file of that slot's name was received. The schedule comes from configuration. Nothing is
    inferred from sales volume or from who was working.
 5. **The simulator's defrosts come from the sources above, for every seed, before tuning.**
+6. **Files that came but were not stored are alerted too** (added 2026-11-29). Rule B counts any
+   received file as arrived, so without these a till update that renamed a column would lose every
+   export without a word. **Rule C, file not read (warning):** the agent rejected the file whole (a
+   mapped column missing), or it was too large, refused or empty. **Rule D, rows quarantined
+   (info):** a read that set rows aside (ADR 012), with that read's own count from its arrival
+   event. No thresholds, so nothing to tune; tested, not scored.
 
 ## Frozen before tuning
 

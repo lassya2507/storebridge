@@ -172,7 +172,7 @@ def check_cooler_labels(run_dir: Path, truth: dict) -> None:
         with path.open(newline="", encoding="utf-8") as fh:
             readings = [
                 (datetime.strptime(r["timestamp"], "%Y-%m-%dT%H:%M:%SZ"), float(r["value"]))
-                for r in csv.DictReader(fh)
+                for r in csv.DictReader(fh) if r["metric"] == "air_temperature_c"
             ]
 
         started = datetime.fromisoformat(incident["started_at"])
@@ -291,6 +291,81 @@ def test_a_power_blip_is_disclosed_never_labelled(held_out_truth: dict):
     faulted = {(i["store_id"], i["asset_id"]) for i in held_out_truth["incidents"] if i["kind"] == KIND_COOLER_WARM}
     assert blips, "no blip crossed the limit: precision against blips would go untested"
     assert all((b["store_id"], b["asset_id"]) not in faulted for b in blips)
+
+
+def read_states(path: Path) -> list[tuple[datetime, str]]:
+    with path.open(newline="", encoding="utf-8") as fh:
+        return [(datetime.strptime(r["timestamp"], "%Y-%m-%dT%H:%M:%SZ"), r["value"])
+                for r in csv.DictReader(fh) if r["metric"] == "defrost_active"]
+
+
+def test_the_controllers_defrost_state_is_in_the_feed(run_dir: Path, truth: dict):
+    """ADR 015: its state at midnight, then each change; each defrost 20-40 minutes, every disclosed one inside one."""
+    defrosts = []
+    for path in sorted(run_dir.glob(f"feeds/{DAY.isoformat()}/*/sensors/cooler_*.csv")):
+        states = read_states(path)
+        assert states[0][0] == datetime.combine(DAY, datetime.min.time()), path.name
+        assert all(a[1] != b[1] for a, b in zip(states, states[1:])), "only changes are written"
+        ons = [(ts, path.name) for ts, v in states if v == "1"]
+        for (start, value), (end, _) in zip(states, states[1:]):
+            if value == "1" and start > states[0][0]:
+                assert 20 <= (end - start).total_seconds() / 60 <= 40, path.name
+                defrosts.append((path.name, start, end))
+        assert len(ons) >= 3, path.name  # four a day, one perhaps running over midnight
+    for b in truth["benign_excursions"]:
+        name = f"cooler_{b['store_id']}_{b['asset_id']}.csv"
+        start, end = datetime.fromisoformat(b["started_at"]), datetime.fromisoformat(b["ended_at"])
+        assert any(n == name and s <= start and end <= e for n, s, e in defrosts), b
+
+
+# --- the stuck defrost (ADR 015): held out, never used for tuning ---
+
+@pytest.fixture(scope="module")
+def stuck_dir(tmp_path_factory) -> Path:
+    out = tmp_path_factory.mktemp("stuck")
+    assert main(["--seed", str(HELD_OUT_TEST_SEED), "--date", DAY.isoformat(), "--stores", "12",
+                 "--held-out", "--stuck-defrost", "--out", str(out)]) == 0
+    return out
+
+
+@pytest.fixture(scope="module")
+def stuck_truth(stuck_dir: Path) -> dict:
+    return json.loads((stuck_dir / "truth" / DAY.isoformat() / "incidents.json").read_text())
+
+
+def test_stuck_defrost_days_keep_honest_labels(stuck_dir: Path, stuck_truth: dict):
+    check_cooler_labels(stuck_dir, stuck_truth)
+    check_missing_exports(stuck_dir, stuck_truth)
+    check_benign(stuck_truth)
+    causes = {i["ground_truth"]["cause"] for i in stuck_truth["incidents"] if i["kind"] == KIND_COOLER_WARM}
+    assert causes == {"compressor_failure", "door_ajar", "compressor_failure_overnight", "stuck_defrost"}
+
+
+def test_a_stuck_defrost_is_reported_until_fixed_and_labelled_from_when_it_should_have_ended(stuck_dir: Path, stuck_truth: dict):
+    stuck = [i for i in stuck_truth["incidents"] if i["ground_truth"].get("cause") == "stuck_defrost"]
+    assert stuck
+    for i in stuck:
+        began = datetime.fromisoformat(i["ground_truth"]["defrost_started_at"])
+        should_have_ended, fixed = datetime.fromisoformat(i["started_at"]), datetime.fromisoformat(i["ended_at"])
+        assert 20 <= (should_have_ended - began).total_seconds() / 60 <= 40, i["incident_id"]  # a normal defrost's length
+        assert 60 <= (fixed - should_have_ended).total_seconds() / 60 <= 180, i["incident_id"]
+        states = read_states(stuck_dir / "feeds" / DAY.isoformat() / i["store_id"] / "sensors" / f"cooler_{i['store_id']}_{i['asset_id']}.csv")
+        after = [s for s in states if s[0] >= began]
+        assert after[:2] == [(began, "1"), (fixed, "0")], i["incident_id"]  # the controller says defrost until the fix
+
+
+def test_the_stuck_defrost_needs_the_held_out_flag(tmp_path: Path):
+    with pytest.raises(SystemExit):
+        main(["--seed", "1", "--date", DAY.isoformat(), "--stuck-defrost", "--out", str(tmp_path)])
+
+
+def test_spent_held_out_seeds_are_the_days_adr_014_scored(tmp_path: Path):
+    """Seeds 6-25 are tuning data now (ADR 015): without --stuck-defrost they must be the same days.
+    ADR 014's one false alarm, STORE-021 COOLER-01, was a power blip from 04:07 into the 04:21 defrost."""
+    assert main(["--seed", "21", "--date", DAY.isoformat(), "--first-store", "21", "--held-out", "--out", str(tmp_path)]) == 0
+    benign = json.loads((tmp_path / "truth" / DAY.isoformat() / "incidents.json").read_text())["benign_excursions"]
+    starts = {(b["asset_id"], b["cause"], datetime.fromisoformat(b["started_at"]).strftime("%H:%M")) for b in benign}
+    assert {("COOLER-01", "power_blip", "04:07"), ("COOLER-01", "scheduled_defrost", "04:21")} <= starts
 
 
 def test_benign_excursions_are_disclosed_and_unlabelled(truth: dict):

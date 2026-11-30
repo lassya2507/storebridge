@@ -801,3 +801,26 @@ one taught three more things:
 | `count(*) FILTER (WHERE NOT warm) OVER (PARTITION BY … ORDER BY at ROWS UNBOUNDED PRECEDING)` | a running count that numbers each warm streak | `itertools.groupby(readings, key=warm)` |
 | `generate_series(first, last, interval '30 minutes')` | every expected slot of a day | `pandas.date_range(first, last, freq="30min")` |
 | `INSERT … SELECT … ON CONFLICT DO NOTHING` | store what the rule finds; again, nothing new | `INSERT … ON CONFLICT DO NOTHING` through psycopg |
+
+### A defrost-aware rule, and a held-out set used once (ADR 015)
+
+- **A held-out set is spent once you read it.** ADR 014's held-out run showed a blip running into
+  a defrost. Changing the rule and scoring it on the same seeds would grade it on its own
+  homework, so seeds 6–25 became tuning data and seeds 26–45, with a new fault, were generated
+  only after N was picked again.
+- **Use the signal the equipment already has.** The cooler's controller knows when it is
+  defrosting; shop controllers already hold their own alarm back around a defrost (Carel's d8).
+  The rule stops counting while a defrost is reported, but only for 40 minutes, so a defrost that
+  never ends (a stuck heater) still alarms: 6 of 6 held out.
+- **A fix can leave the headline number alone.** N stayed 45: the false alarms at shorter N are
+  power blips, which no defrost signal explains. 0 false alarms in 20 held-out days does not prove
+  precision improved on ADR 014's 1 in 20; the intervals overlap.
+- **Received is not stored.** A file the edge rejects whole (a till update renamed a column) still
+  counts as arrived for the missing-export rule. Rule C alerts on it; rule D on rows quarantined.
+- **Check that "the same seeds" really are the same.** All 815 files of seeds 1–25 were compared
+  with the committed simulator's output: identical, once the new defrost rows are taken out.
+
+| SQL | What it is | Python equivalent |
+| --- | --- | --- |
+| `lag(state) OVER (…) … WHERE before IS DISTINCT FROM state` | keep only the rows where a state changes | `[b for a, b in zip(rows, rows[1:]) if a != b]` |
+| `least(lead(at) OVER (…), at + interval '40 minutes')` | each defrost's end: the next change, capped (`least` skips a NULL) | `min(x for x in (next_at, at + cap) if x)` |
