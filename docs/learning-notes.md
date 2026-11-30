@@ -959,3 +959,31 @@ one taught three more things:
 | `vi.fn()`, `vi.mock("@microsoft/signalr")` | fakes for a function and for a whole module | `unittest.mock.Mock`, `mock.patch("module")` |
 | `render(<App/>)`, `screen.findByText` | the page in a simulated browser (jsdom), found as a user would | a test client plus an HTML parser |
 | `fetch(url, { method: "POST" })` | an HTTP request; the browser adds the cookie | `requests.post(url)` with a session |
+
+### The dashboard in Compose, and in a real browser (item 6a4, ADR 016)
+
+- **A simulated browser is not a browser.** jsdom runs the page's code but enforces no Content
+  Security Policy and opens no real WebSocket. Playwright drives Google Chrome itself, so "nothing
+  refused under the policy" and "the rings came over the WebSocket" are things Chrome reported, not
+  things assumed. The check was broken on purpose (a policy that refuses the stylesheet) to see it fail.
+- **Measure the whole path, once, end to end.** From the replayer writing the reading that raised
+  the alert, through the agent, Kafka, the cloud, PostgreSQL's notice and SignalR, to Chrome showing
+  it: 4.4 s. Both times come from one machine's clock (Docker's log timestamp and the browser's).
+- **Build the page inside the image.** A Node stage runs `npm ci` and the build from the lock file,
+  so the image never carries whatever page happened to be on someone's disk. `.dockerignore` keeps
+  `node_modules` (154 MB) and the local build out of the build context: `**/` matches at any depth.
+- **A Compose override file** adds or changes services without copying the main file:
+  `-f compose.yaml -f compose.demo.yaml` merges them, lists added, settings replaced.
+- **A volume in memory, owned by the right user.** A fresh named volume belongs to root; a non-root
+  container cannot write to it. The demo's live folder is a tmpfs volume created with
+  `uid=65534` (nobody), at most 64 MiB. The agent's own state stays on disk: it refuses tmpfs.
+- **Kestrel's request limit.** By default a request body may be 30 MB, which any client can make the
+  server buffer. 16 KiB is far more than a sign-in needs; past it the answer is 413. Tests in memory
+  (TestServer) skip Kestrel, so the check is against the real container.
+
+| Tool | What it is | Python equivalent |
+| --- | --- | --- |
+| Playwright `page.on("websocket")`, `framereceived` | watch the browser's WebSocket and its messages | Selenium with Chrome DevTools logging |
+| `page.addInitScript` + `securitypolicyviolation` | code run in the page before its own, to record what the browser refused | a browser extension, or CDP events |
+| `docker compose -f a.yaml -f b.yaml` | one system from two files, the second overriding | none built in: a merged dict of two YAML files |
+| `ConfigureKestrel(k => k.Limits.MaxRequestBodySize = …)` | refuse a large body with 413 | `client_max_body_size` in nginx, or Starlette middleware |

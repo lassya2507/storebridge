@@ -4,7 +4,7 @@ Usage (from the repo root):  python3 -I tools/mutate.py "$PWD" [target ...]
 Targets: scanner, ledger, connector, csv, outbox, sender, kafka-setup, options, worker, sensor-parser,
 timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all of these);
 real-run-sender, real-run-publisher, real-run-consumer, real-run-replay (through tools/run_agent.py, about
-5 minutes a bug: only when named).
+5 minutes a bug), demo-policy (through tools/demo_check.py in Chrome, about 3 minutes): only when named.
 Dashboard page (npm): page-alerts, page-dashboard, page-signin, page-api, page-live, page-build, page-check.
 Simulator: sim-generator, replay. Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-alerts,
 cloud-schema-code, cloud-consumer, cloud-rules, cloud-kafka, cloud-setup, cloud-dashboard, cloud-store-reader,
@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 REAL_RUN = "tools/run_agent.py"
+DEMO = "tools/demo_check.py"  # the replayed day in Chrome; about 3 minutes a bug
 TARGETS = {
     "scanner": ("src/EdgeAgent/FileDrop/DropFolderScanner.cs", "DropFolderScannerTests", {
         "M1 ready on first sighting": (
@@ -242,6 +243,9 @@ TARGETS = {
     "real-run-replay": ("sim/replay.py", REAL_RUN, {
         "P1 readings not held back a tick, through run 5": (
             "readings_until = min([previous or clock, *(e.slot for e in due)])", "readings_until = clock"),
+    }),
+    "demo-policy": ("src/CloudService/Dashboard/DashboardApp.cs", DEMO, {
+        "X1 the policy refuses the page's stylesheet": ("style-src 'self'; img-src", "style-src 'none'; img-src"),
     }),
     "kafka-setup": ("src/EdgeAgent/Sending/KafkaSetup.cs", "KafkaSetupTests", {
         "Q1 plaintext without being allowed": (
@@ -680,7 +684,7 @@ TARGETS = {
 }
 
 root = Path(sys.argv[1])
-chosen = sys.argv[2:] or [t for t, (_, tests, _) in TARGETS.items() if tests != REAL_RUN]
+chosen = sys.argv[2:] or [t for t, (_, tests, _) in TARGETS.items() if tests not in (REAL_RUN, DEMO)]
 
 
 def project(rel: str) -> str:
@@ -693,7 +697,7 @@ def build(p: str) -> list[str]:
 
 
 for p in sorted({project(TARGETS[t][0]) for t in chosen
-                 if TARGETS[t][1] != REAL_RUN and not TARGETS[t][1].endswith(".py") and not TARGETS[t][1].startswith("npm:")}):
+                 if TARGETS[t][1] not in (REAL_RUN, DEMO) and not TARGETS[t][1].endswith(".py") and not TARGETS[t][1].startswith("npm:")}):
     base = subprocess.run(build(p), capture_output=True, text=True)
     if base.returncode:
         sys.exit(f"the unmutated {p} does not build; fix that first:\n" + base.stdout[-800:])
@@ -709,8 +713,8 @@ for target in chosen:
                 assert original.count(old) == 1, f"{name}: pattern found {original.count(old)} times"
                 mutated = mutated.replace(old, new)
             src.write_text(mutated)
-            if test_class == REAL_RUN:  # it builds the agent itself; a mutation that does not build fails the run
-                r = subprocess.run([sys.executable, "-I", str(root / REAL_RUN), str(root)], capture_output=True, text=True, timeout=900)
+            if test_class in (REAL_RUN, DEMO):  # each builds what it runs; a mutation that does not build fails the run
+                r = subprocess.run([sys.executable, "-I", str(root / test_class), str(root)], capture_output=True, text=True, timeout=1500)
                 failed = re.findall(r"^FAIL  (.+)$", r.stdout, re.M)  # each with its numbers
                 verdict = ("CAUGHT by " + "; ".join(failed) if failed else "SURVIVED" if r.returncode == 0
                            else "RUN FAILED (mutation not tested)\n" + (r.stdout + r.stderr)[-600:])

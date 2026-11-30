@@ -1,10 +1,12 @@
 # StoreBridge, one command: `docker compose up --build`.
 # The edge agent as it would run in a store, a simulated scheduling API for it to call, one Kafka
-# broker that its events are sent to, and the cloud service that stores them in PostgreSQL.
+# broker that its events are sent to, the cloud service that stores them in PostgreSQL, and the
+# store dashboard at http://127.0.0.1:8080 (sign in as STORE-001 with DASHBOARD_STORE_KEY).
+# To watch the day happen instead of arriving at once, add compose.demo.yaml (see that file).
 #
 # Before the first run, generate a store-day (simulated data) and the secrets:
 #   .venv/bin/python -m sim.run --seed 1 --date 2026-11-23 --stores 1
-#   cp .env.example .env   # then set the four secrets in it (see the file)
+#   cp .env.example .env   # then set the five secrets in it (see the file)
 
 x-hardening: &hardening
   # The image's filesystem is read-only, every Linux capability is dropped, and no process can
@@ -213,9 +215,43 @@ services:
         condition: service_completed_successfully
       kafka-init:
         condition: service_completed_successfully
-    # No `ports:` yet: its API and SignalR come in item 6.
+    # No `ports:`: it only reads Kafka and writes PostgreSQL.
+
+  # The store dashboard (ADR 016): the page, its API and the live hub, logged in as
+  # storebridge_reader, which PostgreSQL holds to one store per transaction. It never gets the admin
+  # or the ingest password. The only published port, on this machine only.
+  dashboard:
+    <<: *hardening
+    init: true
+    build:
+      context: .
+      dockerfile: src/CloudService/Dockerfile
+    image: storebridge-cloud:dev
+    command: ["serve"]
+    # Measured 2026-11-30: 40 MiB after the day, peak 73 MiB (docker_check); 42 MiB, peak 48 MiB with
+    # Chrome connected through a replayed day (demo_check). The cap leaves room for many open pages.
+    mem_limit: 256m
+    environment:
+      ConnectionStrings__Reader: Host=postgres;Database=storebridge;Username=storebridge_reader;Password=${CLOUD_READER_PASSWORD:?set it in .env (see .env.example)};SSL Mode=Disable;GSS Encryption Mode=Disable
+      CloudService__Dashboard__StoreKeys__STORE-001: ${DASHBOARD_STORE_KEY:?set it in .env (see .env.example)}
+      CloudService__Dashboard__KeysFolder: /var/lib/storebridge-dashboard
+      CloudService__Dashboard__PageFolder: /app/wwwroot
+      # Plain HTTP, so the cookie has no Secure flag: this machine only (the port below). TLS in Azure.
+      CloudService__Dashboard__AllowInsecureHttp: "true"
+      ASPNETCORE_URLS: http://+:8080
+    volumes:
+      # The keys that encrypt the session cookie: a restart keeps everyone signed in.
+      - dashboard-keys:/var/lib/storebridge-dashboard
+    tmpfs:
+      - /tmp
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      cloud-migrate:
+        condition: service_completed_successfully
 
 volumes:
   agent-state:
   kafka-data:
   postgres-data:
+  dashboard-keys:

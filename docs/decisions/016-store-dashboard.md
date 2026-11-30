@@ -4,7 +4,7 @@
 - **Status:** proposed 2026-11-30, decisions agreed before any code; built in slices (item 6): a1 the
   API and the store check (decisions 1, 2, 3, 5), a2 the live notice and the hub (4; built
   2026-11-30 for alerts; the stored batch's notice comes with slice b, the first panel that reads
-  events), a3 the page (3, 6; built 2026-11-30), a4 Compose and the real run
+  events), a3 the page (3, 6; built 2026-11-30), a4 Compose, the demo and a real browser (built 2026-11-30)
 
 ## Context
 
@@ -45,7 +45,8 @@ whether the data is flowing, and sales. Its constraints:
    session, takes its store from the cookie, has no method a page can call, uses WebSockets only,
    shares the API's rate limit and closes when the session ends.
 5. **Rate limits** (assumptions, in configuration): 5 sign-in tries and 120 API requests a minute
-   per client address; 429 beyond them.
+   per client address; 429 beyond them. A request body over 16 KiB is refused (413): a sign-in is
+   about 60 bytes, and Kestrel would otherwise take 30 MB a request.
 6. **Front end:** React 19, TypeScript 6, Vite 8, Microsoft's SignalR client; Vitest with Testing
    Library; Playwright for one real-browser check. npm packages: exact versions, a committed lock
    file, `npm ci`, and the newest release at least 7 days old that fits the rest, unless a fix we
@@ -56,6 +57,13 @@ whether the data is flowing, and sales. Its constraints:
    scripts for a year, never a source map. The list shown is always the server's newest alerts; the
    page remembers only which keys it has seen, to mark what arrived while it was open as new. Times
    are shown in UTC until stores carry their time zone.
+
+7. **In Compose** (a4): `dashboard`, from the cloud image, whose Node stage builds the page from the
+   lock file; hardened like the other services, 256 MiB, the cookie keys on a volume, the only
+   published port (127.0.0.1:8080). `compose.demo.yaml` adds the replayer (ADR 017) for the live
+   demo. `tools/demo_check.py` runs that demo in Google Chrome through Playwright, in CI too: the
+   browser's own refusals under the policy, the hub's WebSocket and the time from evidence written
+   to alert on screen are measured in a real browser, which jsdom cannot do.
 
 ## Alternatives considered
 
@@ -76,6 +84,9 @@ whether the data is flowing, and sales. Its constraints:
   alert for good. **Polling:** the reader sees one store per transaction, so one query per store
   every few seconds, changed or not. **A Kafka topic for alerts:** a topic and a consumer group for
   a few rows a day.
+- **Playwright's own Chromium:** another 150–300 MB to download on the development Mac and on every
+  CI run; the Google Chrome both already have (158 on each) is what store PCs run. **The demo's
+  checks in docker_check.py:** that run needs the whole day at once; the demo needs it over time.
 - **TypeScript 7** (the new native compiler): typescript-eslint 8.74.0 supports TypeScript below
   6.1 only, and its React hooks rules catch the stale-subscription bugs a live page invites.
 
@@ -133,9 +144,20 @@ real clock (`DateTimeOffset.UtcNow` in ASP.NET Core 10.0.15's `HttpConnectionMan
   (@typescript-eslint/parser 8.74.0). The build: 3 files, 286.6 KiB (the script 87 KB gzipped).
   Vitest 45 tests; `python3 -I tools/mutate.py "$PWD" page-alerts page-dashboard page-signin
   page-api page-live page-build page-check` (13:54:21–13:55:37 EST): 27 bugs, 27 caught.
-- Not measured yet: the page in a real browser under this policy, its WebSocket included (a4,
-  Playwright).
-- The size of an alerts answer: [fill in in a4, from the real run's alerts].
+- a4 (2026-11-30): `python3 -I tools/docker_check.py "$PWD"` (14:39:26–14:43:57 EST): 27/27, the
+  dashboard's included: logged in as the reader only; the page under its policy; another store 404,
+  a foreign Origin 403, a 100 KB body 413; a session kept across a restart; 40 MiB after the day,
+  peak 73 MiB. `python3 -I tools/demo_check.py "$PWD"` (14:45:52–14:48:45 EST, replay 300x, 5 s
+  tick): 5/5 in Google Chrome 158: no violation under the policy (0 events, 0 console messages); one
+  WebSocket to the hub, 2 rings, no polling; both alerts appeared while the page was open, the warm
+  cooler 64.5 s and the missing export 138.3 s after it went live; **4.4 s from the replayer writing
+  the reading that raised the warm-cooler alert to the alert on screen** (Docker's log time and the
+  browser's, one machine's clock); dashboard 41.7 MiB, peak 48 MiB. Again on the final code
+  (15:01:51–15:04:36 EST): 5/5, **4.0 s**, peak 52 MiB. A policy refusing the stylesheet (X1,
+  `python3 -I tools/mutate.py "$PWD" demo-policy`, 14:49–14:52 EST) failed the check, as it must.
+- The size of an alerts answer: **529 bytes** for the real day's two alerts (docker_check, 14:43 EST;
+  530 in the demo, its `created_at` one digit longer). At the cap of 200 alerts that is about 53 KB
+  (arithmetic, not measured).
 
 **Known limits:**
 
@@ -160,6 +182,9 @@ real clock (`DateTimeOffset.UtcNow` in ASP.NET Core 10.0.15's `HttpConnectionMan
   Marking alerts handled for everyone is a write, and waits for sign-in and roles.
 - Rate limits count per client address; behind a proxy, every client shares one unless forwarded
   headers are trusted.
+- The local demo is plain HTTP on 127.0.0.1, so its cookie has no `Secure` flag; TLS and the
+  `__Host-` cookie come with the Azure deployment. A fresh demo needs `down -v`: the agent remembers
+  the files it read, and a replayed day with the same bytes is a duplicate.
 - The `Origin` check compares with the request's `Host`. A proxy that rewrites `Host` makes every
   browser request fail with 403 (closed, not open), so the deployment must pass it through.
 - A notice that comes while the listener is reconnecting is lost; the ring after the reconnect makes

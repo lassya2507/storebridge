@@ -36,6 +36,12 @@ public static class DashboardApp
     /// <summary>Every URL that reads a store's data is under this prefix, and so passes the store check.</summary>
     public const string StoreRoutes = "/api/stores/{storeId}";
 
+    /// <summary>
+    /// The largest request body Kestrel takes, then 413: a sign-in is about 60 bytes, and the hub's
+    /// messages have their own 1 KB cap. Kestrel's default is 30 MB a request.
+    /// </summary>
+    public const long MaxRequestBodyBytes = 16 * 1024;
+
     /// <summary>The live hub (<see cref="StoreHub"/>): it carries no data, so it needs no store in its URL.</summary>
     public const string HubPath = "/hub";
 
@@ -63,6 +69,7 @@ public static class DashboardApp
     public static async Task<WebApplication> BuildAsync(string[] args, string contentRoot, Action<WebApplicationBuilder>? before = null, CancellationToken ct = default)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = args, ContentRootPath = contentRoot });
+        builder.WebHost.ConfigureKestrel(kestrel => kestrel.Limits.MaxRequestBodySize = MaxRequestBodyBytes); // checked in docker_check
         before?.Invoke(builder);
         AddServices(builder);
         var app = builder.Build();

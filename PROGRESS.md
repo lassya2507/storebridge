@@ -2,18 +2,68 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** item 6 slice **a4**: Compose `dashboard` service (`serve`, reader password and store
-keys only, a keys volume, 127.0.0.1:8080, the image building its own page in a Node stage, memory
-measured) and the replayer for the one-command demo; Playwright for the page in a real browser
-under its Content Security Policy, WebSocket included (not yet proven); docker_check and the real
-run extended; measure an alerts answer's size and "evidence written → alert on screen". Then slices
-b (the stored batch's notice joins then), c (the backlog status first, its design proposed before
-building) and d. Later, if wanted: shorten run 5 (now 1 min 16 s of the real run).
+**Next step:** item 6 slice **b**: each cooler's temperature against the 5 °C limit, with defrosts
+and alerts marked; the consumer's stored-batch notice ("events STORE-001") joins then, with the
+panel that reads events. Propose its design first. Then c (the backlog status first, its design
+proposed before building) and d (sales per half hour). Later, if wanted: shorten run 5 (now 1 min
+16 s of the real run). `.env` needs `DASHBOARD_STORE_KEY` before `docker compose up` works (see
+.env.example).
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Mon Nov 30, 2026 (afternoon, late) — item 6a4: the dashboard in Compose, and in a real browser
+
+### Built
+
+- The cloud image builds the page in a Node 26.13.1 stage (pinned by digest) from the lock file, and
+  makes the dashboard's keys folder for its non-root user. `.dockerignore`: `**/node_modules/` and
+  the local wwwroot.
+- `compose.yaml`: `dashboard` (`serve`, reader login only, the store key, keys on a volume, the page
+  from /app/wwwroot, 256 MiB, the only published port: 127.0.0.1:8080). `.env.example`: a fifth
+  secret, `DASHBOARD_STORE_KEY`. `serve` refuses a request body over 16 KiB (413).
+- `compose.demo.yaml`: the replayer writes the day into an in-memory volume owned by nobody; the
+  agent reads it with a 2 s tick and 1 s settle, starting once the replayer's folders exist.
+- `tools/demo_check.py` + `src/dashboard-web/e2e/demo.spec.ts` (Playwright 1.65.1, Google Chrome as
+  installed, no browser downloaded): the replayed day at 300x through the whole system, watched in
+  Chrome. CI job "Demo in a real browser". `docker_check.py`: 3 more checks and the dashboard in 4.
+- Mutation X1 (`demo-policy`, through the demo): a policy that refuses the stylesheet.
+
+### Measured
+
+- `python3 -I tools/demo_check.py "$PWD"` (14:45:52–14:48:45 EST): 5/5 in Google Chrome 158. No
+  violation under the policy; one WebSocket to the hub, 2 rings, no polling; both alerts appeared
+  while the page was open, marked new; another store 404. **Evidence written → alert on screen:
+  4.4 s** for the warm cooler. Alerts answer 530 bytes. Dashboard 41.7 MiB, peak 48 MiB.
+- Again on the final code (15:01:51–15:04:36 EST): 5/5; **4.0 s**; 529 bytes; dashboard 44.2 MiB,
+  peak 52 MiB. Two runs so far: 4.4 s and 4.0 s.
+- `python3 -I tools/mutate.py "$PWD" demo-policy` (14:49:17–14:52:11 EST): X1 caught (1 violation
+  event, 1 console message).
+- Tests (14:52–14:53 EST): `dotnet test` 316/316; `pytest` 99/99; `npm test` 45/45; lint clean;
+  build 286.6 KiB, no source maps; `npm audit` 0 vulnerabilities.
+- `python3 -I tools/run_agent.py "$PWD"` (14:53:33–14:58:10 EST): 37/37.
+  `python3 -I tools/docker_check.py "$PWD"` (14:58:10–15:01:51 EST): 27/27; alerts answer 529 bytes
+  for the day's 2 alerts; agent 95.7 MiB, Kafka 384.4 MiB (peak 399), PostgreSQL 55.6 MiB (peak
+  144), cloud 76.3 MiB (peak 83), dashboard 60.7 MiB (peak 67).
+- Disk: `docker builder prune` freed 5.35 GB inside Docker's disk (macOS's free space did not change:
+  Docker Desktop's disk file does not shrink by itself).
+
+### Learned
+
+- A browser check that passes proves nothing until it has failed: the refused stylesheet showed the
+  policy watch works.
+- Docker's log timestamps and the browser's clock are the same machine's, so one end-to-end time
+  can be measured without changing the pipeline.
+- A tmpfs volume with `uid=` gives a non-root container a writable shared folder without root.
+
+### Broke and fixed
+
+- The "no ports published" check now reads "only the dashboard's, on this machine"; the login check
+  tells containers apart by their address, since the dashboard's reader login is now there too.
 
 ---
 

@@ -26,6 +26,9 @@ dist/
 build/
 # The dashboard page as built by src/dashboard-web (npm run build); the image builds its own.
 src/CloudService/wwwroot/
+# Playwright's own output from tools/demo_check.py.
+test-results/
+playwright-report/
 
 # --- Local data and editor/OS files ---
 *.db

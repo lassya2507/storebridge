@@ -1,9 +1,10 @@
-"""Run the agent, Kafka and the cloud service in Docker Compose from scratch and check what they can and cannot do.
+"""Run the agent, Kafka, the cloud service and the dashboard in Docker Compose from scratch and check what they can and cannot do.
 
 Usage (from the repo root):  python3 -I tools/docker_check.py "$PWD"
 Needs Docker running and the simulator output (.venv/bin/python -m sim.run --seed 1 --date 2026-11-23).
 Deletes the volumes first, so each run starts clean. Takes about four minutes.
-Uses the four secrets in .env.example from the environment, or makes them up for this run (never written down).
+Uses the five secrets in .env.example from the environment, or makes them up for this run (never written down).
+The dashboard is reached as a browser would, on 127.0.0.1:8080; tools/demo_check.py drives a real one.
 The agent's image has no SQLite tools, so its outbox is read by a throwaway container: the pinned
 Python image the scheduling API runs on, the agent's volume, the agent's user, no network. The topic
 is read the same way, by Kafka's own console consumer in a throwaway container, so no Java tool runs
@@ -16,6 +17,8 @@ import secrets
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -45,7 +48,7 @@ expected = {name: (len(list(folder.glob("*.csv"))),
 # The scheduling system's shifts, counted from its own data: each should arrive once.
 expected_shifts = len(json.loads((root / "data/out/systems/2026-11-23/STORE-001/shifts.json").read_text())["shifts"])
 env = dict(os.environ)
-for secret in ("SCHEDULING_CLIENT_SECRET", "POSTGRES_PASSWORD", "CLOUD_INGEST_PASSWORD", "CLOUD_READER_PASSWORD"):
+for secret in ("SCHEDULING_CLIENT_SECRET", "POSTGRES_PASSWORD", "CLOUD_INGEST_PASSWORD", "CLOUD_READER_PASSWORD", "DASHBOARD_STORE_KEY"):
     env.setdefault(secret, secrets.token_urlsafe(32))
 results = []
 # One JSON value from PostgreSQL: the events' keys, then the repeats and rejects. The admin is not filtered by RLS.
@@ -105,6 +108,37 @@ def cloud():
 def read_only(service):
     """The container's root filesystem is mounted read-only (a write test proves nothing where the user owns no folder)."""
     return inside("awk '$2 == \"/\" {print $4}' /proc/mounts", service).stdout.startswith("ro")
+
+
+DASHBOARD = "http://127.0.0.1:8080"
+# What serve sends on every answer (src/CloudService/Dashboard/DashboardApp.cs).
+CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
+       "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
+
+def http(method, path, body=None, cookie=None, headers=None):
+    """One request to the dashboard from this machine, as a browser would make it: (status, headers, body)."""
+    request = urllib.request.Request(DASHBOARD + path, data=body, method=method,
+                                     headers={**(headers or {}), **({"Cookie": cookie} if cookie else {})})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as r:
+            return r.status, r.headers, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+    except OSError:
+        return None, None, b""
+
+
+def sign_in():
+    """The session cookie for STORE-001, or None."""
+    status, headers, _ = http("POST", "/api/session", json.dumps({"store": "STORE-001", "key": env["DASHBOARD_STORE_KEY"]}).encode(),
+                              headers={"Content-Type": "application/json"})
+    cookie = next((c for c in (headers.get_all("Set-Cookie") or []) if c.startswith("storebridge-session=")), None) if headers else None
+    return (cookie.split(";")[0], cookie) if status == 204 and cookie else (None, None)
+
+
+def ip(service):
+    return sh("docker", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", f"storebridge-{service}-1").stdout.strip()
 
 
 def wait_for(condition, timeout):
@@ -169,13 +203,39 @@ check("cloud: every message stored once in PostgreSQL (events + repeats + reject
       f"{len(held['keys']):,} events, {held['repeats']} repeats, {held['rejected']} rejected for {len(messages):,} messages, "
       f"{round(stored_at - started) if stored_at else '-'} s after start")
 migrated = sh("docker", "inspect", "--format", "{{.State.ExitCode}}", "storebridge-cloud-migrate-1").stdout.strip()
-sessions = sql("SELECT string_agg(DISTINCT usename, ',') FROM pg_stat_activity WHERE datname = 'storebridge' AND pid <> pg_backend_pid()")
+# Who each container is logged in as, told apart by its address on the Compose network.
+logins = {c: sql("SELECT coalesce(string_agg(DISTINCT usename, ','), '') FROM pg_stat_activity "
+                 f"WHERE datname = 'storebridge' AND client_addr = '{ip(c)}'") for c in ("cloud", "dashboard")}
 cloud_env = sh("docker", "inspect", "--format", "{{json .Config.Env}}", "storebridge-cloud-1").stdout
+dashboard_env = sh("docker", "inspect", "--format", "{{json .Config.Env}}", "storebridge-dashboard-1").stdout
 check("cloud: schema set by the one-shot migrate container (exit 0); the service logs in as storebridge_ingest only, "
-      "and has no admin password",
+      "the dashboard as storebridge_reader only; neither has the admin password, the dashboard not the ingest one",
       migrated == "0" and "Schema at version 2" in sh("docker", "logs", "storebridge-cloud-migrate-1").stdout
-      and sessions == "storebridge_ingest" and "ConnectionStrings__Admin" not in cloud_env and env["POSTGRES_PASSWORD"] not in cloud_env,
-      f"migrate exit code {migrated}; logged in: {sessions or 'nobody'}")
+      and logins == {"cloud": "storebridge_ingest", "dashboard": "storebridge_reader"}
+      and "ConnectionStrings__Admin" not in cloud_env + dashboard_env
+      and env["POSTGRES_PASSWORD"] not in cloud_env + dashboard_env and env["CLOUD_INGEST_PASSWORD"] not in dashboard_env,
+      f"migrate exit code {migrated}; logged in: cloud {logins['cloud'] or 'nobody'}, dashboard {logins['dashboard'] or 'nobody'}")
+
+# The dashboard, as a browser on this machine reaches it, once the rules have raised the day's alerts.
+wait_for(lambda: int(sql("SELECT count(*) FROM alerts") or 0) >= 2, 60)
+page_status, page_headers, page = http("GET", "/")
+script = re.search(rb'src="(/assets/[^"]+\.js)"', page)
+script_status = http("GET", script.group(1).decode())[0] if script else None
+cookie, set_cookie = sign_in()
+alerts_status, _, alerts_body = http("GET", "/api/stores/STORE-001/alerts", cookie=cookie)
+alerts = json.loads(alerts_body) if alerts_status == 200 else []
+other = http("GET", "/api/stores/STORE-002/alerts", cookie=cookie)[0]
+foreign = http("POST", "/api/session", b"{}", headers={"Content-Type": "application/json", "Origin": "http://evil.example"})[0]
+too_big = http("POST", "/api/session", b"{" + b" " * (100 * 1024) + b"}", headers={"Content-Type": "application/json"})[0]
+check("dashboard: the page on 127.0.0.1:8080 under its Content Security Policy; a sign-in opens STORE-001's alerts, "
+      "another store's answer 404, a foreign Origin 403, a 100 KB body 413",
+      page_status == 200 and page_headers["Content-Security-Policy"] == CSP and b'<div id="root">' in page and script_status == 200
+      and cookie is not None and "httponly" in set_cookie.lower() and "samesite=strict" in set_cookie.lower()
+      and alerts_status == 200 and {a["rule"] for a in alerts} >= {"cooler_warm", "missing_export"}
+      and other == 404 and foreign == 403 and too_big == 413,
+      f"page {page_status}, script {script_status}; alerts {alerts_status}: {len(alerts)} alerts in {len(alerts_body):,} bytes "
+      f"({', '.join(sorted(a['rule'] + ' ' + a['assetId'] for a in alerts))}); other store {other}, foreign Origin {foreign}, "
+      f"100 KB body {too_big}")
 # Once the edge marks an event sent, Kafka holds the only copy until the cloud stores it (ADR 013).
 described = sh("docker", "run", "--rm", "--network", "storebridge_default", "--entrypoint", "/opt/kafka/bin/kafka-configs.sh",
                kafka_image, "--bootstrap-server", "kafka:19092", "--entity-type", "topics", "--entity-name", "store-events",
@@ -212,31 +272,42 @@ check("answer key not reachable", "incidents" not in leak and "No such file" in 
 # Every published port of each container. Not `docker compose port`: for a port the image declares and
 # compose does not publish (PostgreSQL's 5432) it prints ":0", and it only asks about the port named.
 published = {s: sh("docker", "port", f"storebridge-{s}-1").stdout.strip()
-             for s in ("edge-agent", "scheduling-api", "kafka", "postgres", "cloud")}
-check("no ports published", not any(published.values()), "; ".join(f"{s}: {p}" for s, p in published.items() if p))
+             for s in ("edge-agent", "scheduling-api", "kafka", "postgres", "cloud", "dashboard")}
+check("no ports published but the dashboard's, on this machine only",
+      not any(p for s, p in published.items() if s != "dashboard") and published["dashboard"] == "8080/tcp -> 127.0.0.1:8080",
+      "; ".join(f"{s}: {p}" for s, p in published.items() if p))
+dash_uid, dash_limit = inside("id -u", "dashboard").stdout.strip(), inside("cat /sys/fs/cgroup/memory.max", "dashboard").stdout.strip()
+listener = sql("SELECT state || ' ' || (xact_start IS NULL)::text FROM pg_stat_activity WHERE application_name = 'storebridge-dashboard-listener'")
+check("dashboard: non-root, read-only image, no capabilities, memory capped at 256 MiB; its listener idle, never in a transaction",
+      dash_uid not in ("", "0") and read_only("dashboard") and "0000000000000000" in inside("grep CapEff /proc/1/status", "dashboard").stdout
+      and dash_limit == str(256 * 1024 * 1024) and listener == "idle true",
+      f"uid {dash_uid}, memory.max {dash_limit}, listener {listener or 'not connected'}")
 memory = {c: sh("docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", f"storebridge-{c}-1").stdout.strip()
-          for c in ("edge-agent", "kafka", "postgres", "cloud")}
-peak = {c: int(inside("cat /sys/fs/cgroup/memory.peak", c).stdout.strip() or 0) // 2**20 for c in ("kafka", "postgres", "cloud")}
+          for c in ("edge-agent", "kafka", "postgres", "cloud", "dashboard")}
+peak = {c: int(inside("cat /sys/fs/cgroup/memory.peak", c).stdout.strip() or 0) // 2**20 for c in ("kafka", "postgres", "cloud", "dashboard")}
 print(f"      machine type {inside('uname -m').stdout.strip()}; memory after the day: agent {memory['edge-agent']}, "
       f"Kafka {memory['kafka']} (peak {peak['kafka']} MiB), PostgreSQL {memory['postgres']} (peak {peak['postgres']} MiB), "
-      f"cloud {memory['cloud']} (peak {peak['cloud']} MiB)")
+      f"cloud {memory['cloud']} (peak {peak['cloud']} MiB), dashboard {memory['dashboard']} (peak {peak['dashboard']} MiB)")
 
 sh("docker", "compose", "stop", check=True)
 codes = {c: sh("docker", "inspect", "--format", "{{.State.ExitCode}}", f"storebridge-{c}-1").stdout.strip()
-         for c in ("edge-agent", "cloud", "postgres")}
-check("docker stop exits cleanly (agent, cloud service, PostgreSQL)", set(codes.values()) == {"0"},
+         for c in ("edge-agent", "cloud", "postgres", "dashboard")}
+check("docker stop exits cleanly (agent, cloud service, PostgreSQL, dashboard)", set(codes.values()) == {"0"},
       ", ".join(f"{c} {code}" for c, code in codes.items()))
 
 sh("docker", "compose", "start", check=True)
 time.sleep(75)  # two 30 s ticks: a restarted agent would have re-read and re-sent everything by now
+again_status = http("GET", "/api/session", cookie=cookie)[0]
+check("dashboard: a session from before the restart still opens (its cookie keys on their volume)", again_status == 200,
+      f"GET /api/session {again_status}")
 again, held_again = len(topic()), cloud()
 check("restart reads, sends and stores nothing again", state() == first and again == len(messages)
       and sorted(held_again["keys"]) == sorted(held["keys"]) and held_again["repeats"] == held["repeats"],
       ", ".join(f"{n} {len(first[n][0])} files" for n in FEEDS)
       + f", {shifts} shifts, {again:,} messages, {len(held_again['keys']):,} events in PostgreSQL")
-errors = [l for s in ("edge-agent", "cloud-migrate", "cloud") for l in sh("docker", "compose", "logs", s).stdout.splitlines()
+errors = [l for s in ("edge-agent", "cloud-migrate", "cloud", "dashboard") for l in sh("docker", "compose", "logs", s).stdout.splitlines()
           if "fail" in l.lower() or "error" in l.lower()]
-check("no errors in the logs (agent, migrate, cloud service)", not errors, f"{len(errors)} lines" + (f": {errors[0][:160]}" if errors else ""))
+check("no errors in the logs (agent, migrate, cloud service, dashboard)", not errors, f"{len(errors)} lines" + (f": {errors[0][:160]}" if errors else ""))
 
 sh("docker", "compose", "stop")
 

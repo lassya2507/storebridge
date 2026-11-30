@@ -11,6 +11,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build && node scripts/check-build.mjs",
     "test": "vitest run",
+    "e2e": "playwright test",
     "lint": "eslint ."
   },
   "dependencies": {
@@ -20,8 +21,10 @@
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
+    "@playwright/test": "1.65.1",
     "@testing-library/dom": "10.4.2",
     "@testing-library/react": "16.3.3",
+    "@types/node": "26.6.6",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.0",

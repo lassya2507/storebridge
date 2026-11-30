@@ -1,0 +1,58 @@
+# The demo: the simulated day replayed over time (sim/replay.py, ADR 017), so alerts appear on the
+# dashboard as the day happens. Added on top of compose.yaml:
+#   docker compose -f compose.yaml -f compose.demo.yaml down -v        # a fresh day: empties every volume
+#   docker compose -f compose.yaml -f compose.demo.yaml up --build
+# Then open http://127.0.0.1:8080 and sign in as STORE-001 with DASHBOARD_STORE_KEY from .env.
+# At 120x from 07:00 the day takes 8 min 40 s; the warm cooler shows about 3 minutes in, the missing
+# 19:00 export about 6. REPLAY_SPEED and REPLAY_TICK change the pace (the tick must stay longer than
+# the agent's settle time plus two of its ticks: 1 s + 2 x 2 s here).
+
+services:
+  # Writes the simulator's day into the live folder over time. The answer key (data/out/truth) is not mounted.
+  replayer:
+    image: python:3.14.10-slim-trixie@sha256:22eafb370920ad8b429e0aec3fff433e0669968519f5d60469d83729c138b28b
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    working_dir: /app
+    command: ["python", "-m", "sim.replay", "--source", "/data/feeds/2026-11-23", "--to", "/live/2026-11-23",
+              "--speed", "${REPLAY_SPEED:-120}", "--tick", "${REPLAY_TICK:-10}", "--from", "07:00"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./sim:/app/sim:ro
+      - ./data/out/feeds:/data/feeds:ro
+      - live:/live
+    healthcheck:
+      # Ready once the drop folders exist: the agent refuses to start without them.
+      test: ["CMD", "python", "-c", "import os, sys; sys.exit(not os.path.isdir('/live/2026-11-23/STORE-001/sensors'))"]
+      interval: 1s
+      timeout: 5s
+      retries: 30
+
+  edge-agent:
+    environment:
+      EdgeAgent__PosDrop__DropFolder: /live/2026-11-23/STORE-001/pos
+      EdgeAgent__CoolerDrop__DropFolder: /live/2026-11-23/STORE-001/sensors
+      # Quick enough for a day in minutes; a store keeps the defaults (a 30 s tick, 20 s settle).
+      EdgeAgent__HeartbeatSeconds: "2"
+      EdgeAgent__PosDrop__SettleSeconds: "1"
+      EdgeAgent__CoolerDrop__SettleSeconds: "1"
+    volumes:
+      - live:/live:ro
+    depends_on:
+      replayer:
+        condition: service_healthy
+
+volumes:
+  # The day as it arrives: in memory, owned by the replayer's user (nobody), at most 64 MiB (a store-day
+  # is about 1.5 MB). The agent's own state stays on its disk volume.
+  live:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=65534,gid=65534,mode=0755,size=64m"
