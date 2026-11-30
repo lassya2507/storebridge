@@ -1,0 +1,155 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { arrive, describe, keyOf, utcDayTime, type Alert } from "./alerts";
+import type { Api } from "./api";
+import type { Connect, LiveState } from "./live";
+
+const LIVE_TEXT: Record<LiveState, string> = {
+  connecting: "Connecting…",
+  live: "Live",
+  reconnecting: "Reconnecting…",
+  offline: "Offline: showing what was last read",
+};
+const SEVERITIES = new Set(["critical", "warning", "info"]);
+
+/**
+ * One store's alerts, kept current: read at once, then again on every ring from the hub and after
+ * every (re)connect (ADR 016, decision 4). The list is always the server's newest alerts; the page
+ * only remembers which keys it has seen, to mark the ones that arrived while it was open as new.
+ */
+export function Dashboard({ store, api, connect, onSignedOut }: { store: string; api: Api; connect: Connect; onSignedOut: () => void }) {
+  const [alerts, setAlerts] = useState<Alert[] | null>(null); // null until the first read
+  const [fresh, setFresh] = useState<ReadonlySet<string>>(new Set());
+  const [live, setLive] = useState<LiveState>("connecting");
+  const [readAt, setReadAt] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const known = useRef<ReadonlySet<string> | null>(null);
+  const freshNow = useRef<ReadonlySet<string>>(new Set());
+  const started = useRef(0); // reads started
+  const shown = useRef(0); // the newest read shown: an older answer that arrives late is dropped
+  const signedOut = useRef(onSignedOut);
+  useEffect(() => {
+    signedOut.current = onSignedOut;
+  });
+
+  // Each read is numbered; state changes only when its answer comes, in the callbacks.
+  const read = useCallback(() => {
+    const n = ++started.current;
+    api.alerts(store).then(
+      (got) => {
+        if (n < shown.current) return;
+        shown.current = n;
+        if (got === "signed-out") return signedOut.current();
+        const next = arrive(got, known.current, freshNow.current);
+        known.current = next.known;
+        freshNow.current = next.fresh;
+        setAlerts(got);
+        setFresh(next.fresh);
+        setReadAt(new Date().toISOString());
+        setFailed(false);
+      },
+      () => {
+        if (n >= shown.current) setFailed(true);
+      },
+    );
+  }, [api, store]);
+
+  useEffect(() => {
+    const connection = connect({
+      changed: (panel) => {
+        if (panel === "alerts") read();
+      },
+      connected: read,
+      state: setLive,
+    });
+    read();
+    return () => void connection.stop();
+  }, [connect, read]);
+
+  // Cut off from the hub: has the session ended (8 hours, or signed out elsewhere)?
+  useEffect(() => {
+    if (live !== "reconnecting" && live !== "offline") return;
+    let current = true;
+    api.session().then(
+      (s) => {
+        if (current && s === null) signedOut.current();
+      },
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  }, [live, api]);
+
+  function markSeen() {
+    freshNow.current = new Set();
+    setFresh(freshNow.current);
+  }
+
+  async function signOut() {
+    await api.signOut().catch(() => {});
+    signedOut.current();
+  }
+
+  return (
+    <div className="dashboard">
+      <header>
+        <h1>{store}</h1>
+        <span className={`live live-${live}`} role="status">
+          {LIVE_TEXT[live]}
+        </span>
+        <button type="button" onClick={signOut}>
+          Sign out
+        </button>
+      </header>
+      <main>
+        <section aria-labelledby="alerts-heading">
+          <div className="section-head">
+            <h2 id="alerts-heading">Alerts</h2>
+            {fresh.size > 0 && (
+              <button type="button" onClick={markSeen}>
+                Mark {fresh.size} new as seen
+              </button>
+            )}
+          </div>
+          {failed && (
+            <p role="alert" className="error">
+              Could not read the alerts; showing what was last read.
+            </p>
+          )}
+          {alerts === null ? (
+            <p className="status">Reading…</p>
+          ) : alerts.length === 0 ? (
+            <p className="status">No alerts for this store.</p>
+          ) : (
+            <ul className="alerts">
+              {alerts.map((a) => (
+                <AlertItem key={keyOf(a)} alert={a} isNew={fresh.has(keyOf(a))} />
+              ))}
+            </ul>
+          )}
+        </section>
+      </main>
+      <footer>Times are in UTC.{readAt && ` Last read ${utcDayTime(readAt)}.`}</footer>
+    </div>
+  );
+}
+
+function AlertItem({ alert, isNew }: { alert: Alert; isNew: boolean }) {
+  const d = describe(alert);
+  return (
+    <li className={`alert severity-${SEVERITIES.has(alert.severity) ? alert.severity : "other"}`}>
+      <div className="alert-head">
+        <span className="severity">{alert.severity}</span>
+        {isNew && <span className="new">New</span>}
+        <h3>{d.title}</h3>
+      </div>
+      {d.detail && <p>{d.detail}</p>}
+      {d.check && (
+        <p className="check">
+          <strong>What to check:</strong> {d.check}
+        </p>
+      )}
+      <p className="when">Stored {utcDayTime(alert.createdAt)}</p>
+    </li>
+  );
+}

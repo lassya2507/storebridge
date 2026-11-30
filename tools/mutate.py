@@ -5,6 +5,7 @@ Targets: scanner, ledger, connector, csv, outbox, sender, kafka-setup, options, 
 timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all of these);
 real-run-sender, real-run-publisher, real-run-consumer, real-run-replay (through tools/run_agent.py, about
 5 minutes a bug: only when named).
+Dashboard page (npm): page-alerts, page-dashboard, page-signin, page-api, page-live, page-build, page-check.
 Simulator: sim-generator, replay. Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-alerts,
 cloud-schema-code, cloud-consumer, cloud-rules, cloud-kafka, cloud-setup, cloud-dashboard, cloud-store-reader,
 cloud-changes, cloud-listener, cloud-hub.
@@ -415,6 +416,54 @@ TARGETS = {
         "G10 a stuck defrost labelled from its start": (
             "fault_start, fault_repair = stuck_window[1], stuck_window[2]", "fault_start, fault_repair = stuck_window[0], stuck_window[2]"),
     }),
+    # The dashboard page (src/dashboard-web): "npm:test" runs its lint and Vitest, "npm:build" its build.
+    "page-alerts": ("src/dashboard-web/src/alerts.ts", "npm:test", {
+        "U1 what was there at opening marked new": ("      if (known !== null) nextFresh.add(key);", "      nextFresh.add(key);"),
+        "U2 a key without when the evidence began": (
+            "JSON.stringify([a.rule, a.assetId, a.evidenceFrom])", "JSON.stringify([a.rule, a.assetId])"),
+        "U3 a text or infinite number shown as a number": (
+            "typeof v === \"number\" && Number.isFinite(v) ? String(v)", "v !== undefined && v !== null ? String(v)"),
+        "U4 the limit read from the wrong field": ('num(a.detail, "limit_c")', 'num(a.detail, "defrost_max_minutes")'),
+        "U5 times in the machine's own zone": (
+            'new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", hour: "2-digit"', 'new Intl.DateTimeFormat("en-GB", { hour: "2-digit"'),
+    }),
+    "page-dashboard": ("src/dashboard-web/src/Dashboard.tsx", "npm:test", {
+        "D1 an older answer shown over a newer one": ("        if (n < shown.current) return;\n", ""),
+        "D2 a ring not re-read": ('if (panel === "alerts") read();', 'if (panel === "never") read();'),
+        "D3 any panel's ring re-reads the alerts": ('if (panel === "alerts") read();', "read();"),
+        "D4 no re-read after a reconnect": ("      connected: read,", "      connected: () => {},"),
+        "D5 the live connection left open": ("    return () => void connection.stop();", "    return () => {};"),
+        "D6 a cut-off page never asks if the session ended": (
+            'if (live !== "reconnecting" && live !== "offline") return;', 'if (live !== "never") return;'),
+        "D7 a failed read empties the list": ("if (n >= shown.current) setFailed(true);", "if (n >= shown.current) { setFailed(true); setAlerts([]); }"),
+        "D8 an unknown severity reaches the class": ('SEVERITIES.has(alert.severity) ? alert.severity : "other"', "alert.severity"),
+        "D9 a signed-out answer ignored": ('if (got === "signed-out") return signedOut.current();', 'if (got === "signed-out") return;'),
+        "D10 event text set as HTML": ("<h3>{d.title}</h3>", "<h3 dangerouslySetInnerHTML={{ __html: d.title }} />"),
+    }),
+    "page-signin": ("src/dashboard-web/src/SignIn.tsx", "npm:test", {
+        "S1 the typed store trusted over the server's": ("if (session) onSignedIn(session);", "if (session) onSignedIn(store.trim());"),
+        "S2 the key kept after a refusal": ('    setKey("");\n', ""),
+        "S3 every refusal called a wrong key": ("setMessage(MESSAGES[result]);", "setMessage(MESSAGES.refused);"),
+    }),
+    "page-api": ("src/dashboard-web/src/api.ts", "npm:test", {
+        "I1 too many tries read as a wrong key": ('r.status === 429 ? "too-many"', 'r.status === 429 ? "refused"'),
+        "I2 a signed-out session read as an error": ("    if (r.status === 401) return null;\n", ""),
+        "I3 the store put in the address unescaped": ("${encodeURIComponent(store)}", "${store}"),
+        "I4 a refused read taken as an error, not a sign-out": ('    if (r.status === 401) return "signed-out";\n', ""),
+    }),
+    "page-live": ("src/dashboard-web/src/live.ts", "npm:test", {
+        "V1 no re-read after a reconnect": ('    state("live");\n    connected();\n  });', '    state("live");\n  });'),
+        "V2 a failed first start never tried again": (
+            "        if (!stopped) timer = setTimeout(() => start(failures + 1), retryDelay(failures));", "        void failures;"),
+        "V3 anything the server sends passed on as a panel": ('if (typeof panel === "string") changed(panel);', "changed(panel as string);"),
+        "V4 retries every second for ever": ("Math.min(30_000, 1_000 * 2 ** failures)", "1_000"),
+    }),
+    "page-build": ("src/dashboard-web/vite.config.ts", "npm:build", {
+        "B1 source maps shipped": ("    sourcemap: false,", "    sourcemap: true,"),
+    }),
+    "page-check": ("src/dashboard-web/scripts/check-build.mjs", "npm:test", {
+        "B2 the check blind to .map files": ('  ...files.filter((f) => f.endsWith(".map")).map((f) => `a source map: ${f}`),\n', ""),
+    }),
     "cloud-envelope": ("src/CloudService/Ingest/Envelope.cs", "EnvelopeTests", {
         "E1 StoreId not checked against the Kafka key": ("if (storeId != storeKey)", "if (storeId == null)"),
         "E2 a property named twice allowed": ("AllowDuplicateProperties = false", "AllowDuplicateProperties = true"),
@@ -519,6 +568,14 @@ TARGETS = {
             "hub.Transports = HttpTransportType.WebSockets;", "hub.Transports = HttpTransportType.WebSockets | HttpTransportType.LongPolling;"),
         "W25 a live connection outlives its session": (
             "hub.CloseOnAuthenticationExpiration = true;", "hub.CloseOnAuthenticationExpiration = false;"),
+        # The page (item 6a3).
+        "W26 no content security policy": ("            http.Response.Headers.ContentSecurityPolicy = ContentSecurityPolicy;\n", ""),
+        "W27 inline scripts allowed": ("\"default-src 'none'; script-src 'self'; ", "\"default-src 'none'; script-src 'self' 'unsafe-inline'; "),
+        "W28 a source map in the folder served": ("        types.Mappings.Remove(\".map\");\n", ""),
+        "W29 the page itself cached": ('f.File.Name == "index.html" ? "no-cache"', 'f.File.Name == "index.html" ? "max-age=3600"'),
+        "W30 a page folder with no page accepted": (
+            'if (page.Length > 0 && !File.Exists(Path.Combine(page, "index.html")))', "if (page.Length > 0 && page.Length < 0)"),
+        "W31 the address sent to other sites": ('            http.Response.Headers["Referrer-Policy"] = "no-referrer"; // no store\'s address leaks to another site\n', ""),
     }),
     "cloud-changes": ("src/CloudService/Storage/Changes.cs", "ChangesTests AlertRulesTests", {
         "C1 any panel read": ("|| !Panels.Contains(p) ||", "||"),
@@ -635,7 +692,8 @@ def build(p: str) -> list[str]:
     return ["dotnet", "build", str(root / f"tests/{p}.Tests"), "-v", "q", "-nologo"]
 
 
-for p in sorted({project(TARGETS[t][0]) for t in chosen if TARGETS[t][1] != REAL_RUN and not TARGETS[t][1].endswith(".py")}):
+for p in sorted({project(TARGETS[t][0]) for t in chosen
+                 if TARGETS[t][1] != REAL_RUN and not TARGETS[t][1].endswith(".py") and not TARGETS[t][1].startswith("npm:")}):
     base = subprocess.run(build(p), capture_output=True, text=True)
     if base.returncode:
         sys.exit(f"the unmutated {p} does not build; fix that first:\n" + base.stdout[-800:])
@@ -657,6 +715,23 @@ for target in chosen:
                 verdict = ("CAUGHT by " + "; ".join(failed) if failed else "SURVIVED" if r.returncode == 0
                            else "RUN FAILED (mutation not tested)\n" + (r.stdout + r.stderr)[-600:])
                 print(f"{name}: {verdict}")
+                continue
+            if test_class.startswith("npm:"):
+                web = root / "src/dashboard-web"
+                steps = [["npx", "eslint", "."], ["npx", "vitest", "run"]] if test_class == "npm:test" else [["npm", "run", "build"]]
+                caught, ran = [], True
+                for cmd in steps:
+                    r = subprocess.run(cmd, cwd=web, capture_output=True, text=True, timeout=300)
+                    out = r.stdout + r.stderr
+                    if cmd[1] == "vitest" and not re.search(r"Tests\s+\d+", out):
+                        ran = False  # it never got to the tests (the mutation broke the module)
+                    if r.returncode:
+                        failed = sorted(set(re.findall(r"FAIL\s+\S+\s+>\s+(.+?)\s*$", out, re.M)))
+                        caught.append(" ".join(cmd[1:2]) + (": " + "; ".join(failed) if failed else ""))
+                if not ran and not caught:
+                    print(f"{name}: TESTS DID NOT RUN (mutation not tested)")
+                else:
+                    print(f"{name}: {'CAUGHT by ' + ' | '.join(caught) if caught else 'SURVIVED'}")
                 continue
             if test_class.endswith(".py"):
                 r = subprocess.run([str(root / ".venv/bin/python"), "-m", "pytest", test_class, "-q", "-p", "no:cacheprovider"],

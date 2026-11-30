@@ -1,0 +1,48 @@
+/* Plain and readable on a back-office PC or a phone. Colours meet WCAG AA contrast on white. */
+:root {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: #1a1a1a;
+  background: #f6f7f9;
+  line-height: 1.45;
+}
+body { margin: 0; }
+button {
+  font: inherit;
+  padding: 0.35rem 0.8rem;
+  border: 1px solid #44546a;
+  border-radius: 6px;
+  background: #fff;
+  cursor: pointer;
+}
+button:focus-visible, input:focus-visible { outline: 3px solid #1f6feb; outline-offset: 2px; }
+.status { color: #4a5565; padding: 1rem; }
+.error { color: #a4161a; font-weight: 600; }
+
+.sign-in { max-width: 22rem; margin: 4rem auto; padding: 1.5rem; background: #fff; border-radius: 10px; }
+.sign-in form { display: grid; gap: 0.8rem; }
+.sign-in label { display: grid; gap: 0.25rem; font-weight: 600; }
+.sign-in input { font: inherit; padding: 0.45rem; border: 1px solid #8a94a6; border-radius: 6px; }
+
+.dashboard header {
+  display: flex; align-items: center; gap: 1rem; padding: 0.8rem 1.2rem; background: #fff; border-bottom: 1px solid #dde1e7;
+}
+.dashboard header h1 { font-size: 1.25rem; margin: 0; margin-right: auto; }
+.live { font-weight: 600; padding: 0.15rem 0.6rem; border-radius: 999px; background: #e9ecf1; }
+.live-live { background: #dcf3e3; color: #0b5d27; }
+.live-reconnecting, .live-connecting { background: #fff4d6; color: #6b4e00; }
+.live-offline { background: #fde2e1; color: #8a1c1c; }
+.dashboard main { max-width: 56rem; margin: 0 auto; padding: 1rem 1.2rem; }
+.section-head { display: flex; align-items: center; justify-content: space-between; }
+.alerts { list-style: none; padding: 0; display: grid; gap: 0.8rem; }
+.alert { background: #fff; border-radius: 10px; padding: 0.9rem 1.1rem; border-left: 6px solid #8a94a6; }
+.alert.severity-critical { border-left-color: #c1121f; }
+.alert.severity-warning { border-left-color: #d98e04; }
+.alert.severity-info { border-left-color: #1f6feb; }
+.alert-head { display: flex; align-items: baseline; gap: 0.6rem; flex-wrap: wrap; }
+.alert-head h3 { font-size: 1.05rem; margin: 0; }
+.severity { text-transform: uppercase; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; color: #4a5565; }
+.new { font-size: 0.75rem; font-weight: 700; color: #fff; background: #1f6feb; padding: 0.05rem 0.45rem; border-radius: 4px; }
+.alert p { margin: 0.35rem 0 0; }
+.check { color: #24324a; }
+.when { font-size: 0.85rem; color: #4a5565; }
+footer { max-width: 56rem; margin: 0 auto; padding: 0 1.2rem 2rem; font-size: 0.85rem; color: #4a5565; }

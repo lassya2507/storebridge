@@ -42,6 +42,30 @@ jobs:
           dotnet list package --vulnerable --include-transitive | tee vulnerable.txt
           ! grep -q "has the following vulnerable packages" vulnerable.txt
 
+  page:
+    name: Dashboard page
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: src/dashboard-web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26.13.1
+      # Exactly the lock file, with no package's install scripts run (.npmrc: ignore-scripts).
+      - name: Install
+        run: npm ci
+      - name: No known vulnerabilities in the page's packages
+        run: npm audit --audit-level=low
+      - name: Lint (no HTML from data, the React hooks rules)
+        run: npm run lint
+      - name: Tests
+        run: npm test
+      - name: Build (fails on a source map)
+        run: npm run build
+
   container:
     name: Container checks
     runs-on: ubuntu-24.04

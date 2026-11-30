@@ -1,0 +1,203 @@
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import type { Alert } from "./alerts";
+import type { Api, SignInResult } from "./api";
+import { App } from "./App";
+import type { Connect, LiveHandlers, LiveState } from "./live";
+import { alert } from "./testing";
+
+afterEach(cleanup);
+
+const missing = alert({
+  rule: "missing_export", assetId: "pos-export", evidenceFrom: "2026-11-23T19:00:00+00:00", raisedAt: "2026-11-23T19:15:00+00:00",
+  severity: "warning", detail: { file: "pos_STORE-001_20261123_1900.csv", grace_minutes: 15 }, createdAt: "2026-11-30T18:45:00+00:00",
+});
+const cooler = alert();
+
+/** A promise the test settles when it chooses: an answer still on its way. */
+function later<T>() {
+  let resolve!: (v: T) => void, reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)));
+  return { promise, resolve, reject };
+}
+
+/** The API, faked: signed in as STORE-001 unless told otherwise; each read answers from `reads`, in order. */
+function fakeApi(over: Partial<Api> = {}, reads: (Alert[] | "signed-out" | Promise<Alert[] | "signed-out">)[] = [[cooler]]) {
+  const api = {
+    session: vi.fn<Api["session"]>(async () => "STORE-001"),
+    signIn: vi.fn<Api["signIn"]>(async () => "ok" as SignInResult),
+    signOut: vi.fn<Api["signOut"]>(async () => {}),
+    alerts: vi.fn<Api["alerts"]>(async () => {
+      const next = reads.length > 1 ? reads.shift()! : reads[0]!;
+      return next;
+    }),
+    ...over,
+  };
+  return api;
+}
+
+/** The hub, faked: the test rings it, reconnects it and sets its state. */
+function fakeHub() {
+  let handlers: LiveHandlers | undefined;
+  const hub = {
+    stops: 0,
+    connect: ((h: LiveHandlers) => {
+      handlers = h;
+      return { stop: async () => void hub.stops++ };
+    }) as Connect,
+    ring: (panel: string) => act(() => handlers!.changed(panel)),
+    connected: () => act(() => handlers!.connected()),
+    state: (s: LiveState) => act(() => handlers!.state(s)),
+  };
+  return hub;
+}
+
+const titles = () => screen.queryAllByRole("heading", { level: 3 }).map((h) => h.textContent);
+
+it("signs in, then reads the store the server names, never the one typed", async () => {
+  const api = fakeApi({ session: vi.fn<Api["session"]>().mockResolvedValueOnce(null).mockResolvedValue("STORE-001") });
+  render(<App api={api} connect={fakeHub().connect} />);
+
+  fireEvent.change(await screen.findByLabelText("Store ID"), { target: { value: " store-001 " } });
+  fireEvent.change(screen.getByLabelText("Access key"), { target: { value: "the-key" } });
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+
+  expect(await screen.findByRole("heading", { level: 1, name: "STORE-001" })).toBeTruthy();
+  expect(api.signIn).toHaveBeenCalledWith("store-001", "the-key");
+  expect(api.alerts).toHaveBeenCalledWith("STORE-001");
+});
+
+it("says when a key is wrong or there were too many tries, and clears the key", async () => {
+  const api = fakeApi({
+    session: vi.fn<Api["session"]>(async () => null),
+    signIn: vi.fn<Api["signIn"]>().mockResolvedValueOnce("refused").mockResolvedValueOnce("too-many"),
+  });
+  render(<App api={api} connect={fakeHub().connect} />);
+  const key = (await screen.findByLabelText("Access key")) as HTMLInputElement;
+
+  for (const message of ["That store ID and key do not match.", "Too many tries. Wait a minute, then try again."]) {
+    fireEvent.change(screen.getByLabelText("Store ID"), { target: { value: "STORE-001" } });
+    fireEvent.change(key, { target: { value: "a-guess" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+    expect(key.value).toBe("");
+  }
+  expect(api.alerts).not.toHaveBeenCalled();
+});
+
+it("shows the alerts in plain words, in the server's order, with what to check", async () => {
+  render(<App api={fakeApi({}, [[missing, cooler]])} connect={fakeHub().connect} />);
+
+  await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes");
+  expect(titles()).toEqual(["The till's 19:00 export did not arrive", "COOLER-01 has been at or above 5 °C for 45 minutes"]);
+  const item = screen.getByText("COOLER-01 has been at or above 5 °C for 45 minutes").closest("li")!;
+  expect(within(item).getByText(/probe thermometer/)).toBeTruthy();
+  expect(item.className).toContain("severity-critical");
+  expect(screen.getByText(/Times are in UTC/)).toBeTruthy();
+});
+
+it("shows hostile text from an event as text: no element is ever made from it", async () => {
+  const hostile = alert({
+    rule: "file_not_read", assetId: '<img src=x onerror="alert(1)">', severity: '"><script>alert(2)</script>',
+    detail: { outcome: "<b>bold</b>" },
+  });
+  const { container } = render(<App api={fakeApi({}, [[hostile]])} connect={fakeHub().connect} />);
+
+  expect(await screen.findByText('<img src=x onerror="alert(1)"> arrived but was not read')).toBeTruthy();
+  expect(screen.getByText(/recorded it as <b>bold<\/b>/)).toBeTruthy();
+  expect(container.querySelectorAll("img, script, b")).toHaveLength(0);
+  expect(container.querySelector("li")!.className).toBe("alert severity-other"); // an unknown severity never reaches the class
+});
+
+it("re-reads on a ring for its panel only, and marks what arrived since it opened as new until seen", async () => {
+  const api = fakeApi({}, [[cooler], [missing, cooler]]);
+  const hub = fakeHub();
+  render(<App api={api} connect={hub.connect} />);
+  await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes");
+  expect(screen.queryByText("New")).toBeNull(); // there when the page opened: not new
+
+  hub.ring("events"); // another panel's change: nothing to read here
+  expect(api.alerts).toHaveBeenCalledTimes(1);
+  hub.ring("alerts");
+  await screen.findByText("The till's 19:00 export did not arrive");
+
+  const news = screen.getAllByText("New");
+  expect(news).toHaveLength(1);
+  expect(within(news[0]!.closest("li")!).getByText("The till's 19:00 export did not arrive")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Mark 1 new as seen" }));
+  expect(screen.queryByText("New")).toBeNull();
+});
+
+it("re-reads after every (re)connect, since a ring sent while it was away is gone", async () => {
+  const api = fakeApi();
+  const hub = fakeHub();
+  render(<App api={api} connect={hub.connect} />);
+  await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes");
+
+  hub.connected();
+  hub.connected();
+  await vi.waitFor(() => expect(api.alerts).toHaveBeenCalledTimes(3));
+});
+
+it("never lets an older answer that arrives late replace a newer one", async () => {
+  const slow = later<Alert[]>();
+  const api = fakeApi({}, [[cooler], slow.promise, [missing, cooler]]);
+  const hub = fakeHub();
+  render(<App api={api} connect={hub.connect} />);
+  await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes");
+
+  hub.ring("alerts"); // read 2: slow
+  hub.ring("alerts"); // read 3: answers at once
+  await screen.findByText("The till's 19:00 export did not arrive");
+  await act(async () => slow.resolve([cooler])); // read 2's answer, now out of date
+
+  expect(titles()).toEqual(["The till's 19:00 export did not arrive", "COOLER-01 has been at or above 5 °C for 45 minutes"]);
+});
+
+it("keeps what it last read when a read fails, and says so", async () => {
+  const failing = later<Alert[]>();
+  const api = fakeApi({}, [[cooler], failing.promise, [cooler]]);
+  const hub = fakeHub();
+  render(<App api={api} connect={hub.connect} />);
+  await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes");
+
+  hub.ring("alerts");
+  await act(async () => failing.reject(new Error("503"))); // the server answers 503 to that read
+  expect((await screen.findByRole("alert")).textContent).toBe("Could not read the alerts; showing what was last read.");
+  expect(titles()).toEqual(["COOLER-01 has been at or above 5 °C for 45 minutes"]);
+});
+
+it("shows the live connection's state", async () => {
+  const hub = fakeHub();
+  render(<App api={fakeApi()} connect={hub.connect} />);
+  await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes");
+
+  for (const [state, shown] of [["live", "Live"], ["offline", "Offline: showing what was last read"]] as const) {
+    hub.state(state);
+    expect(screen.getByRole("status").textContent).toBe(shown);
+  }
+});
+
+it("goes back to sign-in when the session has ended: a read refused, or the hub cut off and the server saying so", async () => {
+  const hub = fakeHub();
+  const { unmount } = render(<App api={fakeApi({}, ["signed-out"])} connect={hub.connect} />);
+  expect(await screen.findByLabelText("Access key")).toBeTruthy();
+  expect(hub.stops).toBe(1); // the live connection closed with the dashboard
+  unmount();
+
+  const hub2 = fakeHub();
+  const api = fakeApi({ session: vi.fn<Api["session"]>().mockResolvedValueOnce("STORE-001").mockResolvedValue(null) });
+  render(<App api={api} connect={hub2.connect} />);
+  await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes");
+  hub2.state("reconnecting");
+  expect(await screen.findByLabelText("Access key")).toBeTruthy();
+});
+
+it("signs out: the server ends the session and the sign-in form comes back", async () => {
+  const api = fakeApi();
+  render(<App api={api} connect={fakeHub().connect} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+
+  expect(await screen.findByLabelText("Access key")).toBeTruthy();
+  expect(api.signOut).toHaveBeenCalledTimes(1);
+});

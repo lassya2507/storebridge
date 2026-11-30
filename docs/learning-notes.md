@@ -927,3 +927,35 @@ one taught three more things:
 - **An end-to-end check of the same day.** Run 5 replays the day through the real agent, Kafka and
   cloud and compares the alerts with the ones raised when the day arrived at once: equal sets, each
   alert appearing while the replay is still running.
+
+### The page: React, plain words, and what the browser is allowed to run (item 6a3, ADR 016)
+
+- **One origin, so the browser does the security work.** The page, the API and the hub come from one
+  address. The session cookie goes with every request on its own; no script handles a token, and
+  nothing is in `localStorage`. The page asks the server which store the session is for and uses
+  that answer, never what was typed into the form.
+- **A Content Security Policy is a list of what the page may load.** `script-src 'self'` means only
+  scripts from this server run: an injected `<script>` or `onerror=` in some event text would be
+  refused by the browser even if it reached the page. Vite's build has no inline script, so the
+  policy needs no exception. `frame-ancestors 'none'` stops another site from framing the page.
+- **React writes text as text.** `{d.title}` becomes a text node, so `<img onerror=…>` in an alert
+  shows as those characters. `dangerouslySetInnerHTML` is the one way to bypass that; the linter
+  refuses it, and a test renders a hostile alert and finds no element made from it.
+- **Two answers in flight can arrive in the wrong order.** Each read is numbered; an answer older
+  than the one shown is dropped. Without it, a slow first read could overwrite a newer list.
+- **Source maps** turn the shipped, minified script back into the original code with comments.
+  Useful when debugging, a gift to an attacker in production: the build has none, a script checks,
+  and the server will not serve a `.map` file even if one gets into the folder.
+- **Supply chain.** `npm install --before=<date>` resolves every package, indirect ones included,
+  to versions published before that date (the 7-day rule for the whole tree); `ignore-scripts`
+  stops any package running code at install; `npm ci` installs exactly the lock file.
+- **Tests that would pass by accident.** CI's machines run in UTC, so "shows times in UTC" would pass
+  even if the page used the machine's zone. The tests run in UTC+5:30 so that bug fails.
+
+| TypeScript / React | What it is | Python equivalent |
+| --- | --- | --- |
+| `useState`, `useEffect` | a component's memory, and work done after it renders (subscribe, fetch) | an object's attributes, and a callback after each update |
+| `useRef` | a value that survives renders without causing one | an attribute that is not part of the displayed state |
+| `vi.fn()`, `vi.mock("@microsoft/signalr")` | fakes for a function and for a whole module | `unittest.mock.Mock`, `mock.patch("module")` |
+| `render(<App/>)`, `screen.findByText` | the page in a simulated browser (jsdom), found as a user would | a test client plus an HTML parser |
+| `fetch(url, { method: "POST" })` | an HTTP request; the browser adds the cookie | `requests.post(url)` with a session |

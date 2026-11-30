@@ -24,6 +24,8 @@ venv/
 node_modules/
 dist/
 build/
+# The dashboard page as built by src/dashboard-web (npm run build); the image builds its own.
+src/CloudService/wwwroot/
 
 # --- Local data and editor/OS files ---
 *.db

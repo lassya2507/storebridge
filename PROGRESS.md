@@ -2,17 +2,71 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** item 6 slice **a3**: the React page (alerts in plain words with what to check,
-merged by key; Vitest; CSP; no source maps), developed against a replayed day. Then a4 (Compose
-`dashboard` service with the replayer for the one-command demo, the real run, Playwright, CI with
-`npm ci` and `npm audit`; measure an alerts answer's size and "evidence written → alert on screen");
-then slices b (the stored batch's notice joins then), c (the backlog status first, its design
-proposed before building) and d. Later, if wanted: shorten run 5 (now 1 min 16 s of the real run).
+**Next step:** item 6 slice **a4**: Compose `dashboard` service (`serve`, reader password and store
+keys only, a keys volume, 127.0.0.1:8080, the image building its own page in a Node stage, memory
+measured) and the replayer for the one-command demo; Playwright for the page in a real browser
+under its Content Security Policy, WebSocket included (not yet proven); docker_check and the real
+run extended; measure an alerts answer's size and "evidence written → alert on screen". Then slices
+b (the stored batch's notice joins then), c (the backlog status first, its design proposed before
+building) and d. Later, if wanted: shorten run 5 (now 1 min 16 s of the real run).
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Mon Nov 30, 2026 (afternoon, later) — item 6a3: the store's page
+
+### Built
+
+- `src/dashboard-web/` (React 19, TypeScript 6, Vite 8, SignalR's client): sign-in with a store's
+  key, then the store the server names; the alerts in the server's order, in plain words with what
+  to check (`alerts.ts`); "New" on what arrived while the page was open; a re-read on every ring for
+  its panel and every (re)connect; an older answer arriving late is dropped; a cut-off page asks
+  whether the session ended; times in UTC. Built into `src/CloudService/wwwroot/` (git-ignored);
+  `scripts/check-build.mjs` fails the build on a source map.
+- `serve`: the page from `PageFolder` (refuses to start if it has no index.html); every answer with
+  a Content Security Policy (this site only, no inline script, no framing) and `no-referrer`;
+  index.html `no-cache`, hashed files cached a year; `.map` never served.
+- Packages: exact versions, the 7-day rule applied to the whole tree (`npm install --before`),
+  `ignore-scripts`; CI's new "Dashboard page" job: `npm ci`, `npm audit`, lint, tests, build.
+  `.dockerignore` now leaves out `**/node_modules/` and the local wwwroot.
+- Tests: 45 Vitest (`alerts`, `api`, `live`, `App`, the build check), 4 in `DashboardTests.Page.cs`.
+  Mutations U1–U5, D1–D10, S1–S3, I1–I4, V1–V4, B1–B2 (`page-*`), W26–W31 (`cloud-dashboard`).
+
+### Measured
+
+- Versions and the lock: in ADR 016 (262 lock entries checked, the newest 2026-11-23T17:10Z; 0
+  vulnerabilities). The build: 3 files, 286.6 KiB (the script 87 KB gzipped).
+- `python3 -I tools/mutate.py "$PWD" page-alerts page-dashboard page-signin page-api page-live
+  page-build page-check` (13:54:21–13:55:37 EST): 27 bugs, 27 caught. `… cloud-dashboard`
+  (13:56:05–14:08:59 EST): 31 bugs, 31 caught.
+- Tests (14:09–14:10 EST): `dotnet test` 316/316; `pytest sim/tests/` 99/99; `npm test` 45/45.
+- `python3 -I tools/run_agent.py "$PWD"` (14:10:07–14:14:51 EST): 37/37.
+  `python3 -I tools/docker_check.py "$PWD"` (14:14:51–14:18:43 EST): 24/24; agent 103.4 MiB, Kafka
+  378.8 MiB (peak 394), PostgreSQL 50.4 MiB (peak 139), cloud 66.6 MiB (peak 73).
+- Not measured yet: the page in a real browser (a4, Playwright); the size of an alerts answer.
+- Disk: 5.4 GiB free at 14:10, 7.4 GiB after the runs; Docker's build cache holds 7.1 GB (5.35 GB
+  reclaimable), `~/.npm` 1.8 GB.
+
+### Learned
+
+- A test can pass by accident on the machine that runs it: CI's machines are in UTC, so the tests
+  now run in UTC+5:30 and a page showing the machine's own zone fails.
+- `.dockerignore`'s `node_modules/` matches only at the root; `**/node_modules/` at any depth.
+- The React hooks linter (v7) refuses a read started in an effect if it could set state at once:
+  state changes go in the request's callbacks.
+
+### Broke and fixed
+
+- A key made by joining fields with a separator can make two alerts one: now JSON of the fields.
+- A test built a rejected promise before anything listened, and Vitest reported it unhandled: the
+  failure is now delivered after the page asks.
+- The source-map bug (B1) really built maps into wwwroot; rebuilt clean after (0 `.map` files).
+- `api.ts`, `live.ts` and the build check had no tests at first; each now has its own, and planted
+  bugs in each are caught.
 
 ---
 

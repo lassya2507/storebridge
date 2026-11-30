@@ -8,6 +8,8 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.StaticFiles;
+using Microsoft.Extensions.FileProviders;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
@@ -37,6 +39,15 @@ public static class DashboardApp
     /// <summary>The live hub (<see cref="StoreHub"/>): it carries no data, so it needs no store in its URL.</summary>
     public const string HubPath = "/hub";
 
+    /// <summary>
+    /// On every answer: scripts, styles, images and connections (the API, the hub's WebSocket) from this
+    /// site only; no plugins, no other site may frame the page, forms post only here. The build has no
+    /// inline script, so none is allowed. Python equivalent: a middleware setting the header.
+    /// </summary>
+    public const string ContentSecurityPolicy =
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; " +
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
     private const string SignInLimit = "sign-in";
     private const string ApiLimit = "api";
 
@@ -57,7 +68,11 @@ public static class DashboardApp
         var app = builder.Build();
         try
         {
-            _ = app.Services.GetRequiredService<IOptions<DashboardOptions>>().Value;
+            var page = app.Services.GetRequiredService<IOptions<DashboardOptions>>().Value.PageFolder;
+            if (page.Length > 0 && !File.Exists(Path.Combine(page, "index.html")))
+            {
+                throw new InvalidOperationException($"{DashboardOptions.SectionName}:PageFolder has no index.html: run npm run build in src/dashboard-web");
+            }
             await Schema.RequireReadyAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), Schema.ReaderRole, ct).ConfigureAwait(false);
         }
         catch
@@ -151,12 +166,15 @@ public static class DashboardApp
                 return;
             }
             http.Response.Headers.XContentTypeOptions = "nosniff"; // a JSON answer is never run as a page or a script
+            http.Response.Headers.ContentSecurityPolicy = ContentSecurityPolicy;
+            http.Response.Headers["Referrer-Policy"] = "no-referrer"; // no store's address leaks to another site
             if (http.Request.Path.StartsWithSegments("/api"))
             {
                 http.Response.Headers.CacheControl = "no-store"; // a store's data stays out of shared and browser caches
             }
             await next(http).ConfigureAwait(false);
         });
+        ServePage(app);
         app.UseRouting();
         app.UseAuthentication();
         app.UseAuthorization();
@@ -185,6 +203,31 @@ public static class DashboardApp
             hub.Transports = HttpTransportType.WebSockets;
             hub.CloseOnAuthenticationExpiration = true;
         }).RequireAuthorization().RequireRateLimiting(ApiLimit);
+    }
+
+    /// <summary>
+    /// The page, from <see cref="DashboardOptions.PageFolder"/>: index.html at "/", always checked again
+    /// (no-cache) so a new build shows at once; its scripts and styles, named by their content's hash,
+    /// cached for a year. A source map is never served, even if one is in the folder.
+    /// </summary>
+    private static void ServePage(WebApplication app)
+    {
+        var folder = app.Services.GetRequiredService<IOptions<DashboardOptions>>().Value.PageFolder;
+        if (folder.Length == 0)
+        {
+            return;
+        }
+        var files = new PhysicalFileProvider(Path.GetFullPath(folder));
+        var types = new FileExtensionContentTypeProvider();
+        types.Mappings.Remove(".map");
+        app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = files });
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            FileProvider = files,
+            ContentTypeProvider = types,
+            OnPrepareResponse = f => f.Context.Response.Headers.CacheControl =
+                f.File.Name == "index.html" ? "no-cache" : "public, max-age=31536000, immutable",
+        });
     }
 
     /// <summary>Whether Origin names this server's own host and port: <c>urlsplit(origin).netloc == host</c> in Python.</summary>

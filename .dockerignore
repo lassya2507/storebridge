@@ -26,10 +26,13 @@ data/
 *.db
 *.sqlite
 
-# Front-end and Python local state - not needed to build the agent
-node_modules/
+# Front-end and Python local state - not needed to build the agent. **/ so a folder at any depth
+# matches (src/dashboard-web/node_modules is 154 MB); the page built on this machine never goes in an
+# image either (the image builds its own, item 6a4).
+**/node_modules/
 dist/
 build/
+src/CloudService/wwwroot/
 __pycache__/
 .venv/
 

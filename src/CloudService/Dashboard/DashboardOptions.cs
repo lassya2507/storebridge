@@ -34,6 +34,12 @@ public sealed class DashboardOptions
     public string KeysFolder { get; set; } = "";
 
     /// <summary>
+    /// The built page (src/dashboard-web, <c>npm run build</c>): served from this folder, which must
+    /// hold an index.html. Unset, serve answers the API and the hub only.
+    /// </summary>
+    public string PageFolder { get; set; } = "";
+
+    /// <summary>
     /// Plain HTTP, for the local demo on 127.0.0.1 only: the cookie is then sent without TLS, so it
     /// loses <c>Secure</c> and the <c>__Host-</c> prefix. Off unless set.
     /// </summary>

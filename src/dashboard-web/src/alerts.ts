@@ -1,0 +1,117 @@
+// What an alert means, in plain words, and which alerts are new. No React here: plain functions,
+// tested on their own (alerts.test.ts).
+
+/** One alert as `GET /api/stores/{store}/alerts` returns it (ADR 016). */
+export interface Alert {
+  rule: string;
+  assetId: string;
+  evidenceFrom: string; // ISO time: the first warm reading, the slot the file was due, or when the file came
+  raisedAt: string; // ISO time: the store's time when the rule fired
+  severity: string;
+  detail: unknown; // JSON from the database: untrusted, every field checked before use
+  createdAt: string; // ISO time: when the cloud stored it
+}
+
+/** What the page shows for one alert. Every string is shown as text, never as markup. */
+export interface Described {
+  title: string;
+  detail: string;
+  check: string;
+}
+
+/** An alert's identity, as the database's key: the same alert read twice has the same key. */
+export function keyOf(a: Alert): string {
+  return JSON.stringify([a.rule, a.assetId, a.evidenceFrom]); // quoted, so no two different alerts join to one key
+}
+
+const timeFormat = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const dayFormat = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "numeric", month: "short" });
+
+/** "12:49" in UTC; "?" for anything that is not a time. Stores' own time zones come later. */
+export function utcTime(iso: string): string {
+  const t = new Date(iso);
+  return Number.isNaN(t.getTime()) ? "?" : timeFormat.format(t);
+}
+
+/** "23 Nov, 12:49 UTC". */
+export function utcDayTime(iso: string): string {
+  const t = new Date(iso);
+  return Number.isNaN(t.getTime()) ? "?" : `${dayFormat.format(t)}, ${timeFormat.format(t)} UTC`;
+}
+
+function field(detail: unknown, name: string): unknown {
+  return typeof detail === "object" && detail !== null && !Array.isArray(detail) ? (detail as Record<string, unknown>)[name] : undefined;
+}
+
+function num(detail: unknown, name: string): string {
+  const v = field(detail, name);
+  return typeof v === "number" && Number.isFinite(v) ? String(v) : "?";
+}
+
+function text(detail: unknown, name: string): string {
+  const v = field(detail, name);
+  return typeof v === "string" ? v : "?";
+}
+
+// What the agent did with a file it could not read (EdgeAgent FileOutcome), and what to check.
+const NOT_READ: Record<string, [why: string, check: string]> = {
+  Rejected: [
+    "The agent rejected the whole file, for example because a column it reads is missing, as after a till update.",
+    "Compare the file's column names with the agent's column map, then export the file again.",
+  ],
+  TooLarge: ["It is over the agent's size limit, so it was not opened.", "Check why the export is so large; the limit is a setting per store."],
+  Refused: ["It is a link, or a file the agent may not open, so it was not opened.", "Check it is a plain file in the folder the agent reads."],
+  Empty: ["It is empty (zero bytes).", "Check that the till's export ran to the end."],
+};
+
+/** An alert in plain words with what to check. A rule this page does not know is shown by name. */
+export function describe(a: Alert): Described {
+  switch (a.rule) {
+    case "cooler_warm":
+      return {
+        title: `${a.assetId} has been at or above ${num(a.detail, "limit_c")} °C for ${num(a.detail, "minutes")} minutes`,
+        detail: `Warm since ${utcTime(a.evidenceFrom)} UTC; the alert fired at ${utcTime(a.raisedAt)} UTC.`,
+        check:
+          "Check the door is shut and the unit is running. Check the food with a probe thermometer and follow the " +
+          "store's food-safety procedure. Call refrigeration service if it does not come back down.",
+      };
+    case "missing_export":
+      return {
+        title: `The till's ${utcTime(a.evidenceFrom)} export did not arrive`,
+        detail: `${text(a.detail, "file")} was due at ${utcTime(a.evidenceFrom)} UTC; ${num(a.detail, "grace_minutes")} minutes' grace have passed.`,
+        check:
+          "Check the till PC is on, that its export ran, and that it can reach the folder the agent reads. That half " +
+          "hour's sales are not in the cloud until the file arrives.",
+      };
+    case "file_not_read": {
+      const outcome = text(a.detail, "outcome");
+      const [why, check] = NOT_READ[outcome] ?? [`The agent recorded it as ${outcome}.`, "Check the file and the agent's log."];
+      return { title: `${a.assetId} arrived but was not read`, detail: `${why} None of its rows are in the cloud.`, check };
+    }
+    case "rows_quarantined":
+      return {
+        title: `${num(a.detail, "quarantined")} rows in ${a.assetId} were set aside`,
+        detail: `${num(a.detail, "lines")} rows were stored. The rows set aside are kept with the reason, not lost.`,
+        check: "Look at why the rows were set aside, then fix the till's export if they keep coming.",
+      };
+    default:
+      return { title: `${a.rule}: ${a.assetId}`, detail: "", check: "" };
+  }
+}
+
+/**
+ * Which alerts are new. `known` is every key read so far (null before the first read: what is
+ * there when the page opens is not new); `fresh` holds the new ones not yet marked as seen.
+ */
+export function arrive(got: readonly Alert[], known: ReadonlySet<string> | null, fresh: ReadonlySet<string>) {
+  const nextKnown = new Set(known ?? []);
+  const nextFresh = new Set(fresh);
+  for (const a of got) {
+    const key = keyOf(a);
+    if (!nextKnown.has(key)) {
+      nextKnown.add(key);
+      if (known !== null) nextFresh.add(key);
+    }
+  }
+  return { known: nextKnown, fresh: nextFresh };
+}
