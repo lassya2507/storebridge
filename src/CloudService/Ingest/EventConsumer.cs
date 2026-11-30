@@ -1,3 +1,4 @@
+using CloudService.Alerts;
 using CloudService.Storage;
 using Npgsql;
 
@@ -19,7 +20,9 @@ public interface IMessageSource : IDisposable
 /// <summary>
 /// Reads the edge agents' events from Kafka and stores them (ADR 013). A batch is marked done only
 /// after PostgreSQL has committed it, so a crash at any point re-reads, and the store makes a
-/// re-read change nothing.
+/// re-read change nothing. Then the alert rules run for the stores in the batch (ADR 014): after
+/// the events are safe, so a rule that fails never holds them up; it runs again after the next
+/// batch, and at startup for every store, which catches up whatever a crash cut short.
 /// </summary>
 public sealed class EventConsumer : BackgroundService
 {
@@ -28,15 +31,21 @@ public sealed class EventConsumer : BackgroundService
 
     private readonly IMessageSource _source;
     private readonly IEventStore _store;
+    private readonly IAlertRules _rules;
     private readonly int _batchSize;
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
 
-    public EventConsumer(IMessageSource source, IEventStore store, int batchSize, TimeProvider time, ILogger logger)
+    // Stores whose rules are due: every store until the first run succeeds, then those with new events.
+    private readonly HashSet<string> _rulesDue = [];
+    private bool _rulesDueEverywhere = true;
+
+    public EventConsumer(IMessageSource source, IEventStore store, IAlertRules rules, int batchSize, TimeProvider time, ILogger logger)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
         _source = source ?? throw new ArgumentNullException(nameof(source));
         _store = store ?? throw new ArgumentNullException(nameof(store));
+        _rules = rules ?? throw new ArgumentNullException(nameof(rules));
         _batchSize = batchSize;
         _time = time ?? throw new ArgumentNullException(nameof(time));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -52,7 +61,7 @@ public sealed class EventConsumer : BackgroundService
     {
         try
         {
-            while (!stoppingToken.IsCancellationRequested)
+            for (var first = true; !stoppingToken.IsCancellationRequested; first = false)
             {
                 // Reading Kafka blocks its thread, so each turn starts on the thread pool, never on a
                 // thread that only came to end a pause (a timer's, or a test's fake clock).
@@ -61,6 +70,14 @@ public sealed class EventConsumer : BackgroundService
                 if (batch.Count > 0)
                 {
                     await StoreUntilDone(batch, stoppingToken).ConfigureAwait(false);
+                    foreach (var m in batch)
+                    {
+                        if (EnvelopeReader.StoreIdOf(m.Key) is { } store) _rulesDue.Add(store);
+                    }
+                }
+                if (first || batch.Count > 0)
+                {
+                    await RaiseAlerts(stoppingToken).ConfigureAwait(false);
                 }
             }
         }
@@ -105,6 +122,30 @@ public sealed class EventConsumer : BackgroundService
                 _logger.LogWarning("{Rejected} messages rejected; each is in the rejected table with its reason", outcome.Rejected);
             }
             return;
+        }
+    }
+
+    /// <summary>Runs the rules where they are due. A failure is logged and tried again after the next batch.</summary>
+    private async Task RaiseAlerts(CancellationToken stoppingToken)
+    {
+        if (!_rulesDueEverywhere && _rulesDue.Count == 0)
+        {
+            return;
+        }
+        try
+        {
+            var raised = await _rules.RaiseAsync(_rulesDueEverywhere ? null : _rulesDue, stoppingToken).ConfigureAwait(false);
+            _rulesDueEverywhere = false;
+            _rulesDue.Clear();
+            if (raised > 0)
+            {
+                _logger.LogInformation("Alerts: {Raised} new", raised);
+            }
+        }
+        catch (NpgsqlException e) when (!stoppingToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Alert rules not run ({Error}); they run again after the next batch",
+                e is PostgresException p ? p.SqlState : e.GetType().Name);
         }
     }
 

@@ -34,6 +34,8 @@ data/agent-state/
 # Raw downloaded datasets: never committed. Only fitted aggregate
 # parameters in sim/profiles/ go into git (see ADR 003).
 data/raw/
+# The alert evaluation's full results, rebuilt by sim/eval_alerts.py; the numbers that matter are in ADR 014.
+data/eval/
 .DS_Store
 .vscode/*
 !.vscode/extensions.json

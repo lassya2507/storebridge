@@ -173,7 +173,7 @@ sessions = sql("SELECT string_agg(DISTINCT usename, ',') FROM pg_stat_activity W
 cloud_env = sh("docker", "inspect", "--format", "{{json .Config.Env}}", "storebridge-cloud-1").stdout
 check("cloud: schema set by the one-shot migrate container (exit 0); the service logs in as storebridge_ingest only, "
       "and has no admin password",
-      migrated == "0" and "Schema at version 1" in sh("docker", "logs", "storebridge-cloud-migrate-1").stdout
+      migrated == "0" and "Schema at version 2" in sh("docker", "logs", "storebridge-cloud-migrate-1").stdout
       and sessions == "storebridge_ingest" and "ConnectionStrings__Admin" not in cloud_env and env["POSTGRES_PASSWORD"] not in cloud_env,
       f"migrate exit code {migrated}; logged in: {sessions or 'nobody'}")
 # Once the edge marks an event sent, Kafka holds the only copy until the cloud stores it (ADR 013).

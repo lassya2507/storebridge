@@ -17,6 +17,25 @@ if (args is ["migrate", .. var rest])
     return;
 }
 
+// `CloudService rules`: what the alert rules find in everything stored, one JSON line per alert,
+// without storing it. The evaluation runs it once per candidate N (ADR 014):
+//   CloudService rules --CloudService:Rules:CoolerMinutes=45
+if (args is ["rules", .. var options])
+{
+    var settings = new ConfigurationBuilder()
+        .AddJsonFile("appsettings.json", optional: true).AddEnvironmentVariables().AddCommandLine(options).Build();
+    var ingest = settings.GetConnectionString(CloudSetup.IngestConnection)
+        ?? throw new InvalidOperationException($"ConnectionStrings:{CloudSetup.IngestConnection} is not set");
+    var rules = settings.GetSection(CloudService.Alerts.RuleOptions.SectionName).Get<CloudService.Alerts.RuleOptions>() ?? new();
+    System.ComponentModel.DataAnnotations.Validator.ValidateObject(rules, new(rules), validateAllProperties: true);
+    await using var db = NpgsqlDataSource.Create(ingest);
+    foreach (var alert in await new CloudService.Alerts.AlertRules(db, rules).FindAsync(null, CancellationToken.None))
+    {
+        Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(alert));
+    }
+    return;
+}
+
 // The service: reads Kafka, stores in PostgreSQL. The API and SignalR (item 6) join this host.
 var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddSingleton(TimeProvider.System);

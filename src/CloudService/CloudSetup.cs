@@ -1,3 +1,4 @@
+using CloudService.Alerts;
 using CloudService.Ingest;
 using CloudService.Storage;
 using Microsoft.Extensions.Options;
@@ -24,6 +25,13 @@ public static class CloudSetup
                 $"{KafkaOptions.SectionName}: set SaslUsername and SaslPassword for TLS, or AllowPlaintext for a local broker")
             .ValidateOnStart();
 
+        services.AddOptions<RuleOptions>()
+            .Bind(configuration.GetSection(RuleOptions.SectionName))
+            .ValidateDataAnnotations()
+            .Validate(o => o.ExportFirstSlot <= o.ExportLastSlot && o.ExportLastSlot < TimeSpan.FromDays(1),
+                $"{RuleOptions.SectionName}: the export slots must run from first to last within one day")
+            .ValidateOnStart();
+
         var ingest = configuration.GetConnectionString(IngestConnection);
         if (string.IsNullOrWhiteSpace(ingest))
         {
@@ -31,6 +39,8 @@ public static class CloudSetup
         }
         services.AddSingleton(_ => NpgsqlDataSource.Create(ingest));
         services.AddSingleton<IEventStore>(sp => new EventStore(sp.GetRequiredService<NpgsqlDataSource>()));
+        services.AddSingleton<IAlertRules>(sp => new AlertRules(sp.GetRequiredService<NpgsqlDataSource>(),
+            sp.GetRequiredService<IOptions<RuleOptions>>().Value));
 
         // Hosted services start in the order registered: the check first, so the consumer never runs against a wrong database.
         services.AddHostedService(sp => new StartupCheck(sp.GetRequiredService<NpgsqlDataSource>()));
@@ -39,7 +49,8 @@ public static class CloudSetup
             var o = sp.GetRequiredService<IOptions<KafkaOptions>>().Value;
             var logger = sp.GetRequiredService<ILoggerFactory>().CreateLogger("CloudService.Ingest");
             return new EventConsumer(new KafkaMessageSource(KafkaSettings.Consumer(o), o.Topic, logger),
-                sp.GetRequiredService<IEventStore>(), o.BatchSize, sp.GetRequiredService<TimeProvider>(), logger);
+                sp.GetRequiredService<IEventStore>(), sp.GetRequiredService<IAlertRules>(), o.BatchSize,
+                sp.GetRequiredService<TimeProvider>(), logger);
         });
         return services;
     }

@@ -27,7 +27,8 @@ must end with exactly the outbox's events.
 Run 4 is the real cloud service, its schema applied by its own `migrate`: it reads the topic, is
 killed with SIGKILL once it has stored its first batch, before Kafka has its offsets, and restarts.
 Whatever it had stored past the last commit it must read again and store nothing twice; PostgreSQL
-must end with exactly the outbox's events, the topic's repeats, and nothing rejected.
+must end with exactly the outbox's events, the topic's repeats, and nothing rejected; and its alert
+rules must have raised the day's labelled incidents (data/out/truth, read here, never by the agent).
 """
 import hashlib
 import json
@@ -45,7 +46,7 @@ import threading
 import time
 from collections import Counter, namedtuple
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -649,8 +650,8 @@ try:
           and repeats[PAUSED_KILL] == written_kill and repeats[PAUSED_STOP] == written_stop,
           f"{len(messages) - len(kept)} repeats, by file: {dict(repeats)}")
     from_bad_quote = Counter(e["Type"] for e in kept.values() if e["Source"] == BAD_QUOTE)
-    check("an unclosed quote cost its own row, not the rows after it",
-          from_bad_quote == Counter(PosLine=5, Quarantined=1), f"{dict(from_bad_quote)} from {BAD_QUOTE}")
+    check("an unclosed quote cost its own row, not the rows after it",  # and the file said it came (ADR 014)
+          from_bad_quote == Counter(PosLine=5, Quarantined=1, FileReceived=1), f"{dict(from_bad_quote)} from {BAD_QUOTE}")
     parts = sorted((e["Data"] for e in kept.values() if e["Source"] == LONG_LINE and e["Type"] == "Quarantined"),
                    key=lambda data: data["Part"])
     joined = "".join(part["Content"] for part in parts)
@@ -693,6 +694,24 @@ try:
     check("run 4b: SIGTERM: exit 0 within 10 s, its offsets committed to the topic's end; no errors logged",
           cloud_code == 0 and cloud_stop_seconds < 10 and committed_end == end and cloud_errors == 0,
           f"exit code {cloud_code} after {cloud_stop_seconds} s; {committed_end:,} of {end:,} committed; {cloud_errors} errors")
+
+    # The service's own alerts, raised after each batch it stored: the day's two labelled incidents
+    # must be among them. Seed 1 is a tuning seed, so this checks the path, not the score (ADR 014).
+    truth = json.loads((root / "data/out/truth/2026-11-23/incidents.json").read_text())["incidents"]
+    raised = json.loads(sql("SELECT coalesce(json_agg(json_build_object('rule', rule, 'asset', asset_id, "
+                            "'from', evidence_from, 'at', raised_at)), '[]') FROM alerts"))
+    def utc(text):
+        t = datetime.fromisoformat(text)
+        return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+    def found(i):
+        if i["kind"] == "missing_export":
+            return any(a["rule"] == "missing_export" and utc(a["from"]) == utc(i["started_at"]) for a in raised)
+        return any(a["rule"] == "cooler_warm" and a["asset"] == i["asset_id"]
+                   and utc(i["detectable_at"]) <= utc(a["at"]) <= utc(i["ended_at"]) + timedelta(minutes=120) for a in raised)
+    check("run 4b: the cloud's own rules raised the day's labelled incidents",
+          len(truth) == 2 and all(found(i) for i in truth),
+          f"{sum(map(found, truth))} of {len(truth)} labelled incidents alerted; {len(raised)} alerts in all: "
+          + ", ".join(sorted(f"{a['rule']} {a['asset']}" for a in raised)))
 
     logs = lines1 + lines2 + lines3 + lines4
     check("logs never contain a staff ID, the secret or a database password",

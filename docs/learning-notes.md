@@ -772,3 +772,32 @@ one taught three more things:
 - **Ask Docker the question you mean.** `docker compose port postgres 5432` prints `:0` for a port
   the image declares and compose does not publish; `docker port <container>` lists only what is
   published, every port at once.
+
+### Alert rules, and scoring them honestly (items 5e–5f, ADR 014)
+
+- **Recall and precision answer different questions.** Recall: of the real faults, how many did
+  we catch? Precision: of our alarms, how many were real? A rule that always alarms has 100% recall
+  and is useless; that is why both are gated, separately, with F1 (their harmonic mean) reported but
+  not trusted alone: it hides which side failed, and here a miss (food at risk) costs more than a
+  false alarm (a needless check).
+- **A confidence interval says how sure a number is.** 20 of 20 is "at least 84%" with 95%
+  confidence (Wilson score interval), not "100%". Wilson, not p ± 1.96·√(p(1−p)/n): that one
+  collapses to [1, 1] at 20/20.
+- **Tune on some seeds, score on others.** N was picked on seeds 1–5 by a rule written first
+  (highest F1, ties to the smaller N), frozen in the shipped config, and only then were seeds 6–25
+  generated, with faults the tuning never saw. The held-out run's one false alarm was explained,
+  not tuned away: fixing the rule on the test set would make the next score meaningless.
+- **Real data shapes the simulator.** The first defrosts lasted 7 minutes; manufacturers' manuals
+  say 20–40. With real-length defrosts, N = 15 raised 38 false alarms in the five tuning days; with
+  7-minute ones it would have looked perfect, since no defrost stayed warm for 15 minutes.
+- **No rows is not no file.** The edge now sends `FileReceived` (counts only) for every file, so a
+  half hour without sales is told apart from an export that never came.
+- **Event time, not wall-clock time.** The rules judge by the readings' own timestamps; the
+  store's clock is its latest event, ignoring any dated in the future, so one wrong till date
+  cannot blind the rule.
+
+| SQL / C# | What it is | Python equivalent |
+| --- | --- | --- |
+| `count(*) FILTER (WHERE NOT warm) OVER (PARTITION BY … ORDER BY at ROWS UNBOUNDED PRECEDING)` | a running count that numbers each warm streak | `itertools.groupby(readings, key=warm)` |
+| `generate_series(first, last, interval '30 minutes')` | every expected slot of a day | `pandas.date_range(first, last, freq="30min")` |
+| `INSERT … SELECT … ON CONFLICT DO NOTHING` | store what the rule finds; again, nothing new | `INSERT … ON CONFLICT DO NOTHING` through psycopg |

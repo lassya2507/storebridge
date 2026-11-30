@@ -5,8 +5,8 @@ Targets: scanner, ledger, connector, csv, outbox, sender, kafka-setup, options, 
 timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all of these);
 real-run-sender, real-run-publisher, real-run-consumer (through tools/run_agent.py, about 3 minutes a
 bug: only when named).
-Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-code,
-cloud-consumer, cloud-kafka, cloud-setup.
+Simulator: sim-generator. Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-code,
+cloud-consumer, cloud-rules, cloud-kafka, cloud-setup.
 Each mutation is applied to the original source, the tests for that class are run, and the
 original file is always restored, even if the script is interrupted. A pattern that no longer
 matches stops the run: update it rather than let a mutation go untested.
@@ -185,6 +185,15 @@ TARGETS = {
         "B24 acknowledged events never marked sent": (
             "                sentSeq.Value = seq;\n                markSent.ExecuteNonQuery();\n",
             "                sentSeq.Value = seq;\n"),
+        "B25 only a file that was read says it came": (
+            "            AddFileReceived(tx, connector, entry, read);", "            if (read is not null) AddFileReceived(tx, connector, entry, read);"),
+        "B26 a file with no rows says nothing": (
+            "            AddFileReceived(tx, connector, entry, read);", "            if (read is { Records.Count: > 0 }) AddFileReceived(tx, connector, entry, read);"),
+        "B27 a retry after a restart announced again": (
+            "entry.Sha256 ?? \"\", entry.Outcome.ToString()));",
+            "entry.Sha256 ?? \"\", entry.Outcome.ToString(), entry.RecordedAtUtc.ToString(\"O\", CultureInfo.InvariantCulture)));"),
+        "B28 quarantined rows counted as lines": (
+            "read?.Records.Count ?? 0, read?.Quarantined.Count ?? 0,", "(read?.Records.Count + read?.Quarantined.Count) ?? 0, read?.Quarantined.Count ?? 0,"),
     }),
     "sender": ("src/EdgeAgent/Sending/OutboxSender.cs", "OutboxSenderTests", {
         "S1 marked sent without Kafka's acknowledgement": (
@@ -358,6 +367,18 @@ TARGETS = {
     }),
     # The cloud service (ADR 013). Its tests start PostgreSQL in Docker. A target may name several
     # test classes, space-separated: a schema bug can be caught by the RLS, schema or store tests.
+    # The answer key's integrity: what the alert evaluation grades against (ADR 004, ADR 014).
+    "sim-generator": ("sim/run.py", "sim/tests/test_generator.py", {
+        "G1 held-out draws taken from the base plan": (
+            'variant = stream(seed, f"held-out:{store_id}") if held_out else None', "variant = plan if held_out else None"),
+        "G2 defrosts as short as before": ("DEFROST_MINUTES_RANGE = (20, 40)", "DEFROST_MINUTES_RANGE = (7, 7)"),
+        "G3 the zero-sales export keeps its sales": ("in_window = [] if slot == quiet_slot else [", "in_window = ["),
+        "G4 two missing exports not in a row": ("skipped.append(slots[i + 1])", "skipped.append(slots[i + 2])"),
+        "G5 a fault's peak taken from the whole day": (
+            '"peak_c": round(max(v for _, v in window), 2),', '"peak_c": round(max(float(r["value"]) for r in readings), 2),'),
+        "G6 a defrost inside a fault disclosed as benign": (
+            "        excursions = [e for e in excursions if not (e.started_at < hi and lo < e.ended_at)]\n", ""),
+    }),
     "cloud-envelope": ("src/CloudService/Ingest/Envelope.cs", "EnvelopeTests", {
         "E1 StoreId not checked against the Kafka key": ("if (storeId != storeKey)", "if (storeId == null)"),
         "E2 a property named twice allowed": ("AllowDuplicateProperties = false", "AllowDuplicateProperties = true"),
@@ -417,6 +438,28 @@ TARGETS = {
             "await Task.Delay(pause, _time, stoppingToken).ConfigureAwait(false);\n                continue;", "_source.Done(batch);\n                return;"),
         "N3 not closed on stop": ("            _source.Close();\n", ""),
         "N4 a turn may run on the thread that ended a pause": ("                await Task.Yield();\n", ""),
+        "N5 the rules not run at startup": ("for (var first = true;", "for (var first = false;"),
+        "N6 a failed run forgets what was due": (
+            "        catch (NpgsqlException e) when (!stoppingToken.IsCancellationRequested)\n        {\n            _logger.LogWarning(\"Alert rules",
+            "        catch (NpgsqlException e) when (!stoppingToken.IsCancellationRequested)\n        {\n            _rulesDueEverywhere = false;\n            _rulesDue.Clear();\n            _logger.LogWarning(\"Alert rules"),
+        "N7 a failed rule stops the consumer": (
+            "        catch (NpgsqlException e) when (!stoppingToken.IsCancellationRequested)\n        {\n            _logger.LogWarning(\"Alert rules",
+            "        catch (NpgsqlException e) when (stoppingToken.IsCancellationRequested)\n        {\n            _logger.LogWarning(\"Alert rules"),
+    }),
+    "cloud-rules": ("src/CloudService/Alerts/AlertRules.cs", "AlertRulesTests", {
+        "A1 warm means above the limit, not at it": (">= $2 AS warm", "> $2 AS warm"),
+        "A2 a minute more than N needed": (
+            "WHERE r.warm AND r.at >= s.evidence_from + make_interval", "WHERE r.warm AND r.at > s.evidence_from + make_interval"),
+        "A3 a cold reading does not start the count again": ("count(*) FILTER (WHERE NOT warm)", "count(*) FILTER (WHERE false)"),
+        "A4 a value that is not a number reaches the cast": (
+            "(CASE WHEN jsonb_typeof(data->'Value') = 'number' THEN (data->'Value')::numeric END) >= $2", "(data->'Value')::numeric >= $2"),
+        "A5 the clock follows a sale stamped 2099": ("AND occurred_at <= received_at + interval '1 hour'\n", "\n"),
+        "A6 every day with an event checked, however old": (
+            " AND e.occurred_at BETWEEN c.now - interval '1 day' AND c.now", ""),
+        "A7 no sales read as a missing export": ("AND e.type = 'FileReceived' AND e.source = s.file", "AND e.type = 'PosLine' AND e.source = s.file"),
+        "A8 the grace ignored": ("WHERE s.slot + make_interval(mins => $5::int) <= s.now", "WHERE s.slot <= s.now"),
+        "A9 a 12-hour clock in the file name": ("'YYYYMMDD_HH24MI'", "'YYYYMMDD_HHMI'"),
+        "A10 an alert stored twice": (" ON CONFLICT DO NOTHING\", connection, tx);", "\", connection, tx);"),
     }),
     "cloud-kafka": ("src/CloudService/Ingest/KafkaSource.cs", "KafkaSettingsTests", {
         "K1 Kafka's automatic store left on": ("EnableAutoOffsetStore = false,", "EnableAutoOffsetStore = true,"),

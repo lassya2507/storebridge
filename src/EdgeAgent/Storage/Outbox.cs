@@ -39,6 +39,9 @@ public sealed class Outbox : IDisposable
     /// <summary>The type of the notice stored for each dead letter, so the cloud hears about it.</summary>
     public const string DeadLetteredType = "DeadLettered";
 
+    /// <summary>The type of the event sent for every file recorded in the ledger (ADR 014).</summary>
+    public const string FileReceivedType = "FileReceived";
+
     /// <summary>
     /// The most characters of quarantined content in one event. JSON writes a character as at most 6
     /// bytes, so a part stays under 600 KB and fits in one Kafka message (1,000,000 bytes) with room
@@ -174,8 +177,9 @@ public sealed class Outbox : IDisposable
     }
 
     /// <summary>
-    /// Saves what a file-drop connector did with one file: its ledger entry, and its events if it
-    /// was read. One transaction: on disk when this returns, or nothing saved and it throws.
+    /// Saves what a file-drop connector did with one file: its ledger entry, its events if it was
+    /// read, and a <see cref="FileReceivedType"/> event saying the file came and what became of it.
+    /// One transaction: on disk when this returns, or nothing saved and it throws.
     /// </summary>
     public void SaveFileRead<T>(string connector, LedgerEntry entry, SourceRead<T>? read) where T : IRecord
     {
@@ -184,6 +188,7 @@ public sealed class Outbox : IDisposable
         {
             if (read is not null) AddEvents(tx, connector, read, entry.Sha256);
             AddLedgerEntry(tx, connector, entry);
+            AddFileReceived(tx, connector, entry, read);
         });
     }
 
@@ -375,6 +380,23 @@ public sealed class Outbox : IDisposable
         return parts;
     }
 
+    /// <summary>
+    /// Every ledger entry is also sent, so the cloud can tell an export with no rows from one that
+    /// never came (ADR 014). Counts only. Keyed by what identifies this entry, so a file retried after
+    /// a restart (too large, refused, empty, rejected) finds its own key and adds nothing.
+    /// </summary>
+    private void AddFileReceived<T>(SqliteTransaction tx, string connector, LedgerEntry entry, SourceRead<T>? read) where T : IRecord
+    {
+        var source = Path.GetFileName(entry.Path);
+        var lastWrite = entry.LastWriteUtc.ToString("O", CultureInfo.InvariantCulture);
+        var key = CsvFile.Sha256Hex(CsvFile.LengthPrefixed(_storeId, "file-received", connector, source,
+            entry.SizeBytes.ToString(CultureInfo.InvariantCulture), lastWrite, entry.Sha256 ?? "", entry.Outcome.ToString()));
+        using var insert = new EventInsert(_connection, tx, Now());
+        insert.Add(key, connector, FileReceivedType, source, JsonSerializer.Serialize(new FileReceivedEvent(
+            _storeId, source, entry.Outcome.ToString(), read?.Records.Count ?? 0, read?.Quarantined.Count ?? 0,
+            entry.SizeBytes, entry.LastWriteUtc)));
+    }
+
     private void AddLedgerEntry(SqliteTransaction tx, string connector, LedgerEntry entry)
     {
         using var insert = Command("INSERT INTO files (connector, path, outcome, entry) VALUES ($connector, $path, $outcome, $entry)", tx);
@@ -495,6 +517,13 @@ public sealed class Outbox : IDisposable
 
     /// <summary>The notice for a dead letter: which event, how big, and why. Never its content.</summary>
     private sealed record DeadLetteredEvent(string StoreId, string Key, string Type, int Bytes, string Reason);
+
+    /// <summary>
+    /// A file the agent recorded: its outcome, and how many lines and quarantined rows this read
+    /// stored (0 and 0 for a header-only export). Never its content.
+    /// </summary>
+    private sealed record FileReceivedEvent(
+        string StoreId, string Source, string Outcome, int Lines, int Quarantined, long SizeBytes, DateTime LastWriteUtc);
 }
 
 /// <summary>One file-drop connector's part of the outbox: its ledger entries and its events.</summary>

@@ -105,6 +105,7 @@ def write_truth_file(
     seed: int,
     incidents: list[Incident],
     benign: list[BenignExcursion],
+    benign_exports: list[dict] | None = None,
 ) -> None:
     """Write the answer key. One file per simulated day, outside the agent's feed tree."""
     payload = {
@@ -120,5 +121,8 @@ def write_truth_file(
         ),
         "incidents": [i.to_json() for i in incidents],
         "benign_excursions": [b.to_json() for b in benign],
+        # Exports that came with no rows: not incidents, so a rule that reads no sales as a
+        # missing export is charged a false positive for each.
+        "benign_exports": benign_exports or [],
     }
     path.write_text(json.dumps(payload, indent=2) + "\n")

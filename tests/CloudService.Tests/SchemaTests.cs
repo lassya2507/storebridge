@@ -8,7 +8,7 @@ public sealed class SchemaTests(PostgresFixture postgres)
 {
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    private static readonly string[] Tables = ["events", "repeats", "rejected"];
+    private static readonly string[] Tables = ["alerts", "events", "repeats", "rejected"];
 
     [Fact]
     public async Task Migrating_records_the_version_and_a_second_run_changes_nothing()

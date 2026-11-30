@@ -16,7 +16,7 @@ import json
 import os
 from collections import Counter
 from fnmatch import fnmatch
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -157,45 +157,151 @@ def test_detection_never_precedes_the_fault(truth: dict):
         assert detectable >= started, i["incident_id"]
 
 
-def test_cooler_detectable_at_matches_the_recorded_data(run_dir: Path, truth: dict):
+def check_cooler_labels(run_dir: Path, truth: dict) -> None:
     """The label must be the first breach in the file, not a modelled guess.
 
-    This is the test that stops the answer key drifting away from the readings. If
+    This is the check that stops the answer key drifting away from the readings. If
     detectable_at were computed from the thermal model instead of the emitted data, a
     change to the sensor noise would silently invalidate every time-to-detect figure.
     """
-    incident = next(i for i in truth["incidents"] if i["kind"] == KIND_COOLER_WARM)
-    sensors = run_dir / "feeds" / DAY.isoformat() / "STORE-001" / "sensors"
-    path = sensors / f"cooler_STORE-001_{incident['asset_id']}.csv"
-    with path.open(newline="", encoding="utf-8") as fh:
-        readings = [
-            (datetime.strptime(r["timestamp"], "%Y-%m-%dT%H:%M:%SZ"), float(r["value"]))
-            for r in csv.DictReader(fh)
-        ]
+    coolers = [i for i in truth["incidents"] if i["kind"] == KIND_COOLER_WARM]
+    assert coolers
+    for incident in coolers:
+        store = incident["store_id"]
+        path = run_dir / "feeds" / DAY.isoformat() / store / "sensors" / f"cooler_{store}_{incident['asset_id']}.csv"
+        with path.open(newline="", encoding="utf-8") as fh:
+            readings = [
+                (datetime.strptime(r["timestamp"], "%Y-%m-%dT%H:%M:%SZ"), float(r["value"]))
+                for r in csv.DictReader(fh)
+            ]
 
-    started = datetime.fromisoformat(incident["started_at"])
-    detectable = datetime.fromisoformat(incident["detectable_at"])
-    after_fault = [(ts, v) for ts, v in readings if ts >= started]
+        started = datetime.fromisoformat(incident["started_at"])
+        detectable = datetime.fromisoformat(incident["detectable_at"])
+        after_fault = [(ts, v) for ts, v in readings if ts >= started]
 
-    first_breach = next(ts for ts, v in after_fault if v >= COLD_HOLDING_LIMIT_C)
-    assert first_breach == detectable
-    # And nothing between the fault starting and that moment was already breaching.
-    assert all(v < COLD_HOLDING_LIMIT_C for ts, v in after_fault if ts < detectable)
-    assert incident["ground_truth"]["peak_c"] >= COLD_HOLDING_LIMIT_C
+        first_breach = next(ts for ts, v in after_fault if v >= COLD_HOLDING_LIMIT_C)
+        assert first_breach == detectable, incident["incident_id"]
+        # And nothing between the fault starting and that moment was already breaching.
+        assert all(v < COLD_HOLDING_LIMIT_C for ts, v in after_fault if ts < detectable)
+        # Its own peak, read in its own window: never a defrost's earlier in the day.
+        ended = datetime.fromisoformat(incident["ended_at"])
+        own = [v for ts, v in after_fault if ts < ended + timedelta(minutes=120)]
+        assert incident["ground_truth"]["peak_c"] == max(own) >= COLD_HOLDING_LIMIT_C, incident["incident_id"]
+
+
+def check_missing_exports(run_dir: Path, truth: dict) -> None:
+    missing = [i for i in truth["incidents"] if i["kind"] == KIND_MISSING_EXPORT]
+    assert missing
+    for incident in missing:
+        gt = incident["ground_truth"]
+        pos = run_dir / "feeds" / DAY.isoformat() / incident["store_id"] / "pos"
+        written = sorted(p.name for p in pos.glob("*.csv"))
+        assert len(written) == gt["written_files"] == gt["expected_files"] - gt["missing_in_a_row"]
+        expected_at = datetime.fromisoformat(gt["expected_at"])
+        assert not any(expected_at.strftime("%Y%m%d_%H%M") in name for name in written)
+
+
+def test_cooler_detectable_at_matches_the_recorded_data(run_dir: Path, truth: dict):
+    check_cooler_labels(run_dir, truth)
 
 
 def test_missing_export_really_is_missing(run_dir: Path, truth: dict):
-    incident = next(i for i in truth["incidents"] if i["kind"] == KIND_MISSING_EXPORT)
-    gt = incident["ground_truth"]
-    pos = run_dir / "feeds" / DAY.isoformat() / "STORE-001" / "pos"
-    written = sorted(p.name for p in pos.glob("*.csv"))
+    check_missing_exports(run_dir, truth)
 
-    assert len(written) == gt["written_files"] == gt["expected_files"] - 1
-    expected_at = datetime.fromisoformat(gt["expected_at"])
-    assert not any(expected_at.strftime("%Y%m%d_%H%M") in name for name in written)
+
+def test_defrosts_last_as_long_as_the_manufacturers_say(truth: dict):
+    """20-40 minutes (ADR 014): a rule tuned on short defrosts would alarm at every real one."""
+    defrosts = [b for b in truth["benign_excursions"] if b["cause"] == "scheduled_defrost"]
+    assert defrosts
+    for b in defrosts:
+        minutes = (datetime.fromisoformat(b["ended_at"]) - datetime.fromisoformat(b["started_at"])).total_seconds() / 60
+        assert 20 <= minutes <= 40, b
+
+
+# --- held-out faults (ADR 014). Seed 101 is in neither the tuning nor the held-out set. ---
+
+HELD_OUT_TEST_SEED = 101
+
+
+@pytest.fixture(scope="module")
+def held_out_dir(tmp_path_factory) -> Path:
+    out = tmp_path_factory.mktemp("held_out")
+    assert main(["--seed", str(HELD_OUT_TEST_SEED), "--date", DAY.isoformat(), "--stores", "9",
+                 "--held-out", "--out", str(out)]) == 0
+    return out
+
+
+@pytest.fixture(scope="module")
+def held_out_truth(held_out_dir: Path) -> dict:
+    return json.loads((held_out_dir / "truth" / DAY.isoformat() / "incidents.json").read_text())
+
+
+def test_held_out_labels_match_their_data(held_out_dir: Path, held_out_truth: dict):
+    check_cooler_labels(held_out_dir, held_out_truth)
+    check_missing_exports(held_out_dir, held_out_truth)
+
+
+def test_each_held_out_day_has_one_cooler_fault_and_one_or_two_missing_exports_in_a_row(held_out_truth: dict):
+    by_store: dict[str, list[dict]] = {}
+    for i in held_out_truth["incidents"]:
+        by_store.setdefault(i["store_id"], []).append(i)
+    assert len(by_store) == 9
+    causes = set()
+    for store, incidents in by_store.items():
+        coolers = [i for i in incidents if i["kind"] == KIND_COOLER_WARM]
+        missing = sorted(datetime.fromisoformat(i["started_at"]) for i in incidents if i["kind"] == KIND_MISSING_EXPORT)
+        assert len(coolers) == 1, store
+        causes.add(coolers[0]["ground_truth"]["cause"])
+        assert len(missing) in (1, 2), store
+        if len(missing) == 2:
+            assert (missing[1] - missing[0]).total_seconds() == 30 * 60, store  # in a row
+    assert causes == {"compressor_failure", "door_ajar", "compressor_failure_overnight"}
+
+
+def test_a_zero_sales_export_comes_with_its_header_only_and_is_not_an_incident(held_out_dir: Path, held_out_truth: dict):
+    quiet = held_out_truth["benign_exports"]
+    assert len(quiet) == 9  # one a day
+    labelled = {(i["store_id"], i["started_at"]) for i in held_out_truth["incidents"]}
+    for q in quiet:
+        slot = datetime.fromisoformat(q["slot"])
+        path = held_out_dir / "feeds" / DAY.isoformat() / q["store_id"] / "pos" / f"pos_{q['store_id']}_{slot.strftime('%Y%m%d_%H%M')}.csv"
+        assert path.read_text(encoding="utf-8").splitlines() == [",".join(POS_COLUMNS)], q
+        assert (q["store_id"], q["slot"]) not in labelled
+
+
+def test_the_held_out_flag_leaves_the_base_plan_alone(tmp_path: Path, held_out_truth: dict):
+    """Its draws come from a stream of their own: the faulted cooler and first missing slot stay put."""
+    assert main(["--seed", str(HELD_OUT_TEST_SEED), "--date", DAY.isoformat(), "--stores", "9", "--out", str(tmp_path)]) == 0
+    base = json.loads((tmp_path / "truth" / DAY.isoformat() / "incidents.json").read_text())
+
+    def plan(truth: dict) -> dict[str, tuple[str, str]]:
+        out = {}
+        for store in {i["store_id"] for i in truth["incidents"]}:
+            cooler = next(i for i in truth["incidents"] if i["store_id"] == store and i["kind"] == KIND_COOLER_WARM)
+            first = min(i["started_at"] for i in truth["incidents"] if i["store_id"] == store and i["kind"] == KIND_MISSING_EXPORT)
+            out[store] = (cooler["asset_id"], first)
+        return out
+
+    assert plan(held_out_truth) == plan(base)
+    assert base["benign_exports"] == []
+
+
+def test_a_power_blip_is_disclosed_never_labelled(held_out_truth: dict):
+    blips = [b for b in held_out_truth["benign_excursions"] if b["cause"] == "power_blip"]
+    faulted = {(i["store_id"], i["asset_id"]) for i in held_out_truth["incidents"] if i["kind"] == KIND_COOLER_WARM}
+    assert blips, "no blip crossed the limit: precision against blips would go untested"
+    assert all((b["store_id"], b["asset_id"]) not in faulted for b in blips)
 
 
 def test_benign_excursions_are_disclosed_and_unlabelled(truth: dict):
+    check_benign(truth)
+
+
+def test_held_out_benign_excursions_are_disclosed_and_unlabelled(held_out_truth: dict):
+    check_benign(held_out_truth)
+
+
+def check_benign(truth: dict) -> None:
     """Defrost breaches exist, are above the limit, and are deliberately not incidents.
 
     Their presence is what makes precision a real measurement: a rule that alerts on a
@@ -207,14 +313,14 @@ def test_benign_excursions_are_disclosed_and_unlabelled(truth: dict):
 
     labelled = [
         (datetime.fromisoformat(i["started_at"]),
-         datetime.fromisoformat(i["ended_at"]) if i["ended_at"] else datetime.max,
-         i["asset_id"])
+         datetime.fromisoformat(i["ended_at"]) + timedelta(minutes=120) if i["ended_at"] else datetime.max,
+         i["asset_id"], i["store_id"])
         for i in truth["incidents"] if i["kind"] == KIND_COOLER_WARM
     ]
     for b in benign:
         start, end = datetime.fromisoformat(b["started_at"]), datetime.fromisoformat(b["ended_at"])
-        for i_start, i_end, asset in labelled:
-            if asset == b["asset_id"]:
+        for i_start, i_end, asset, store in labelled:
+            if (store, asset) == (b["store_id"], b["asset_id"]):
                 overlaps = start < i_end and i_start < end
                 assert not overlaps, f"benign window overlaps incident {asset}"
 

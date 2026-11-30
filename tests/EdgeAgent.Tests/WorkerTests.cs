@@ -105,7 +105,7 @@ public sealed class WorkerTests : IDisposable
         _owned.Clear();
 
         var stored = OutboxDb.Events(_state.FullName);
-        Assert.Equal(2, stored.Count);
+        Assert.Equal(["PosLine", "PosLine", Outbox.FileReceivedType], stored.Select(e => e.Type)); // the file's lines, then that it came
         Assert.Contains("\"Invoice\":\"00132700002\"", stored[1].Payload, StringComparison.Ordinal);
     }
 
@@ -131,7 +131,7 @@ public sealed class WorkerTests : IDisposable
         _owned.Clear();
 
         Assert.Equal(2, logger.Entries.Count(e => e.Contains("Broken: poll failed (IOException)", StringComparison.Ordinal)));
-        Assert.Single(OutboxDb.Events(_state.FullName));
+        Assert.Equal(["PosLine", Outbox.FileReceivedType], OutboxDb.Events(_state.FullName).Select(e => e.Type));
         Assert.True(worker.ExecuteTask!.IsCompletedSuccessfully); // the failures never reached the host
     }
 
@@ -157,7 +157,7 @@ public sealed class WorkerTests : IDisposable
         _owned.ForEach(d => d.Dispose());
         _owned.Clear();
 
-        Assert.Single(OutboxDb.Events(_state.FullName)); // POS kept to time
+        Assert.Equal(["PosLine", Outbox.FileReceivedType], OutboxDb.Events(_state.FullName).Select(e => e.Type)); // POS kept to time
         Assert.Equal(1, slow.Calls); // still busy on the second tick, so not started twice
         Assert.True(worker.ExecuteTask!.IsCompletedSuccessfully); // its cancelled poll was awaited at shutdown
     }

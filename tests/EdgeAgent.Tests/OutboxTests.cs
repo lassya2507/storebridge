@@ -63,13 +63,46 @@ public sealed class OutboxTests : IDisposable
         Assert.Equal(Entry(), Assert.Single(outbox.LedgerEntries("POS"))); // every field comes back
         Assert.Empty(outbox.LedgerEntries("Cooler"));
         var events = Events();
-        Assert.Equal(["key-A1", "key-A2", Bad.Key], events.Select(e => e.Key));
-        Assert.Equal(["PosLine", "PosLine", "Quarantined"], events.Select(e => e.Type));
+        Assert.Equal(["key-A1", "key-A2", Bad.Key], events.Take(3).Select(e => e.Key));
+        Assert.Equal(["PosLine", "PosLine", "Quarantined", Outbox.FileReceivedType], events.Select(e => e.Type));
         Assert.All(events, e => Assert.Equal(("POS", "pos_0730.csv"), (e.Connector, e.Source))); // the file name, not the agent's path
         var bad = JsonDocument.Parse(events[2].Payload).RootElement;
         Assert.Equal(Bad.Content, bad.GetProperty("Content").GetString()); // what the till wrote, for store IT to see
         Assert.Equal(Bad.Reason, bad.GetProperty("Reason").GetString());
         Assert.Equal("STORE-001", bad.GetProperty("StoreId").GetString());
+        // That the file came, with counts: the cloud tells an export with no rows from one that never came (ADR 014).
+        var came = JsonDocument.Parse(events[3].Payload).RootElement;
+        Assert.Equal(("STORE-001", "pos_0730.csv", "Processed", 2, 1, 512L),
+            (came.GetProperty("StoreId").GetString(), came.GetProperty("Source").GetString(), came.GetProperty("Outcome").GetString(),
+             came.GetProperty("Lines").GetInt32(), came.GetProperty("Quarantined").GetInt32(), came.GetProperty("SizeBytes").GetInt64()));
+        Assert.DoesNotContain("TOMATOES", events[3].Payload, StringComparison.Ordinal); // counts, never content
+    }
+
+    [Fact]
+    public void A_file_with_no_rows_still_says_it_came()
+    {
+        Open().SaveFileRead("POS", Entry(), Read()); // a header-only export: nobody bought anything that half hour
+
+        var came = Assert.Single(Events());
+        Assert.Equal((Outbox.FileReceivedType, "pos_0730.csv"), (came.Type, came.Source));
+        var data = JsonDocument.Parse(came.Payload).RootElement;
+        Assert.Equal(("Processed", 0, 0), (data.GetProperty("Outcome").GetString(), data.GetProperty("Lines").GetInt32(), data.GetProperty("Quarantined").GetInt32()));
+    }
+
+    /// <summary>A file the agent could not open is tried again after each restart; the cloud hears of it once.</summary>
+    [Fact]
+    public void A_file_recorded_again_after_a_restart_is_announced_once_and_each_outcome_is_named()
+    {
+        var tooLarge = Entry(path: "/drop/pos_0800.csv", sha: null!) with { Outcome = FileOutcome.TooLarge, Stored = null };
+        Open().SaveFileRead<PosLine>("POS", tooLarge, read: null);
+        var outbox = Restart();
+        outbox.SaveFileRead<PosLine>("POS", tooLarge with { RecordedAtUtc = _time.GetUtcNow().AddMinutes(5) }, read: null);
+        outbox.SaveFileRead<PosLine>("POS", Entry(path: "/drop/pos_resent.csv") with { Outcome = FileOutcome.Duplicate, Stored = null }, read: null);
+
+        var events = Events();
+        Assert.Equal([("pos_0800.csv", "TooLarge"), ("pos_resent.csv", "Duplicate")],
+            events.Select(e => (e.Source, JsonDocument.Parse(e.Payload).RootElement.GetProperty("Outcome").GetString())));
+        Assert.Equal(3, outbox.LedgerEntries("POS").Count); // the ledger keeps every try
     }
 
     [Fact]
@@ -80,7 +113,8 @@ public sealed class OutboxTests : IDisposable
 
         outbox.SaveFileRead("POS", Entry(sha: "bb22"), Read(Line("A2"), Line("A3"))); // the file grew: its last row again, and a new one
 
-        Assert.Equal(["key-A1", "key-A2", "key-A3"], Events().Select(e => e.Key));
+        Assert.Equal(["key-A1", "key-A2", "key-A3"], Events().Where(e => e.Type == "PosLine").Select(e => e.Key));
+        Assert.Equal(2, Events().Count(e => e.Type == Outbox.FileReceivedType)); // each read of the grown file is announced
         Assert.Equal(2, outbox.LedgerEntries("POS").Count); // the ledger keeps both reads
     }
 
@@ -237,7 +271,7 @@ public sealed class OutboxTests : IDisposable
         Assert.Equal("key-old", Assert.Single(outbox.Unsent(10)).Key);
         Assert.Contains(_logger.Entries, e => e.Contains("upgraded from schema version 1 to 2", StringComparison.Ordinal));
         outbox.SaveFileRead("POS", Entry(), Read(Line("A1"))); // and it takes new events as before
-        Assert.Equal(2, outbox.Pending());
+        Assert.Equal(3, outbox.Pending()); // the old one, A1, and that its file came
     }
 
     [Fact]
@@ -251,8 +285,9 @@ public sealed class OutboxTests : IDisposable
         outbox = Restart();
 
         Assert.Equal(["key-A1", "key-A2"], first.Select(e => e.Key));
-        Assert.Equal(["key-A3"], outbox.Unsent(10).Select(e => e.Key));
-        Assert.Equal(1, outbox.Pending());
+        Assert.Equal(["PosLine", Outbox.FileReceivedType], outbox.Unsent(10).Select(e => e.Type));
+        Assert.Equal("key-A3", outbox.Unsent(10)[0].Key);
+        Assert.Equal(2, outbox.Pending());
     }
 
     /// <summary>The dead letter stays in the outbox with its reason; a notice without its content goes to the cloud.</summary>
@@ -266,15 +301,15 @@ public sealed class OutboxTests : IDisposable
         outbox.RecordBatch([], [new DeadLetter(dead, "1,200,000 bytes, over the 1,000,000-byte limit of one message", 1_200_000)]);
 
         var unsent = outbox.Unsent(10);
-        Assert.Equal("key-A2", unsent[0].Key);
-        var notice = unsent[1];
+        Assert.Equal(("key-A2", Outbox.FileReceivedType), (unsent[0].Key, unsent[1].Type));
+        var notice = unsent[2];
         Assert.Equal((Outbox.DeadLetteredType, "POS", "pos_0730.csv"), (notice.Type, notice.Connector, notice.Source));
         var about = JsonDocument.Parse(notice.Payload).RootElement;
         Assert.Equal(("key-A1", "PosLine", 1_200_000), (about.GetProperty("Key").GetString(), about.GetProperty("Type").GetString(), about.GetProperty("Bytes").GetInt32()));
         Assert.DoesNotContain("TOMATOES", notice.Payload, StringComparison.Ordinal); // never the content
 
         outbox.RecordBatch([], [new DeadLetter(notice, "refused too", 300)]);
-        Assert.Equal(["key-A2"], outbox.Unsent(10).Select(e => e.Key)); // a notice gets no notice of its own
+        Assert.Equal(["PosLine", Outbox.FileReceivedType], outbox.Unsent(10).Select(e => e.Type)); // a notice gets no notice of its own
     }
 
     /// <summary>
@@ -292,7 +327,7 @@ public sealed class OutboxTests : IDisposable
         outbox.SaveFileRead("POS", Entry(), read);
         outbox.SaveFileRead("POS", Entry(sha: "bb22"), read); // the same row read again stores nothing new
 
-        var events = Events();
+        var events = Events().Where(e => e.Type == "Quarantined").ToList();
         var parts = events.Select(e => JsonDocument.Parse(e.Payload).RootElement).ToList();
         Assert.Equal([1, 2, 3], parts.Select(p => p.GetProperty("Part").GetInt32()));
         Assert.Equal(3, events.Select(e => e.Key).Distinct().Count());
@@ -320,7 +355,8 @@ public sealed class OutboxTests : IDisposable
             }
         });
 
-        Assert.Equal(400, Events().Count);
+        Assert.Equal(400, Events().Count(e => e.Type == "PosLine"));
+        Assert.Equal(400, Events().Count(e => e.Type == Outbox.FileReceivedType)); // one per file
         Assert.Equal(400, outbox.LedgerEntries("POS").Count);
     }
 }

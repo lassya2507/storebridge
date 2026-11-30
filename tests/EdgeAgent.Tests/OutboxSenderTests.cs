@@ -92,7 +92,7 @@ public sealed class OutboxSenderTests : IDisposable
 
         Assert.Equal(["key-A1"], duringThePause); // A2 was acknowledged and marked; A1 was not
         Assert.Equal(["key-A2", "key-A1"], Sent());
-        Assert.Single(_logger.Entries, e => e.Contains("1 of 2 events not acknowledged (Local_MsgTimedOut", StringComparison.Ordinal));
+        Assert.Single(_logger.Entries, e => e.Contains("1 of 3 events not acknowledged (Local_MsgTimedOut", StringComparison.Ordinal)); // A1, A2, the file's FileReceived
         Assert.Contains(_logger.Entries, e => e.Contains("sending again after 1 failed tries", StringComparison.Ordinal));
     }
 
@@ -107,7 +107,7 @@ public sealed class OutboxSenderTests : IDisposable
         await sender.StopAsync(CancellationToken.None);
 
         Assert.Equal(["key-A1", "key-A3"], Sent());
-        Assert.Equal(3, _kafka.Sends); // A1, A3 and the notice: the big one never left
+        Assert.Equal(4, _kafka.Sends); // A1, A3, the file's FileReceived and the notice: the big one never left
         var notice = Assert.Single(_kafka.Acknowledged, m => m.Message.GetProperty("Type").GetString() == Outbox.DeadLetteredType).Message.GetProperty("Data");
         Assert.Equal("key-A2", notice.GetProperty("Key").GetString());
         Assert.InRange(notice.GetProperty("Bytes").GetInt32(), OutboxSender.MaxMessageBytes + 1, int.MaxValue);
@@ -161,7 +161,7 @@ public sealed class OutboxSenderTests : IDisposable
         using var sender = Sender();
 
         await sender.StartAsync(CancellationToken.None);
-        await Until(() => _kafka.Sends == 2 && _kafka.Acknowledged.Count == 1);
+        await Until(() => _kafka.Sends == 3 && _kafka.Acknowledged.Count == 2); // A1 and the FileReceived answered, A2 never
         var stopping = sender.StopAsync(CancellationToken.None);
         await Drive(() => stopping.IsCompleted); // the stop waits out its grace period on the clock
         await stopping;
@@ -180,7 +180,7 @@ public sealed class OutboxSenderTests : IDisposable
         using var sender = Sender();
 
         await sender.StartAsync(CancellationToken.None);
-        await Until(() => _kafka.Sends == 2);
+        await Until(() => _kafka.Sends == 3); // A1, A2 (answered late) and the file's FileReceived
         var stopping = sender.StopAsync(CancellationToken.None);
         // The clock is not moving, so a sender waiting out its grace is still waiting after this.
         await Task.WhenAny(stopping, Task.Delay(500, TestContext.Current.CancellationToken));

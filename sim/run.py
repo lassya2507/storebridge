@@ -79,9 +79,13 @@ COOLER_CYCLE_MINUTES = 35        # compressor on/off period
 COOLER_CYCLE_AMPLITUDE_C = 1.1
 COOLER_SENSOR_NOISE_C = 0.15     # gaussian, per reading
 COOLER_READING_SECONDS = 60
-DEFROST_EVERY_HOURS = 6          # benign: pushes briefly above the limit
-DEFROST_MINUTES = 7
-DEFROST_PEAK_C = 6.1
+# Defrost is benign but warm, and SOURCED (ADR 014): four a day, six hours apart, and "the interior
+# temperature may rise 10°F to 20°F" (Polar King's sequence of operation); a 20-minute defrost in
+# Heatcraft's unit cooler manual, 30 (electric) and 40 (air) minutes by default in its Beacon II
+# controller. Each cooler draws its own length and rise from these ranges.
+DEFROST_EVERY_HOURS = 6
+DEFROST_MINUTES_RANGE = (20, 40)
+DEFROST_RISE_C_RANGE = (5.6, 11.1)   # 10-20 °F
 AMBIENT_C = 22.0                 # store floor temperature a failed cooler drifts toward
 FAULT_TAU_MINUTES = 95.0         # Newton's law of cooling time constant while faulted
 RECOVERY_TAU_MINUTES = 22.0      # faster once the compressor is running again
@@ -266,21 +270,26 @@ def export_slots(day: Date) -> list[datetime]:
 
 
 def write_pos_exports(
-    out_dir: Path, day: Date, store_id: str, baskets: list[dict], skip_slot: datetime | None
+    out_dir: Path, day: Date, store_id: str, baskets: list[dict], skip_slots: set[datetime],
+    quiet_slot: datetime | None = None,
 ) -> tuple[int, int]:
-    """Write one CSV per export slot. Returns (files written, rows written)."""
+    """Write one CSV per export slot. Returns (files written, rows written).
+
+    A skipped slot's file is never written (the missing-export incident). The quiet slot's file
+    is written with its header only: nobody bought anything that half hour (benign, held out).
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     midnight = datetime.combine(day, datetime.min.time())
     files = rows = 0
     for slot in export_slots(day):
         window_start = slot - timedelta(minutes=EXPORT_EVERY_MINUTES)
-        in_window = [
+        in_window = [] if slot == quiet_slot else [
             line
             for b in baskets
             if window_start <= midnight + timedelta(minutes=b["minute"]) < slot
             for line in b["lines"]
         ]
-        if skip_slot is not None and slot == skip_slot:
+        if slot in skip_slots:
             continue  # the missing-export incident: the file is simply never written
         path = out_dir / f"pos_{store_id}_{slot.strftime('%Y%m%d_%H%M')}.csv"
         with path.open("w", newline="", encoding="utf-8") as fh:
@@ -296,15 +305,24 @@ def write_pos_exports(
 # Cooler sensors
 # --------------------------------------------------------------------------------------
 
-def defrost_offset(minute: int, phase: int) -> tuple[float, bool]:
+def defrost_offset(minute: int, phase: int, length: int, rise: float) -> tuple[float, bool]:
     """Benign warm excursion. Returns (offset in °C, whether a defrost is active)."""
     period = DEFROST_EVERY_HOURS * 60
     into = (minute - phase) % period
-    if 0 <= into < DEFROST_MINUTES:
+    if 0 <= into < length:
         # Rise and fall across the defrost window.
-        shape = math.sin(math.pi * into / DEFROST_MINUTES)
-        return (DEFROST_PEAK_C - COOLER_BASELINE_C) * shape, True
+        return rise * math.sin(math.pi * into / length), True
     return 0.0, False
+
+
+def door_offset(minute: int, start: int, close: int, plateau: float, tau: float) -> float:
+    """A door left ajar: warm air leaks in and the cooler settles `plateau` above normal; once shut, it recovers."""
+    if minute < start:
+        return 0.0
+    if minute < close:
+        return plateau * (1.0 - math.exp(-(minute - start) / tau))
+    at_close = plateau * (1.0 - math.exp(-(close - start) / tau))
+    return at_close * math.exp(-(minute - close) / RECOVERY_TAU_MINUTES)
 
 
 def fault_offset(minute: int, start: int, repair: int | None) -> float:
@@ -323,11 +341,26 @@ def fault_offset(minute: int, start: int, repair: int | None) -> float:
 def build_cooler_series(
     seed: int, day: Date, store_id: str, asset_id: str,
     fault: tuple[int, int | None] | None,
+    *,
+    door: tuple[int, int, float, float] | None = None,
+    blip: tuple[int, int] | None = None,
 ) -> tuple[list[dict], list[BenignExcursion]]:
+    """One cooler's day of readings, and its benign warm spells.
+
+    `fault`: a compressor failure (start, repair) in minutes after midnight. `door`: a door left
+    ajar (start, close, plateau °C, time constant). `blip`: a power blip (off, back on), benign.
+    A defrost inside a fault's window is part of that incident, so it is not disclosed as benign.
+    """
     rng = stream(seed, f"cooler:{store_id}:{asset_id}")
     cycle_phase = rng.randrange(COOLER_CYCLE_MINUTES)
     defrost_phase = rng.randrange(DEFROST_EVERY_HOURS * 60)
+    defrost_minutes = rng.randint(*DEFROST_MINUTES_RANGE)
+    defrost_rise = rng.uniform(*DEFROST_RISE_C_RANGE)
     midnight = datetime.combine(day, datetime.min.time())
+    # Minutes that belong to a labelled incident: from its start to 120 minutes after it ends,
+    # the window an alert is matched in (ADR 014).
+    incident = (fault[0], (fault[1] if fault[1] is not None else 24 * 60) + 120) if fault else (
+        (door[0], door[1] + 120) if door else None)
 
     readings: list[dict] = []
     excursions: list[BenignExcursion] = []
@@ -335,11 +368,15 @@ def build_cooler_series(
 
     step = COOLER_READING_SECONDS // 60 or 1
     for minute in range(0, 24 * 60, step):
-        cycle = COOLER_CYCLE_AMPLITUDE_C * math.sin(
+        # A compressor running without stopping (the door ajar) no longer cycles on and off.
+        ajar = door is not None and door[0] <= minute < door[1]
+        cycle = 0.0 if ajar else COOLER_CYCLE_AMPLITUDE_C * math.sin(
             2 * math.pi * ((minute + cycle_phase) % COOLER_CYCLE_MINUTES) / COOLER_CYCLE_MINUTES
         )
-        d_offset, defrosting = defrost_offset(minute, defrost_phase)
+        d_offset, defrosting = defrost_offset(minute, defrost_phase, defrost_minutes, defrost_rise)
         f_offset = fault_offset(minute, *fault) if fault else 0.0
+        f_offset += door_offset(minute, *door) if door else 0.0
+        f_offset += fault_offset(minute, *blip) if blip else 0.0
         temperature = COOLER_BASELINE_C + cycle + d_offset + f_offset
         reading = round(temperature + rng.gauss(0.0, COOLER_SENSOR_NOISE_C), 2)
         ts = midnight + timedelta(minutes=minute)
@@ -368,6 +405,19 @@ def build_cooler_series(
                 ))
             open_excursion = None
 
+    if incident:
+        lo, hi = (midnight + timedelta(minutes=m) for m in incident)
+        excursions = [e for e in excursions if not (e.started_at < hi and lo < e.ended_at)]
+    if blip:
+        # The power blip's warm spell, if it crossed the limit: from its first warm reading to its last.
+        warm = [(datetime.strptime(r["timestamp"], "%Y-%m-%dT%H:%M:%SZ"), float(r["value"]))
+                for r in readings[blip[0] // step:(blip[1] + 60) // step]]
+        warm = [(ts, v) for ts, v in warm if v >= COLD_HOLDING_LIMIT_C]
+        if warm:
+            excursions.append(BenignExcursion(
+                store_id=store_id, asset_id=asset_id, cause="power_blip",
+                started_at=warm[0][0], ended_at=warm[-1][0] + timedelta(minutes=step),
+                peak_c=round(max(v for _, v in warm), 2)))
     return readings, excursions
 
 
@@ -408,90 +458,114 @@ def _minutes_at_risk(readings: list[dict], fault_start: datetime) -> int:
     return count
 
 
-def generate_store_day(seed: int, day: Date, store_id: str, feeds_root: Path) -> dict:
+def generate_store_day(seed: int, day: Date, store_id: str, feeds_root: Path, held_out: bool = False) -> dict:
+    """One store's day. `held_out` adds the faults and benign cases kept out of tuning (ADR 014).
+
+    The held-out draws come from a stream of their own, so the base plan, and every number
+    recorded from it, is the same with or without them.
+    """
     plan = stream(seed, f"incidents:{store_id}")
+    variant = stream(seed, f"held-out:{store_id}") if held_out else None
 
     coolers = ["COOLER-01", "COOLER-02"]
     incidents: list[Incident] = []
     benign: list[BenignExcursion] = []
+    quiet_exports: list[dict] = []
+    midnight = datetime.combine(day, datetime.min.time())
 
     # --- cooler fault -----------------------------------------------------------------
     faulted = plan.choice(coolers)
     fault_start = plan.randrange(11 * 60, 18 * 60)        # during trading hours
     fault_repair = fault_start + plan.randrange(70, 190)  # someone notices and fixes it
+    cause, door, blip = "compressor_failure", None, None
+    if variant:
+        # ASSUMPTIONS, no source (ADR 014): how each held-out fault and blip behaves.
+        cause = variant.choice(["compressor_failure", "door_ajar", "compressor_failure_overnight"])
+        if cause == "compressor_failure_overnight":
+            fault_start = variant.randrange(0, 5 * 60)                       # nobody in the store
+            fault_repair = OPEN_HOUR * 60 + variant.randrange(15, 91)         # found after opening
+        elif cause == "door_ajar":
+            fault_repair = fault_start + variant.randrange(120, 301)          # shut 2-5 hours later
+            door = (fault_start, fault_repair, variant.uniform(2.5, 6.0), variant.uniform(30.0, 60.0))
+        blip_start = variant.randrange(0, 24 * 60 - 90)
+        blip = (blip_start, blip_start + variant.randrange(10, 26))           # off 10-25 minutes
 
     sensors_dir = feeds_root / store_id / "sensors"
     readings_written = 0
     for asset_id in coolers:
-        fault = (fault_start, fault_repair) if asset_id == faulted else None
-        readings, excursions = build_cooler_series(seed, day, store_id, asset_id, fault)
+        is_faulted = asset_id == faulted
+        fault = (fault_start, fault_repair) if is_faulted and door is None else None
+        readings, excursions = build_cooler_series(
+            seed, day, store_id, asset_id, fault,
+            door=door if is_faulted else None, blip=None if is_faulted else blip)
         write_cooler_csv(sensors_dir, store_id, asset_id, readings)
         readings_written += len(readings)
         benign.extend(excursions)
 
-        if fault is None:
+        if not is_faulted:
             continue
         # detectable_at comes from the data we just wrote: the first reading at or above
         # the limit after the fault began. Never modelled, so the label cannot drift.
-        midnight = datetime.combine(day, datetime.min.time())
-        breach = next(
-            (
-                r for r in readings
-                if float(r["value"]) >= COLD_HOLDING_LIMIT_C
-                and datetime.strptime(r["timestamp"], "%Y-%m-%dT%H:%M:%SZ")
-                >= midnight + timedelta(minutes=fault_start)
-            ),
-            None,
-        )
+        started = midnight + timedelta(minutes=fault_start)
+        window = [(datetime.strptime(r["timestamp"], "%Y-%m-%dT%H:%M:%SZ"), float(r["value"])) for r in readings]
+        window = [(ts, v) for ts, v in window if started <= ts < midnight + timedelta(minutes=fault_repair + 120)]
+        breach = next((ts for ts, v in window if v >= COLD_HOLDING_LIMIT_C), None)
         if breach is None:
             raise AssertionError(
                 f"{asset_id}: injected fault never crossed {COLD_HOLDING_LIMIT_C} C, so it "
                 "has no detectable_at and cannot be scored. Check the thermal constants."
             )
-        peak = max(float(r["value"]) for r in readings)
         incidents.append(Incident(
             incident_id=f"{day.isoformat()}-{store_id}-{asset_id}-warm",
             store_id=store_id,
             kind=KIND_COOLER_WARM,
             severity=SEVERITY_CRITICAL,
             asset_id=asset_id,
-            started_at=midnight + timedelta(minutes=fault_start),
-            detectable_at=datetime.strptime(breach["timestamp"], "%Y-%m-%dT%H:%M:%SZ"),
+            started_at=started,
+            detectable_at=breach,
             ended_at=midnight + timedelta(minutes=fault_repair),
             ground_truth={
                 "limit_c": COLD_HOLDING_LIMIT_C,
-                "peak_c": round(peak, 2),
-                "minutes_above_limit": _minutes_at_risk(
-                    readings, midnight + timedelta(minutes=fault_start)
-                ),
-                "cause": "compressor_failure",
+                "peak_c": round(max(v for _, v in window), 2),  # this fault's peak, not a defrost's
+                "minutes_above_limit": _minutes_at_risk(readings, started),
+                "cause": cause,
             },
         ))
 
     # --- missing export ---------------------------------------------------------------
     slots = export_slots(day)
-    skipped = plan.choice(slots[2:-2])  # not the first or last file of the day
+    skipped = [plan.choice(slots[2:-2])]  # not the first or last file of the day
+    quiet = None
+    if variant:
+        if variant.choice(["one", "two_in_a_row"]) == "two_in_a_row":
+            i = slots.index(skipped[0])
+            skipped.append(slots[i + 1])  # slots[2:-2] leaves room for the next one
+        # A half hour with no sales: the export comes, header only (a cashier off sick, say).
+        quiet = variant.choice([s for s in slots[1:-1] if s not in skipped])
+        quiet_exports.append({"store_id": store_id, "slot": quiet.isoformat(), "cause": "no_sales"})
     baskets = build_baskets(seed, day, store_id, load_profile(BASKET_PROFILE))
     files, rows = write_pos_exports(
-        feeds_root / store_id / "pos", day, store_id, baskets, skip_slot=skipped
+        feeds_root / store_id / "pos", day, store_id, baskets, skip_slots=set(skipped), quiet_slot=quiet
     )
-    incidents.append(Incident(
-        incident_id=f"{day.isoformat()}-{store_id}-pos-missing-{skipped.strftime('%H%M')}",
-        store_id=store_id,
-        kind=KIND_MISSING_EXPORT,
-        severity=SEVERITY_WARNING,
-        asset_id="pos-export",
-        started_at=skipped,
-        detectable_at=skipped + timedelta(minutes=EXPORT_GRACE_MINUTES),
-        ended_at=None,  # a file that never arrives is never resolved on the day
-        ground_truth={
-            "expected_at": skipped.isoformat(),
-            "grace_minutes": EXPORT_GRACE_MINUTES,
-            "cadence_minutes": EXPORT_EVERY_MINUTES,
-            "expected_files": len(slots),
-            "written_files": files,
-        },
-    ))
+    for slot in skipped:
+        incidents.append(Incident(
+            incident_id=f"{day.isoformat()}-{store_id}-pos-missing-{slot.strftime('%H%M')}",
+            store_id=store_id,
+            kind=KIND_MISSING_EXPORT,
+            severity=SEVERITY_WARNING,
+            asset_id="pos-export",
+            started_at=slot,
+            detectable_at=slot + timedelta(minutes=EXPORT_GRACE_MINUTES),
+            ended_at=None,  # a file that never arrives is never resolved on the day
+            ground_truth={
+                "expected_at": slot.isoformat(),
+                "grace_minutes": EXPORT_GRACE_MINUTES,
+                "cadence_minutes": EXPORT_EVERY_MINUTES,
+                "expected_files": len(slots),
+                "written_files": files,
+                "missing_in_a_row": len(skipped),
+            },
+        ))
 
     return {
         "store_id": store_id,
@@ -500,6 +574,7 @@ def generate_store_day(seed: int, day: Date, store_id: str, feeds_root: Path) ->
         "sensor_readings": readings_written,
         "incidents": incidents,
         "benign": benign,
+        "quiet_exports": quiet_exports,
     }
 
 
@@ -510,8 +585,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--date", type=Date.fromisoformat, default=Date.today(),
                         help="Day to simulate, YYYY-MM-DD.")
     parser.add_argument("--stores", type=int, default=1, help="Number of stores.")
+    parser.add_argument("--first-store", type=int, default=1,
+                        help="The first store's number: STORE-<n>. The evaluation gives each seed its own store.")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "data" / "out",
                         help="Output root. feeds/, systems/ and truth/ are created beneath it.")
+    parser.add_argument("--held-out", action="store_true",
+                        help="Add the faults and benign cases kept out of tuning (ADR 014): door ajar, "
+                             "overnight failure, two exports missing, a power blip, a zero-sales export.")
     args = parser.parse_args(argv)
 
     feeds_root = args.out / "feeds" / args.date.isoformat()
@@ -520,8 +600,8 @@ def main(argv: list[str] | None = None) -> int:
     truth_root.mkdir(parents=True, exist_ok=True)
 
     results = [
-        generate_store_day(args.seed, args.date, f"STORE-{n:03d}", feeds_root)
-        for n in range(1, args.stores + 1)
+        generate_store_day(args.seed, args.date, f"STORE-{n:03d}", feeds_root, held_out=args.held_out)
+        for n in range(args.first_store, args.first_store + args.stores)
     ]
     systems_root = args.out / "systems" / args.date.isoformat()
     for r in results:
@@ -537,6 +617,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         incidents=all_incidents,
         benign=all_benign,
+        benign_exports=[q for r in results for q in r["quiet_exports"]],
     )
 
     # Beside the answer key, never in feeds/: a real store sends only POS exports and sensor
@@ -546,6 +627,7 @@ def main(argv: list[str] | None = None) -> int:
         "warning": "Synthetic data produced by sim/run.py. Not real store data.",
         "date": args.date.isoformat(),
         "seed": args.seed,
+        "held_out": args.held_out,
         "stores": [r["store_id"] for r in results],
         "pos_files": sum(r["pos_files"] for r in results),
         "pos_rows": sum(r["pos_rows"] for r in results),
@@ -564,8 +646,11 @@ def main(argv: list[str] | None = None) -> int:
             "from its weekly cycle, as it has no calendar dates.",
             "Unit prices fitted to UCI's measured quantiles, which are UK giftware "
             "prices standing in for grocery prices.",
-            "Cooler thermal model (baseline, cycling, defrost, fault ramp) is MODELLED, "
-            "not fitted: no public supermarket cooler telemetry was found.",
+            "Cooler thermal model (baseline, cycling, fault ramp) is MODELLED, not fitted: "
+            "no public supermarket cooler telemetry was found. Defrost length and rise are "
+            "from manufacturers' documents (ADR 014).",
+            "Held-out faults (door ajar, overnight failure, power blip, zero-sales export): "
+            "MODELLED, no source.",
             "Staff rota, headcount and call-outs (sim/schedule.py): not measured.",
         ],
     }, indent=2) + "\n")

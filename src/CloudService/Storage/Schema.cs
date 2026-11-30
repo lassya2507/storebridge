@@ -11,7 +11,7 @@ namespace CloudService.Storage;
 public static partial class Schema
 {
     /// <summary>The newest version this code knows. The service refuses any other.</summary>
-    public const int Version = 1;
+    public const int Version = 2;
 
     public const string IngestRole = "storebridge_ingest";
     public const string ReaderRole = "storebridge_reader";

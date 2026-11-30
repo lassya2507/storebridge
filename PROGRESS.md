@@ -2,11 +2,67 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** **item 5e**: ADR 014, the alert rules in the cloud service, over the events in
-PostgreSQL. Write each rule's threshold and the precision/recall/time-to-detect targets down
-before scoring anything; tune on some seeds, then 5f scores them on held-out seeds and an incident
-variant never used for tuning, against `data/out/truth/`. Then item 6 (the SignalR dashboard, the
-last Must item) → 7, and the demo in `docs/demo-plan.md`.
+**Next step:** **item 6**, the SignalR dashboard, the last Must item: the cloud service pushes
+each new alert (the `alerts` table, ADR 014) live to a React + TypeScript page, read through
+`storebridge_reader`, one store at a time. Then item 7, and the demo in `docs/demo-plan.md`.
+
+---
+
+## Sun Nov 29, 2026 (night) — items 5e–5f: two alert rules, tuned on five seeds, scored on twenty others
+
+### Built
+
+- ADR 014 (accepted): the rules are SQL over `events` in the cloud, run after each stored batch,
+  alerts add-only; event time. Rule A: every reading at or above 5 °C for N minutes. Rule B: a slot's
+  export not received 15 minutes after it was due. Candidates, split, held-out faults, matching and
+  targets were written down before any rule ran.
+- Edge: a `FileReceived` event for every recorded file (counts only, in the ledger entry's
+  transaction; a retry after a restart is announced once), so an export with no sales is not missing.
+- Simulator: defrosts from manufacturers' documents (20–40 minutes, rising 5.6–11.1 °C);
+  `--held-out` adds a door left ajar, an overnight compressor failure, two exports missing in a row,
+  and benign a power blip and a zero-sales export, from a random stream of their own; `--first-store`.
+- Cloud: schema 002 (`alerts`, row-level security, an index); `Alerts/AlertRules.cs`; the consumer
+  runs the rules after each batch, for every store at startup, and retries a failure after the next
+  batch; `CloudService rules` lists what they find, read-only.
+- `sim/eval_alerts.py`: each store-day through the real agent, Kafka and cloud service; precision,
+  recall, F1, Wilson 95% intervals, minutes to detect, recall by fault kind, every miss and false
+  alarm. CI job `alert-eval` runs the held-out split on every push.
+- Real run: run 4b checks the cloud's own alerts. `mutate.py`: B25–B28, G1–G6, A1–A10, N5–N7.
+
+### Numbers measured (and how)
+
+- `python3 -I sim/eval_alerts.py "$PWD" tune` (seeds 1–5, 20:16–20:17 EST, 44 s): cooler faults 5/5
+  at every N; false alarms 38 (N = 15), 6 (30), 0 (45, 60, 90); **N = 45** picked by the frozen rule
+  and written to `appsettings.json` before the held-out seeds existed. Exports 5/5, none false.
+- `python3 -I sim/eval_alerts.py "$PWD" held-out` (seeds 6–25, 20:17–20:20 EST, 141 s): cooler 20/20
+  (compressor 8/8, overnight 5/5, door ajar 7/7), 1 false alarm, precision 0.952 [0.773, 0.992],
+  recall 1.0 [0.839, 1.0], median 45 minutes to detect; exports 30/30, none false, precision and
+  recall 1.0 [0.886, 1.0]. Every target met.
+- `python3 -I tools/run_agent.py "$PWD"`: 33/33 (20:21–20:25 EST); 12,229 events, 22 repeats for
+  12,251 messages; 500 read again; the cloud's own rules raised 2 alerts, the day's 2 incidents.
+- `python3 -I tools/docker_check.py "$PWD"`: 24/24 (20:25–20:28 EST); PostgreSQL 48.2 MiB (peak 137),
+  cloud 74.2 MiB (peak 82).
+- `python3 -I tools/mutate.py "$PWD"` (every target but the real-run ones; 20:28–20:40 EST): 202 bugs,
+  202 caught. `dotnet test` 261/261, Python 69/69, no vulnerable packages (20:20–20:21 EST).
+
+### Learned
+
+- Defrosts last 20–40 minutes (Polar King, Heatcraft); the simulator's 7 would have tuned N far too
+  short. Real sources first, then tune.
+- The held-out false alarm: a power blip ran into a defrost, warm for 47 minutes. A rule that knows
+  only "how long" cannot tell two benign causes back to back from a fault; left as found.
+- 20 of 20 is "at least 84%" at 95% confidence (Wilson), not 100%.
+
+### Broke, and how it was fixed
+
+- Saving `FileReceived` before the ledger entry turned a refused ledger write into a null-reference
+  error; it is saved after it now, in the same transaction.
+- Found while writing the rule tests: one sale stamped 2099 moved a store's clock past its real
+  day and silenced rule B. Events dated over an hour after they were received are left out of the
+  clock; a test and A5 put it back and fail.
+- The cooler tests' noon readings made the morning's export slots due; moved to 05:00. A hand count
+  fixed one expected minute. N5 and N7 did not build at first (warnings are errors); rewritten.
+- A fault's `peak_c` was the day's maximum, which a defrost could supply; now its own window (G5).
 
 ---
 

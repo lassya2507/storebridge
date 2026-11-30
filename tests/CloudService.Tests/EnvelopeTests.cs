@@ -42,6 +42,35 @@ public sealed class EnvelopeTests
         Assert.Equal(payload, e.Data);
     }
 
+    /// <summary>
+    /// The announcement of a file with no rows, saved by the edge's real outbox and wrapped by its
+    /// real sender: what the missing-export rule counts on (ADR 014).
+    /// </summary>
+    [Fact]
+    public void A_files_arrival_as_the_edge_agent_saves_and_sends_it_is_read()
+    {
+        var state = Directory.CreateTempSubdirectory("storebridge-contract-");
+        try
+        {
+            using var outbox = new Outbox(state.FullName, Store, TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+            var entry = new EdgeAgent.FileDrop.LedgerEntry("/drop/pos_STORE-001_20261123_1900.csv", 74,
+                new DateTime(2026, 11, 23, 19, 0, 4, DateTimeKind.Utc), "aa11", EdgeAgent.FileDrop.FileOutcome.Processed, "0 lines, 0 quarantined", DateTimeOffset.UtcNow);
+            outbox.SaveFileRead("POS", entry, new EdgeAgent.SourceRead<EdgeAgent.Pos.PosLine>(entry.Path, [], [], ResolvedCutOffRow: null));
+            var sent = Assert.Single(outbox.Unsent(10));
+
+            var (e, reason) = EnvelopeReader.Read(Encoding.UTF8.GetBytes(Store), OutboxSender.Envelope(sent, Store));
+
+            Assert.Null(reason);
+            Assert.Equal((Outbox.FileReceivedType, "POS", "pos_STORE-001_20261123_1900.csv", (DateTimeOffset?)null),
+                (e!.Type, e.Connector, e.Source, e.OccurredAt));
+            Assert.Contains("\"Lines\":0", e.Data, StringComparison.Ordinal);
+        }
+        finally
+        {
+            state.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void The_envelope_versions_agree() => Assert.Equal(OutboxSender.EnvelopeVersion, EnvelopeReader.Version);
 

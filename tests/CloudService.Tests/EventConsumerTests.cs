@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using CloudService.Alerts;
 using CloudService.Ingest;
 using CloudService.Storage;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -19,15 +20,15 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
     {
         var source = new FakeSource([Messages.Event("STORE-001", "a", 0)], [Messages.Event("STORE-001", "b", 1)]);
         var store = new FlakyStore(source, failures: 2);
-        using var consumer = new EventConsumer(source, store, 500, _time, NullLogger.Instance);
+        using var consumer = new EventConsumer(source, store, new FakeRules(source), 500, _time, NullLogger.Instance);
 
         await consumer.StartAsync(TestContext.Current.CancellationToken);
         await Drive(() => source.Log.Contains("done 1"));
         await consumer.StopAsync(Ct);
 
         // Two failed tries and a third that stored it, all before "done", and the second batch read only after.
-        Assert.Equal(["next", "store 0 failed", "store 0 failed", "store 0", "done 0", "next", "store 1", "done 1"],
-            source.Log.Where(e => !e.StartsWith("next (empty)", StringComparison.Ordinal)).Take(8));
+        Assert.Equal(["next", "store 0 failed", "store 0 failed", "store 0", "done 0", "rules everywhere", "next", "store 1", "done 1", "rules STORE-001"],
+            source.Log.Where(e => !e.StartsWith("next (empty)", StringComparison.Ordinal)).Take(10));
         Assert.Equal("close", source.Log.Last());
     }
 
@@ -36,7 +37,7 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
     {
         var source = new FakeSource([Messages.Event("STORE-001", "a", 0)]);
         var store = new FlakyStore(source, failures: int.MaxValue);
-        using var consumer = new EventConsumer(source, store, 500, _time, NullLogger.Instance);
+        using var consumer = new EventConsumer(source, store, new FakeRules(source), 500, _time, NullLogger.Instance);
 
         await consumer.StartAsync(TestContext.Current.CancellationToken);
         await Drive(() => source.Log.Count(e => e == "store 0 failed") >= 3);
@@ -53,13 +54,56 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
         var source = new FakeSource(
             [Messages.Event("STORE-001", "a", 0), Messages.Event("STORE-001", "b", 1)],
             [Messages.Event("STORE-001", "b", 2), Messages.Raw("STORE-001", "garbage", 3), Messages.Event("STORE-002", "a", 4)]);
-        using var consumer = new EventConsumer(source, new EventStore(db.Ingest), 500, _time, NullLogger.Instance);
+        using var consumer = new EventConsumer(source, new EventStore(db.Ingest), new FakeRules(source), 500, _time, NullLogger.Instance);
 
         await consumer.StartAsync(TestContext.Current.CancellationToken);
         await Drive(() => source.Log.Contains("done 2"));
         await consumer.StopAsync(Ct);
 
         Assert.Equal((3, 1, 1), (await db.CountAsync("events"), await db.CountAsync("repeats"), await db.CountAsync("rejected")));
+    }
+
+    /// <summary>At startup for every store, then for the stores each batch brought; never on a turn that read nothing.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task The_rules_run_everywhere_at_startup_then_for_each_batchs_stores()
+    {
+        var source = new FakeSource([Messages.Event("STORE-001", "a", 0), Messages.Event("STORE-002", "b", 1)], [Messages.Event("STORE-002", "c", 2)]);
+        using var consumer = new EventConsumer(source, new FlakyStore(source, failures: 0), new FakeRules(source), 500, _time, NullLogger.Instance);
+
+        await consumer.StartAsync(TestContext.Current.CancellationToken);
+        await Drive(() => source.Log.Count(e => e == "next (empty)") >= 5);
+        await consumer.StopAsync(Ct);
+
+        Assert.Equal(["rules everywhere", "rules STORE-002"], source.Log.Where(e => e.StartsWith("rules", StringComparison.Ordinal)));
+    }
+
+    /// <summary>After a crash between storing and the rules, the restart catches up even with nothing new to read.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task The_rules_run_everywhere_at_startup_even_with_nothing_to_read()
+    {
+        var source = new FakeSource();
+        using var consumer = new EventConsumer(source, new FlakyStore(source, failures: 0), new FakeRules(source), 500, _time, NullLogger.Instance);
+
+        await consumer.StartAsync(TestContext.Current.CancellationToken);
+        await Drive(() => source.Log.Count(e => e == "next (empty)") >= 5);
+        await consumer.StopAsync(Ct);
+
+        Assert.Equal(["rules everywhere"], source.Log.Where(e => e.StartsWith("rules", StringComparison.Ordinal)));
+    }
+
+    /// <summary>A rule that fails never holds the events up, and runs again, everywhere still due, after the next batch.</summary>
+    [Fact(Timeout = 60_000)]
+    public async Task A_rules_failure_holds_nothing_up_and_they_run_again_after_the_next_batch()
+    {
+        var source = new FakeSource([Messages.Event("STORE-001", "a", 0)], [Messages.Event("STORE-002", "b", 1)], [Messages.Event("STORE-001", "c", 2)]);
+        using var consumer = new EventConsumer(source, new FlakyStore(source, failures: 0), new FakeRules(source, failures: 1), 500, _time, NullLogger.Instance);
+
+        await consumer.StartAsync(TestContext.Current.CancellationToken);
+        await Drive(() => source.Log.Contains("done 2") && source.Log.Count(e => e.StartsWith("rules", StringComparison.Ordinal)) >= 3);
+        await consumer.StopAsync(Ct);
+
+        Assert.Equal(["done 0", "rules everywhere failed", "done 1", "rules everywhere", "done 2", "rules STORE-001"],
+            source.Log.Where(e => e.StartsWith("done", StringComparison.Ordinal) || e.StartsWith("rules", StringComparison.Ordinal)));
     }
 
     /// <summary>Moves the fake clock a second at a time, so the consumer's pauses pass, until the condition holds.</summary>
@@ -101,6 +145,24 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
         public void Close() => Record("close");
 
         public void Dispose() { }
+    }
+
+    /// <summary>Records where the rules were asked to run; fails the first <paramref name="failures"/> as a lost connection would.</summary>
+    private sealed class FakeRules(FakeSource source, int failures = 0) : IAlertRules
+    {
+        private int _left = failures;
+
+        public Task<int> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct)
+        {
+            var where = stores is null ? "everywhere" : string.Join(",", stores.Order());
+            if (_left-- > 0)
+            {
+                source.Record($"rules {where} failed");
+                throw new NpgsqlException("connection lost");
+            }
+            source.Record($"rules {where}");
+            return Task.FromResult(0);
+        }
     }
 
     /// <summary>Fails the first <paramref name="failures"/> tries as a lost connection would, then succeeds.</summary>
