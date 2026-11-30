@@ -7,6 +7,9 @@ using CloudService.Storage;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using Npgsql;
 
@@ -19,8 +22,8 @@ public sealed record SignInRequest(string? Store, string? Key);
 public sealed record SessionView(string Store);
 
 /// <summary>
-/// The dashboard's server, <c>CloudService serve</c> (ADR 016): its API now; the live hub and the page
-/// join it. It logs in as <c>storebridge_reader</c> and refuses to run as anything else. Python
+/// The dashboard's server, <c>CloudService serve</c> (ADR 016): the API and the live hub; the page joins
+/// them. It logs in as <c>storebridge_reader</c> and refuses to run as anything else. Python
 /// equivalent: a FastAPI app with a session-cookie dependency on every store route.
 /// </summary>
 public static class DashboardApp
@@ -30,6 +33,9 @@ public static class DashboardApp
 
     /// <summary>Every URL that reads a store's data is under this prefix, and so passes the store check.</summary>
     public const string StoreRoutes = "/api/stores/{storeId}";
+
+    /// <summary>The live hub (<see cref="StoreHub"/>): it carries no data, so it needs no store in its URL.</summary>
+    public const string HubPath = "/hub";
 
     private const string SignInLimit = "sign-in";
     private const string ApiLimit = "api";
@@ -123,12 +129,27 @@ public static class DashboardApp
             limiter.AddPolicy(SignInLimit, http => PerClientPerMinute(http, o => o.SignInTriesPerMinute));
             limiter.AddPolicy(ApiLimit, http => PerClientPerMinute(http, o => o.RequestsPerMinute));
         });
+
+        // The live hub. A page sends only the handshake and pings, tens of bytes; the default allows 32 KB.
+        services.AddSignalR(hub => hub.MaximumReceiveMessageSize = 1024);
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddHostedService(sp => new ChangeListener(reader, sp.GetRequiredService<IHubContext<StoreHub>>(),
+            sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILogger<ChangeListener>>()));
     }
 
     private static void MapEndpoints(WebApplication app)
     {
         app.Use(async (http, next) =>
         {
+            // A browser names the page that made a request in Origin. One from another site is refused:
+            // a WebSocket is not held back by the same-origin rule, so without this a page elsewhere could
+            // open the hub with the user's cookie (cross-site WebSocket hijacking). No Origin, as on a
+            // same-site GET, passes.
+            if (http.Request.Headers.Origin.Count > 0 && !FromThisSite(http.Request))
+            {
+                http.Response.StatusCode = StatusCodes.Status403Forbidden;
+                return;
+            }
             http.Response.Headers.XContentTypeOptions = "nosniff"; // a JSON answer is never run as a page or a script
             if (http.Request.Path.StartsWithSegments("/api"))
             {
@@ -156,7 +177,21 @@ public static class DashboardApp
         var store = app.MapGroup(StoreRoutes).RequireAuthorization().RequireRateLimiting(ApiLimit).AddEndpointFilter(OnlyTheSessionsStore);
         store.MapGet("/alerts", async (ClaimsPrincipal user, StoreReader reader, CancellationToken ct) =>
             Results.Ok(await reader.AlertsAsync(StoreOf(user)!, ct).ConfigureAwait(false)));
+
+        // The live hub: a session, the API's limit, WebSockets only (the browser always sends Origin
+        // on them; one transport, one path to test), and closed when the session ends.
+        app.MapHub<StoreHub>(HubPath, hub =>
+        {
+            hub.Transports = HttpTransportType.WebSockets;
+            hub.CloseOnAuthenticationExpiration = true;
+        }).RequireAuthorization().RequireRateLimiting(ApiLimit);
     }
+
+    /// <summary>Whether Origin names this server's own host and port: <c>urlsplit(origin).netloc == host</c> in Python.</summary>
+    private static bool FromThisSite(HttpRequest request) =>
+        request.Headers.Origin is [{ } origin]
+        && Uri.TryCreate(origin, UriKind.Absolute, out var uri)
+        && string.Equals(uri.Authority, request.Host.Value, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The store check, on every URL under <see cref="StoreRoutes"/>: the store in the address must be

@@ -2,8 +2,9 @@
 
 - **Date:** 2026-11-30
 - **Status:** proposed 2026-11-30, decisions agreed before any code; built in slices (item 6): a1 the
-  API and the store check (decisions 1, 2, 3, 5), a2 the live notice and the hub (4), a3 the page,
-  a4 Compose and the real run
+  API and the store check (decisions 1, 2, 3, 5), a2 the live notice and the hub (4; built
+  2026-11-30 for alerts; the stored batch's notice comes with slice b, the first panel that reads
+  events), a3 the page, a4 Compose and the real run
 
 ## Context
 
@@ -31,14 +32,18 @@ whether the data is flowing, and sales. Its constraints:
    PostgreSQL adds it. The keys that encrypt the cookie live in a folder that must be set (a
    volume in Compose; Blob Storage and Key Vault in Azure), so a restart keeps everyone signed in.
 3. **One origin.** The page, the API and the hub share one address, so the server sends no CORS
-   headers at all; a Content Security Policy, `nosniff`, `Cache-Control: no-store` on the API; no
-   source maps.
+   headers at all; a request whose `Origin` names another site gets 403 (a WebSocket is not held
+   back by the same-origin rule); a Content Security Policy, `nosniff`, `Cache-Control: no-store` on
+   the API; no source maps.
 4. **Live updates are a notice, then a read.** The consumer calls `pg_notify` inside the
    transaction that stores a batch or raises alerts; PostgreSQL delivers it only on commit. The
-   dashboard listens on one connection that never opens a transaction and tells that store's hub
-   connections which panel changed; the page re-reads it through the API. On connect and reconnect
-   the page reads the store's newest 200 alerts and merges them by the alert's key; only keys it
-   has not seen show as new.
+   notice is `alerts STORE-001`: a panel and a store, no data. The dashboard listens on one
+   connection of its own that never opens a transaction, rings that store's hub connections at
+   once, then at most once a second, and after every reconnect rings every page. The page re-reads
+   the panel through the API. On connect and reconnect the page reads the store's newest 200 alerts
+   and merges them by the alert's key; only keys it has not seen show as new. The hub needs a
+   session, takes its store from the cookie, has no method a page can call, uses WebSockets only,
+   shares the API's rate limit and closes when the session ends.
 5. **Rate limits** (assumptions, in configuration): 5 sign-in tries and 120 API requests a minute
    per client address; 429 beyond them.
 6. **Front end:** React 19, TypeScript 6, Vite 8, Microsoft's SignalR client; Vitest with Testing
@@ -57,6 +62,10 @@ whether the data is flowing, and sales. Its constraints:
 - **Separate origins with a CORS allow-list:** cookies would need `SameSite=None` and credentialed
   CORS. **nginx in front:** one more container to harden for a few hundred KB of files.
 - **The alert itself sent over the hub:** a second read path, with its own store check and tests.
+  **The store in the hub's URL, checked like the API's:** the hub carries no data, so the cookie's
+  store is enough and there is nothing to compare. **SignalR's fallbacks (Server-Sent Events, long
+  polling):** a proxy that blocks WebSockets would need them; one transport is one path to test,
+  and turning one on is a setting.
   **Only alerts after a time cursor:** transactions commit out of order, so a cursor can skip an
   alert for good. **Polling:** the reader sees one store per transaction, so one query per store
   every few seconds, changed or not. **A Kafka topic for alerts:** a topic and a consumer group for
@@ -83,6 +92,11 @@ GitHub answers 404, not 403, for a private repository you cannot see.
 one at startup, to `~/.aspnet/DataProtection-Keys` on the development Mac (the first test run
 wrote it; removed). Hence the required folder.
 
+**Found while building a2:** SignalR ends a connection whose session has expired by checking the
+real clock (`DateTimeOffset.UtcNow` in ASP.NET Core 10.0.15's `HttpConnectionManager`), not the
+`TimeProvider` the cookie uses, so its test signs in on a clock set so the session really ends
+3 seconds later.
+
 **Measured:**
 
 - Versions, 2026-11-30 about 01:35 EST, from the npm registry, nodejs.org and NuGet: React 19.3.1,
@@ -95,6 +109,12 @@ wrote it; removed). Hence the required folder.
   cloud-schema-alerts cloud-schema-code` (02:20–02:24 EST): 30 bugs, 30 caught, among them the
   address's store read (W2, BOLA), the cookie readable by script (W8), a restart signing everyone
   out (W17), a read with no store set (R1) and the reader seeing every store's alerts (S7).
+- a2 (2026-11-30): 19 more tests (`DashboardTests.Live`, `ChangesTests`, one in `AlertRulesTests`);
+  `dotnet test` 312/312 (12:08 EST). `python3 -I tools/mutate.py "$PWD" cloud-changes cloud-hub
+  cloud-listener cloud-rules cloud-dashboard` (11:50–12:08 EST): 58 bugs, all caught after one test
+  was added, among them a notice ringing every store (L3), a listener holding a transaction (L5), no
+  ring after a reconnect (L1), any origin accepted (W22) and a connection outliving its session (W25).
+  SignalR's .NET client 10.0.15 (NuGet, published 2026-11-10, the server's own release).
 - The size of an alerts answer: [fill in in a4, from the real run's alerts].
 
 **Known limits:**
@@ -116,6 +136,11 @@ wrote it; removed). Hence the required folder.
   What keeps it from running: `application/json`, `nosniff`, and the page showing it as text.
 - Rate limits count per client address; behind a proxy, every client shares one unless forwarded
   headers are trusted.
+- The `Origin` check compares with the request's `Host`. A proxy that rewrites `Host` makes every
+  browser request fail with 403 (closed, not open), so the deployment must pass it through.
+- A notice that comes while the listener is reconnecting is lost; the ring after the reconnect makes
+  every page re-read, so it costs a delay, never an alert. A link that dies without a word is found
+  by the 30-second check, so the delay can reach about a minute.
 
 **At 500 stores:** every dashboard replica listens, so PostgreSQL fans each notice out with no
 backplane; a notice costs one indexed read per open page of that store.

@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using CloudService.Storage;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -203,17 +204,29 @@ public sealed class AlertRules(NpgsqlDataSource db, RuleOptions options) : IAler
         return alerts;
     }
 
+    /// <summary>
+    /// Stores the new alerts and, in the same transaction, sends one notice per store that got one
+    /// (<see cref="Changes"/>): the dashboard hears of an alert only once it is committed.
+    /// </summary>
     public async Task<int> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct)
     {
         await using var connection = await db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
         var raised = 0;
+        var changed = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (sql, bind) in Rules())
         {
-            await using var command = new NpgsqlCommand($"INSERT INTO alerts ({Columns}) {sql} ON CONFLICT DO NOTHING", connection, tx);
+            // RETURNING gives only the rows inserted now, not those already stored.
+            await using var command = new NpgsqlCommand($"INSERT INTO alerts ({Columns}) {sql} ON CONFLICT DO NOTHING RETURNING store_id", connection, tx);
             bind(command, stores);
-            raised += await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await using var inserted = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            while (await inserted.ReadAsync(ct).ConfigureAwait(false))
+            {
+                raised++;
+                changed.Add(inserted.GetString(0));
+            }
         }
+        await Changes.NotifyAsync(tx, Changes.Alerts, changed, ct).ConfigureAwait(false);
         await tx.CommitAsync(ct).ConfigureAwait(false);
         return raised;
     }

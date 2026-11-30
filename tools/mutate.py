@@ -6,7 +6,8 @@ timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (
 real-run-sender, real-run-publisher, real-run-consumer (through tools/run_agent.py, about 3 minutes a
 bug: only when named).
 Simulator: sim-generator. Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-alerts,
-cloud-schema-code, cloud-consumer, cloud-rules, cloud-kafka, cloud-setup, cloud-dashboard, cloud-store-reader.
+cloud-schema-code, cloud-consumer, cloud-rules, cloud-kafka, cloud-setup, cloud-dashboard, cloud-store-reader,
+cloud-changes, cloud-listener, cloud-hub.
 Each mutation is applied to the original source, the tests for that class are run, and the
 original file is always restored, even if the script is interrupted. A pattern that no longer
 matches stops the run: update it rather than let a mutation go untested.
@@ -481,6 +482,49 @@ TARGETS = {
         "W18 a session used all day never ends": ("cookie.SlidingExpiration = false;", "cookie.SlidingExpiration = true;"),
         "W19 a session lasts a day, not a shift": (
             "cookie.ExpireTimeSpan = TimeSpan.FromHours(dashboard.Value.SessionHours);", "cookie.ExpireTimeSpan = TimeSpan.FromHours(24);"),
+        # The live hub (item 6a2).
+        "W20 the hub open without a session": (
+            "}).RequireAuthorization().RequireRateLimiting(ApiLimit);", "}).RequireRateLimiting(ApiLimit);"),
+        "W21 the hub not limited": ("}).RequireAuthorization().RequireRateLimiting(ApiLimit);", "}).RequireAuthorization();"),
+        "W22 any origin accepted": ("if (http.Request.Headers.Origin.Count > 0 &&", "if (http.Request.Headers.Origin.Count > 1000 &&"),
+        "W23 an origin matched by how it starts": (
+            "string.Equals(uri.Authority, request.Host.Value, StringComparison.OrdinalIgnoreCase)",
+            "uri.Authority.StartsWith(request.Host.Value!, StringComparison.OrdinalIgnoreCase)"),
+        "W24 long polling offered too": (
+            "hub.Transports = HttpTransportType.WebSockets;", "hub.Transports = HttpTransportType.WebSockets | HttpTransportType.LongPolling;"),
+        "W25 a live connection outlives its session": (
+            "hub.CloseOnAuthenticationExpiration = true;", "hub.CloseOnAuthenticationExpiration = false;"),
+    }),
+    "cloud-changes": ("src/CloudService/Storage/Changes.cs", "ChangesTests AlertRulesTests", {
+        "C1 any panel read": ("|| !Panels.Contains(p) ||", "||"),
+        "C2 any text read as a store": (" || !EnvelopeReader.IsId(s))", ")"),
+        "C3 a single store not told": ("if (stores.Count == 0)", "if (stores.Count <= 1)"),
+        "C4 panel and store swapped": ("pg_notify($1, $2 || ' ' || s)", "pg_notify($1, s || ' ' || $2)"),
+    }),
+    "cloud-listener": ("src/CloudService/Dashboard/ChangeListener.cs", "DashboardTests", {
+        "L1 no ring after a reconnect": (
+            "                    foreach (var panel in Changes.Panels)\n"
+            "                    {\n"
+            "                        await hub.Clients.All.SendAsync(StoreHub.Changed, panel, ct).ConfigureAwait(false);\n"
+            "                    }\n", ""),
+        "L2 every notice rings at once": ("                await Task.Delay(PushEvery, time, ct).ConfigureAwait(false);\n", ""),
+        "L3 a notice rings every store": (
+            "await hub.Clients.Group(StoreHub.Group(store)).SendAsync(", "await hub.Clients.All.SendAsync("),
+        "L4 a lost connection ends the listening": (
+            "catch (NpgsqlException e) when (!ct.IsCancellationRequested)", "catch (NpgsqlException e) when (ct.IsCancellationRequested)"),
+        "L5 the listener holds a transaction open": (
+            "                    failures = 0;\n",
+            "                    failures = 0;\n"
+            "                    await using (var begin = new NpgsqlCommand(\"BEGIN\", connection)) { await begin.ExecuteNonQueryAsync(ct).ConfigureAwait(false); }\n"),
+    }),
+    "cloud-hub": ("src/CloudService/Dashboard/StoreHub.cs", "DashboardTests", {
+        "H1 a page may join any store": (
+            "    public static string Group(string store)",
+            "    public Task Join(string store) => Groups.AddToGroupAsync(Context.ConnectionId, Group(store));\n\n"
+            "    public static string Group(string store)"),
+        "H2 every page in one group": (
+            "Groups.AddToGroupAsync(Context.ConnectionId, Group(store), Context.ConnectionAborted)",
+            "Groups.AddToGroupAsync(Context.ConnectionId, Group(\"all\"), Context.ConnectionAborted)"),
     }),
     "cloud-store-reader": ("src/CloudService/Dashboard/StoreReader.cs", "DashboardTests", {
         "R1 a read not scoped to a store": ("        await StoreScope.EnterAsync(tx, storeId, ct).ConfigureAwait(false);\n", ""),
@@ -518,7 +562,7 @@ TARGETS = {
         "A7 no sales read as a missing export": ("AND e.type = 'FileReceived' AND e.source = s.file", "AND e.type = 'PosLine' AND e.source = s.file"),
         "A8 the grace ignored": ("WHERE s.slot + make_interval(mins => $5::int) <= s.now", "WHERE s.slot <= s.now"),
         "A9 a 12-hour clock in the file name": ("'YYYYMMDD_HH24MI'", "'YYYYMMDD_HHMI'"),
-        "A10 an alert stored twice": (" ON CONFLICT DO NOTHING\", connection, tx);", "\", connection, tx);"),
+        "A10 an alert stored twice": (" ON CONFLICT DO NOTHING RETURNING store_id\", connection, tx);", " RETURNING store_id\", connection, tx);"),
         # The defrosts the controller reports (ADR 015).
         "A11 reported defrosts ignored": ("            WHERE defrosting\n", "            WHERE false\n"),
         "A12 a defrost that never ends excused for ever": (
@@ -536,6 +580,10 @@ TARGETS = {
             "IN ('Rejected', 'TooLarge', 'Refused', 'Empty')", "IN ('Rejected', 'TooLarge', 'Refused', 'Empty', 'Duplicate')"),
         "A20 quarantined rows raise nothing": ("(data->'Quarantined')::numeric END) > 0", "(data->'Quarantined')::numeric END) > 1000000"),
         "A21 the file rules never run": ("        yield return (FileNotReadSql, Stores);\n", ""),
+        # The notice to the dashboard (ADR 016).
+        "A22 no notice for a new alert": ("        await Changes.NotifyAsync(tx, Changes.Alerts, changed, ct).ConfigureAwait(false);\n", ""),
+        "A23 a notice for every store checked, new alert or not": (
+            "Changes.NotifyAsync(tx, Changes.Alerts, changed, ct)", "Changes.NotifyAsync(tx, Changes.Alerts, stores ?? changed, ct)"),
     }),
     "cloud-kafka": ("src/CloudService/Ingest/KafkaSource.cs", "KafkaSettingsTests", {
         "K1 Kafka's automatic store left on": ("EnableAutoOffsetStore = false,", "EnableAutoOffsetStore = true,"),

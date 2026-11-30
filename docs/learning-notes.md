@@ -869,3 +869,43 @@ one taught three more things:
 | `AddRateLimiter` + `RequireRateLimiting("api")` | a fixed window per client address | slowapi's `@limiter.limit("120/minute")` |
 | `CryptographicOperations.FixedTimeEquals` | compare secrets in constant time | `hmac.compare_digest` |
 | `UseTestServer()` + `GetTestClient()` | the real app in memory, no port | FastAPI's `TestClient(app)` |
+
+### Live updates: a notice from PostgreSQL, a ring over SignalR, a read through the API (item 6a2, ADR 016)
+
+- **LISTEN/NOTIFY is a doorbell built into PostgreSQL.** One session runs `LISTEN storebridge_changes`;
+  any session runs `SELECT pg_notify('storebridge_changes', 'alerts STORE-001')`. The notice is
+  delivered only when the sender's transaction commits, and never if it rolls back, so sending it
+  in the same transaction as the alert means the dashboard never hears of an alert that is not
+  there. Notices stay inside one database, which is why each test database hears only its own.
+- **The bell carries no data.** It names a panel and a store; the page then reads through the same
+  API, store check and RLS as before. A forged notice (any login may send one) only makes a page
+  re-read its own rows.
+- **A listener must never sit in a transaction.** PostgreSQL keeps every notice until every
+  listener has passed it; a listener holding a transaction open holds the queue, and when its
+  8 GB fill, every commit that sends a notice fails, the consumer's included. The listener has its
+  own unpooled connection that only waits, and a test reads its state in `pg_stat_activity`.
+- **A dropped connection loses notices, so the listener rings everyone after it reconnects.** It
+  listens first, then rings: whatever committed before is in the re-read, whatever commits after
+  sends a notice. A test kills its backend with `pg_terminate_backend` and checks the page is rung
+  with no notice sent.
+- **Debounce: once at once, then at most once a second.** The first notice rings immediately; the
+  rest collect in a set until the next second. A test with a fake clock sends 50 and counts 2 rings.
+- **SignalR groups.** A hub keeps named groups of connections; the server sends to a group. Each
+  connection joins `store:<its cookie's store>` when it connects, and the hub has no method a page
+  can call, so nothing a page sends can move it to another group.
+- **Cross-site WebSocket hijacking.** Browsers apply the same-origin rule to `fetch`, not to
+  WebSockets: a page on another site may open a WebSocket to the dashboard, and the browser sends
+  its cookies (SameSite=Strict holds them back in current browsers; the server does not rely on
+  it). Browsers always send `Origin` on a WebSocket, so the server refuses any that is not its own.
+- **The live connection ends with the session.** `CloseOnAuthenticationExpiration` closes a
+  connection when its cookie expires; SignalR checks the real clock for this, not the cookie's
+  `TimeProvider`, which its test had to allow for.
+
+| C# / ASP.NET Core | What it is | Python equivalent |
+| --- | --- | --- |
+| `connection.Notification += ...; await connection.WaitAsync(timeout, ct)` | wait for a notice, or a timeout | psycopg `for n in conn.notifies(timeout=30)` |
+| `class StoreHub : Hub` + `Groups.AddToGroupAsync` | a WebSocket endpoint with named groups | `python-socketio` rooms: `sio.enter_room(sid, room)` |
+| `IHubContext<StoreHub>.Clients.Group(g).SendAsync("changed", "alerts")` | send to a group from outside the hub | `sio.emit("changed", "alerts", room=g)` |
+| `BackgroundService` | a task that runs as long as the app does | an asyncio task started on app startup |
+| `Channel.CreateBounded<bool>(1)` with `DropWrite` | a doorbell: one ring waits, more are dropped | `asyncio.Event` |
+| `partial class` | one class written in two files | none: a mixin class is the nearest |

@@ -11,6 +11,9 @@
     <!-- The dashboard's server in memory, with no port: requests go straight to it. Matches the
          ASP.NET Core runtime (10.0.15). Python equivalent: FastAPI's TestClient. -->
     <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="10.0.15" />
+    <!-- SignalR's .NET client, to connect to the hub as a page does. 10.0.15, the server's own
+         release; 11.0.0 would bring .NET 11's libraries into a project on .NET 10's. -->
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.15" />
     <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="11.0.1" />
     <!-- Starts a throwaway PostgreSQL container for the tests and removes it after. -->
     <PackageReference Include="Testcontainers.PostgreSql" Version="4.17.0" />

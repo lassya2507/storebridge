@@ -2,12 +2,65 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** item 6 slice **a2** (ADR 016, decision 4): the consumer calls `pg_notify` in the
-transactions that store a batch or raise alerts; `serve` listens on one connection that never opens
-a transaction, reconnects, and tells that store's SignalR connections which panel changed; the hub
-takes the store from the cookie, checks `Origin`, has no methods the browser can call. Then the
-replayer (`sim/replay.py`: the day arrives over time), a3 (the React page), a4 (Compose, the real
-run, CI); then slices b, c (the backlog status first, its design proposed before building) and d.
+**Next step:** the replayer (`sim/replay.py`): the simulated day arrives in the agent's feed
+folder over time, so alerts appear live; propose its design first. Then item 6 slice a3 (the React
+page: alerts in plain words with what to check, merged by key; Vitest; CSP; no source maps), a4
+(Compose `dashboard` service, the real run, Playwright, CI with `npm ci` and `npm audit`; measure
+an alerts answer's size from the real run's alerts); then slices b (the stored batch's notice joins
+then), c (the backlog status first, its design proposed before building) and d.
+
+**Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
+Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
+server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
+either (ADR 016, known limits).
+
+---
+
+## Mon Nov 30, 2026 (midday) — item 6a2: a committed alert rings its store's open pages
+
+### Built
+
+- `Storage/Changes.cs`: the notice, `alerts STORE-001` on channel `storebridge_changes`, sent and
+  read in one place. `AlertRules.RaiseAsync` sends one per store that got a new alert, inside the
+  transaction that stores it (`INSERT … RETURNING store_id`), so it arrives only after the commit.
+- `Dashboard/ChangeListener.cs`: one unpooled reader connection that only waits (never in a
+  transaction); every 30 s of quiet it reads `pg_notification_queue_usage()`, warning at 50%, which
+  also finds a dead link. After each (re)connect it rings every page. Rings a store at once, then at
+  most once a second. Text that is not a notice is ignored.
+- `Dashboard/StoreHub.cs` at `/hub`: no methods a page can call; joins `store:<the cookie's store>`.
+  Needs a session, WebSockets only, the API's rate limit, closed when the session ends. Any request
+  whose `Origin` is another site gets 403 (cross-site WebSocket hijacking).
+- Tests: 8 in `DashboardTests.Live.cs` (SignalR's .NET client 10.0.15 as the page), 10 in
+  `ChangesTests`, 1 in `AlertRulesTests`. Mutations: A22–A23, W20–W25, C1–C4 (`cloud-changes`),
+  L1–L5 (`cloud-listener`), H1–H2 (`cloud-hub`); A10's pattern follows the `RETURNING`.
+
+### Measured
+
+- Tests (12:08 EST): `dotnet test` 312/312 (293 + 19); `pytest sim/tests/` 74/74 (11:51).
+- `python3 -I tools/mutate.py "$PWD" cloud-changes cloud-hub cloud-listener cloud-rules
+  cloud-dashboard` (11:50:36–12:07:11 EST): 58 bugs, 57 caught; C3 survived (below), then
+  `cloud-changes` again (12:07:28–12:08:03): 4 of 4.
+- `python3 -I tools/run_agent.py "$PWD"` (12:08:39–12:12:00 EST): 33/33; the same 4 alerts.
+- `python3 -I tools/docker_check.py "$PWD"` (12:12:04–12:15:38 EST): 24/24; agent 101.7 MiB,
+  Kafka 386.1 MiB (peak 401), PostgreSQL 50.5 MiB (peak 140), cloud 74.1 MiB (peak 80).
+- Not measured yet: the size of an alerts answer (a4).
+
+### Learned
+
+- NOTIFY is delivered on commit and never on rollback, and stays inside one database: each test
+  database hears only its own.
+- A listener in a transaction holds PostgreSQL's notice queue for everyone; at 8 GB the consumer's
+  commits would fail. `pg_stat_activity` shows it: the test checks `state = 'idle'`.
+- Browsers apply the same-origin rule to `fetch`, not to WebSockets; `Origin` is the server's check.
+- SignalR ends an expired session's connection on the real clock, not the cookie's `TimeProvider`.
+
+### Broke and fixed
+
+- Teardown logged `ObjectDisposedException` from SignalR: the tests disposed each server without
+  stopping it, so live connections closed after its services were gone. The tests now stop it first,
+  as a real shutdown does.
+- Mutation C3 (a one-store notice skipped) survived: every direct test sent a rollback or two stores.
+  `ChangesTests` now commits one store alone; caught.
 
 ---
 

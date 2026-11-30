@@ -344,6 +344,26 @@ public sealed class AlertRulesTests(PostgresFixture postgres)
     }
 
     [Fact]
+    public async Task Raising_tells_the_dashboard_once_per_store_with_a_new_alert_and_not_when_nothing_is_new()
+    {
+        await using var db = await postgres.DatabaseAsync();
+        await new EventStore(db.Ingest).StoreAsync([
+            .. Readings("STORE-001", "COOLER-01", At(5, 0), Repeat("8.0", 15)),
+            .. Readings("STORE-001", "COOLER-02", At(5, 0), Repeat("8.0", 15)),
+            .. Readings("STORE-002", "COOLER-01", At(5, 0), Repeat("8.0", 15)),
+            .. Readings("STORE-003", "COOLER-01", At(5, 0), Repeat("3.0", 15))], Ct);
+        var rules = new AlertRules(db.Ingest, TenMinutes);
+        await using var notices = await HeardNotices.ListenAsync(db.Reader, Ct);
+
+        Assert.Equal(3, await rules.RaiseAsync(null, Ct));
+        Assert.Equal(["alerts STORE-001", "alerts STORE-002"], (await notices.TakeAsync(Ct)).Order());
+
+        Assert.Equal(0, await rules.RaiseAsync(null, Ct));
+        Assert.Equal(0, await rules.RaiseAsync(["STORE-001", "STORE-003"], Ct)); // as after a batch: checked, nothing new
+        Assert.Empty(await notices.TakeAsync(Ct)); // already stored: nothing changed, nothing to re-read
+    }
+
+    [Fact]
     public async Task Raising_again_stores_nothing_new_and_the_reader_sees_only_its_store()
     {
         await using var db = await postgres.DatabaseAsync();

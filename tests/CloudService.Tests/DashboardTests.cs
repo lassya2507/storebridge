@@ -19,7 +19,7 @@ namespace CloudService.Tests;
 /// PostgreSQL holding two stores. A session reads its own store and nothing of the other's, through
 /// every store URL there is; the cookie, the limits and the startup checks are the ones that ship.
 /// </summary>
-public sealed class DashboardTests(PostgresFixture postgres) : IAsyncLifetime
+public sealed partial class DashboardTests(PostgresFixture postgres) : IAsyncLifetime
 {
     private const string KeyA = "store-one-key-for-tests-only";
     private const string KeyB = "store-two-key-for-tests-only";
@@ -34,8 +34,13 @@ public sealed class DashboardTests(PostgresFixture postgres) : IAsyncLifetime
 
     public async ValueTask DisposeAsync()
     {
+        foreach (var hub in _hubs) // DashboardTests.Live.cs: closed before their servers stop
+        {
+            await hub.DisposeAsync();
+        }
         foreach (var app in _apps)
         {
+            await app.StopAsync(CancellationToken.None); // as a real shutdown: live connections close first
             await app.DisposeAsync();
         }
         await _db.DisposeAsync();
