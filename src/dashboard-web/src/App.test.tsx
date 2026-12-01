@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Alert } from "./alerts";
+import type { Coolers } from "./coolers";
 import type { Api, SignInResult } from "./api";
 import { App } from "./App";
 import type { Connect, LiveHandlers, LiveState } from "./live";
@@ -27,6 +28,7 @@ function fakeApi(over: Partial<Api> = {}, reads: (Alert[] | "signed-out" | Promi
     session: vi.fn<Api["session"]>(async () => "STORE-001"),
     signIn: vi.fn<Api["signIn"]>(async () => "ok" as SignInResult),
     signOut: vi.fn<Api["signOut"]>(async () => {}),
+    coolers: vi.fn<Api["coolers"]>(async () => ({ limitC: 5, from: null, to: null, coolers: [] }) as Coolers),
     alerts: vi.fn<Api["alerts"]>(async () => {
       const next = reads.length > 1 ? reads.shift()! : reads[0]!;
       return next;
@@ -200,4 +202,40 @@ it("signs out: the server ends the session and the sign-in form comes back", asy
 
   expect(await screen.findByLabelText("Access key")).toBeTruthy();
   expect(api.signOut).toHaveBeenCalledTimes(1);
+});
+
+const day: Coolers = {
+  limitC: 5, from: "2026-11-23T00:00:00Z", to: "2026-11-24T00:00:00Z",
+  coolers: [{ assetId: "COOLER-01", buckets: [{ at: "2026-11-23T12:00:00Z", minC: 3, maxC: 17.2, defrosting: false }] }],
+};
+
+it("draws each cooler with its sentence, and re-reads the coolers on an events ring, not an alerts one", async () => {
+  const coolers = vi.fn<Api["coolers"]>(async () => day);
+  const api = fakeApi({ coolers });
+  const hub = fakeHub();
+  render(<App api={api} connect={hub.connect} />);
+
+  const sentence = "COOLER-01: latest 17.2 °C; highest 17.2 °C at 12:00 UTC; at or above 5 °C in 1 five-minute block; 0 defrosts.";
+  expect(await screen.findByText(sentence)).toBeTruthy();
+  expect(screen.getByRole("img", { name: sentence })).toBeTruthy(); // the chart says the same, for a screen reader
+  expect(coolers).toHaveBeenCalledTimes(1);
+
+  hub.ring("alerts");
+  hub.ring("events");
+  await vi.waitFor(() => expect(coolers).toHaveBeenCalledTimes(2));
+  expect(api.alerts).toHaveBeenCalledTimes(2);
+  hub.connected(); // after a reconnect, both
+  await vi.waitFor(() => expect(coolers).toHaveBeenCalledTimes(3));
+});
+
+it("shows a cooler's name as text, and says so when the coolers could not be read while the alerts still show", async () => {
+  const hostile = { ...day, coolers: [{ assetId: "<img src=x onerror=alert(1)>", buckets: day.coolers[0]!.buckets }] };
+  const { container } = render(<App api={fakeApi({ coolers: vi.fn<Api["coolers"]>(async () => hostile) })} connect={fakeHub().connect} />);
+  expect(await screen.findByRole("heading", { level: 3, name: "<img src=x onerror=alert(1)>" })).toBeTruthy();
+  expect(container.querySelector("img")).toBeNull();
+  cleanup();
+
+  render(<App api={fakeApi({ coolers: vi.fn<Api["coolers"]>(async () => Promise.reject(new Error("503"))) })} connect={fakeHub().connect} />);
+  expect((await screen.findByRole("alert")).textContent).toBe("Could not read the coolers; showing what was last read.");
+  expect(await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes")).toBeTruthy();
 });

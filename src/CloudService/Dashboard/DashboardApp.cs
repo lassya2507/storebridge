@@ -103,7 +103,9 @@ public static class DashboardApp
         }
         var services = builder.Services;
         services.AddSingleton(_ => NpgsqlDataSource.Create(reader));
-        services.AddSingleton(sp => new StoreReader(sp.GetRequiredService<NpgsqlDataSource>()));
+        // The chart's limit is the cooler rule's (CloudService:Rules:CoolerLimitC; 5 °C unless set).
+        var limit = builder.Configuration.GetSection(CloudService.Alerts.RuleOptions.SectionName).Get<CloudService.Alerts.RuleOptions>()?.CoolerLimitC ?? 5.0m;
+        services.AddSingleton(sp => new StoreReader(sp.GetRequiredService<NpgsqlDataSource>(), limit));
 
         services.AddOptions<DashboardOptions>()
             .Bind(builder.Configuration.GetSection(DashboardOptions.SectionName))
@@ -202,6 +204,8 @@ public static class DashboardApp
         var store = app.MapGroup(StoreRoutes).RequireAuthorization().RequireRateLimiting(ApiLimit).AddEndpointFilter(OnlyTheSessionsStore);
         store.MapGet("/alerts", async (ClaimsPrincipal user, StoreReader reader, CancellationToken ct) =>
             Results.Ok(await reader.AlertsAsync(StoreOf(user)!, ct).ConfigureAwait(false)));
+        store.MapGet("/coolers", async (ClaimsPrincipal user, StoreReader reader, CancellationToken ct) =>
+            Results.Ok(await reader.CoolersAsync(StoreOf(user)!, ct).ConfigureAwait(false)));
 
         // The live hub: a session, the API's limit, WebSockets only (the browser always sends Origin
         // on them; one transport, one path to test), and closed when the session ends.

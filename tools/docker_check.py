@@ -225,17 +225,21 @@ cookie, set_cookie = sign_in()
 alerts_status, _, alerts_body = http("GET", "/api/stores/STORE-001/alerts", cookie=cookie)
 alerts = json.loads(alerts_body) if alerts_status == 200 else []
 other = http("GET", "/api/stores/STORE-002/alerts", cookie=cookie)[0]
+coolers_status, _, coolers_body = http("GET", "/api/stores/STORE-001/coolers", cookie=cookie)
+coolers = json.loads(coolers_body)["coolers"] if coolers_status == 200 else []
+buckets = {c["assetId"]: len(c["buckets"]) for c in coolers}
 foreign = http("POST", "/api/session", b"{}", headers={"Content-Type": "application/json", "Origin": "http://evil.example"})[0]
 too_big = http("POST", "/api/session", b"{" + b" " * (100 * 1024) + b"}", headers={"Content-Type": "application/json"})[0]
-check("dashboard: the page on 127.0.0.1:8080 under its Content Security Policy; a sign-in opens STORE-001's alerts, "
+check("dashboard: the page on 127.0.0.1:8080 under its Content Security Policy; a sign-in opens STORE-001's alerts and coolers, "
       "another store's answer 404, a foreign Origin 403, a 100 KB body 413",
       page_status == 200 and page_headers["Content-Security-Policy"] == CSP and b'<div id="root">' in page and script_status == 200
       and cookie is not None and "httponly" in set_cookie.lower() and "samesite=strict" in set_cookie.lower()
       and alerts_status == 200 and {a["rule"] for a in alerts} >= {"cooler_warm", "missing_export"}
-      and other == 404 and foreign == 403 and too_big == 413,
+      and other == 404 and foreign == 403 and too_big == 413
+      and set(buckets) == {"COOLER-01", "COOLER-02"} and all(n >= 280 for n in buckets.values()),
       f"page {page_status}, script {script_status}; alerts {alerts_status}: {len(alerts)} alerts in {len(alerts_body):,} bytes "
       f"({', '.join(sorted(a['rule'] + ' ' + a['assetId'] for a in alerts))}); other store {other}, foreign Origin {foreign}, "
-      f"100 KB body {too_big}")
+      f"100 KB body {too_big}; coolers {coolers_status}: {buckets} five-minute buckets in {len(coolers_body):,} bytes")
 # Once the edge marks an event sent, Kafka holds the only copy until the cloud stores it (ADR 013).
 described = sh("docker", "run", "--rm", "--network", "storebridge_default", "--entrypoint", "/opt/kafka/bin/kafka-configs.sh",
                kafka_image, "--bootstrap-server", "kafka:19092", "--entity-type", "topics", "--entity-name", "store-events",

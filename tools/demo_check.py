@@ -95,6 +95,9 @@ check("demo: the rings came over the hub's one WebSocket, none by HTTP polling",
       len(hubs) == 1 and hubs[0]["rings"] >= 2 and not hubs[0]["closed"] and result.get("polled") == [],
       f"{len(hubs)} hub socket(s), {hubs[0]['rings'] if hubs else 0} rings; {len(result.get('polled', []))} polling requests")
 check("demo: another store's alerts refused to the signed-in browser", result.get("other") == 404, f"GET STORE-002's alerts: {result.get('other')}")
+check("demo: the cooler chart drawn in Chrome, its sentence showing COOLER-01's warm spell",
+      "at or above 5 °C in" in (result.get("coolerText") or "") and result.get("linePoints", 0) > 100,
+      f"{result.get('coolerText')!r}; {result.get('linePoints')} points drawn; coolers answer {result.get('coolersBytes')} bytes")
 
 # Evidence written to alert on screen, for the warm cooler: the first tick that wrote readings up to
 # the reading that raised it, against when the browser first showed it.

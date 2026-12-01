@@ -60,16 +60,27 @@ test("a store manager watches the day's alerts arrive", async ({ page }) => {
     await expect(item.getByText("New", { exact: true })).toBeVisible(); // it arrived while the page was open
   }
 
+  // The cooler chart (item 6b): COOLER-01's sentence shows its warm spell, and its line is drawn.
+  const coolerSentence = page.locator("li.cooler").filter({ hasText: /^COOLER-01/ }).locator("p");
+  await expect(coolerSentence).toContainText(/at or above 5 °C in \d+ five-minute blocks?/, { timeout: 60_000 });
+  const coolerText = await coolerSentence.textContent();
+  const linePoints = (await page.locator("li.cooler svg polyline.temperature").first().getAttribute("points"))?.split(" ").length ?? 0;
+
   const other = await page.request.get("/api/stores/STORE-002/alerts"); // with this session's cookie
   const own = await page.request.get("/api/stores/STORE-001/alerts");
   const csp = await page.evaluate(() => window.cspViolations);
-  const result = { opened, seen, csp, refused, sockets, polled, other: other.status(), alertsBytes: (await own.body()).length };
+  const coolers = await page.request.get("/api/stores/STORE-001/coolers");
+  const result = {
+    opened, seen, csp, refused, sockets, polled, other: other.status(), alertsBytes: (await own.body()).length,
+    coolerText, linePoints, coolersBytes: (await coolers.body()).length,
+  };
   console.log(`DEMO_RESULT ${JSON.stringify(result)}`);
 
   expect(csp).toEqual([]);
   expect(refused).toEqual([]);
   expect(sockets.filter((s) => new URL(s.url).pathname === "/hub")).toHaveLength(1);
   expect(sockets[0]!.rings).toBeGreaterThanOrEqual(ALERTS.length);
+  expect(linePoints).toBeGreaterThan(100); // a day's five-minute points, drawn
   expect(polled).toEqual([]);
   expect(other.status()).toBe(404);
 });

@@ -73,10 +73,18 @@ public sealed class EventStore(NpgsqlDataSource db) : IEventStore
         await using var transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
         using var sql = new Statements(connection);
         var outcome = default(BatchOutcome);
+        var changed = new HashSet<string>(StringComparer.Ordinal);
         foreach (var one in read)
         {
-            outcome += await Store(sql, one, ct).ConfigureAwait(false);
+            var stored = await Store(sql, one, ct).ConfigureAwait(false);
+            outcome += stored;
+            if (stored.Stored > 0)
+            {
+                changed.Add(one.Envelope!.StoreId);
+            }
         }
+        // The dashboard hears of new events only once they are committed (ADR 016); repeats and re-reads change nothing.
+        await Changes.NotifyAsync(transaction, Changes.Events, changed, ct).ConfigureAwait(false);
         await transaction.CommitAsync(ct).ConfigureAwait(false);
         return outcome;
     }

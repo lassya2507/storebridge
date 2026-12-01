@@ -56,3 +56,13 @@ it("signs out with DELETE", async () => {
   await httpApi.signOut();
   expect(fetch.mock.calls[0]![1]?.method).toBe("DELETE");
 });
+
+it("reads the store's coolers at its own escaped address; a refused read means signed out; anything else is checked", async () => {
+  const fetch = answer(200, { limitC: 5, from: null, to: null, coolers: [] });
+  expect(await httpApi.coolers("STORE/1")).toEqual({ limitC: 5, from: null, to: null, coolers: [] });
+  expect(fetch.mock.calls[0]![0]).toBe("/api/stores/STORE%2F1/coolers");
+  answer(401);
+  expect(await httpApi.coolers("STORE-001")).toBe("signed-out");
+  answer(200, [1, 2]);
+  await expect(httpApi.coolers("STORE-001")).rejects.toThrow("not a cooler list");
+});

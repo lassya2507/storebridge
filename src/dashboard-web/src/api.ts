@@ -1,6 +1,7 @@
 // The dashboard's API (ADR 016), same origin: the session cookie goes with every request, and no
 // script can read it (HttpOnly). Nothing is kept in localStorage.
 import type { Alert } from "./alerts";
+import type { Coolers } from "./coolers";
 
 export type SignInResult = "ok" | "refused" | "too-many" | "failed";
 
@@ -11,6 +12,8 @@ export interface Api {
   signOut(): Promise<void>;
   /** The store's newest alerts; "signed-out" when the session has ended. */
   alerts(store: string): Promise<Alert[] | "signed-out">;
+  /** The store's coolers over the 24 hours up to its latest reading; "signed-out" when the session has ended. */
+  coolers(store: string): Promise<Coolers | "signed-out">;
 }
 
 const json = { "Content-Type": "application/json", Accept: "application/json" };
@@ -45,5 +48,16 @@ export const httpApi: Api = {
     const body: unknown = await r.json();
     if (!Array.isArray(body)) throw new Error("alerts: not a list");
     return body as Alert[];
+  },
+
+  async coolers(store) {
+    const r = await fetch(`/api/stores/${encodeURIComponent(store)}/coolers`, { headers: json });
+    if (r.status === 401) return "signed-out";
+    if (!r.ok) throw new Error(`coolers: ${r.status}`);
+    const body: unknown = await r.json();
+    if (typeof body !== "object" || body === null || !Array.isArray((body as { coolers?: unknown }).coolers)) {
+      throw new Error("coolers: not a cooler list");
+    }
+    return body as Coolers;
   },
 };

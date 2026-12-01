@@ -432,17 +432,28 @@ TARGETS = {
             'new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", hour: "2-digit"', 'new Intl.DateTimeFormat("en-GB", { hour: "2-digit"'),
     }),
     "page-dashboard": ("src/dashboard-web/src/Dashboard.tsx", "npm:test", {
-        "D1 an older answer shown over a newer one": ("        if (n < shown.current) return;\n", ""),
-        "D2 a ring not re-read": ('if (panel === "alerts") read();', 'if (panel === "never") read();'),
-        "D3 any panel's ring re-reads the alerts": ('if (panel === "alerts") read();', "read();"),
-        "D4 no re-read after a reconnect": ("      connected: read,", "      connected: () => {},"),
+        "D2 a ring not re-read": ('if (panel === "alerts") readAlerts();', 'if (panel === "never") readAlerts();'),
+        "D3 any panel's ring re-reads the alerts": ('if (panel === "alerts") readAlerts();', "readAlerts();"),
+        "D4 no re-read after a reconnect": ("      connected: readAll,", "      connected: () => {},"),
+        "D11 an events ring does not re-read the coolers": ('        if (panel === "events") readCoolers();\n', ""),
         "D5 the live connection left open": ("    return () => void connection.stop();", "    return () => {};"),
         "D6 a cut-off page never asks if the session ended": (
             'if (live !== "reconnecting" && live !== "offline") return;', 'if (live !== "never") return;'),
-        "D7 a failed read empties the list": ("if (n >= shown.current) setFailed(true);", "if (n >= shown.current) { setFailed(true); setAlerts([]); }"),
+        "D7 a failed read empties the list": ("failed: () => setFailed(true),", "failed: () => { setFailed(true); setAlerts([]); },"),
         "D8 an unknown severity reaches the class": ('SEVERITIES.has(alert.severity) ? alert.severity : "other"', "alert.severity"),
-        "D9 a signed-out answer ignored": ('if (got === "signed-out") return signedOut.current();', 'if (got === "signed-out") return;'),
+        "D9 a signed-out answer ignored": ("const leave = () => signedOut.current();", "const leave = () => {};"),
         "D10 event text set as HTML": ("<h3>{d.title}</h3>", "<h3 dangerouslySetInnerHTML={{ __html: d.title }} />"),
+    }),
+    "page-latest": ("src/dashboard-web/src/latest.ts", "npm:test", {
+        "D1 an older answer shown over a newer one": ("        if (n < shown) return;\n", ""),
+        "D12 an old failure flagged over a newer answer": ("if (n >= shown) panel.failed();", "panel.failed();"),
+    }),
+    "page-coolers": ("src/dashboard-web/src/coolers.ts", "npm:test", {
+        "K1 warm judged by the lowest, not the highest": ("temps.filter((b) => b.maxC >= limitC)", "temps.filter((b) => b.minC >= limitC)"),
+        "K2 every defrost bucket counted as a defrost": ("if (b.defrosting && !c.buckets[i - 1]?.defrosting) defrosts++;", "if (b.defrosting) defrosts++;"),
+        "K3 another cooler's alert drawn on this one": (
+            'a.rule === "cooler_warm" && a.assetId === c.assetId', 'a.rule === "cooler_warm"'),
+        "K4 the limit line at the wrong height": ("limitY: round(y(view.limitC)),", "limitY: round(y(view.limitC + 1)),"),
     }),
     "page-signin": ("src/dashboard-web/src/SignIn.tsx", "npm:test", {
         "S1 the typed store trusted over the server's": ("if (session) onSignedIn(session);", "if (session) onSignedIn(store.trim());"),
@@ -452,8 +463,12 @@ TARGETS = {
     "page-api": ("src/dashboard-web/src/api.ts", "npm:test", {
         "I1 too many tries read as a wrong key": ('r.status === 429 ? "too-many"', 'r.status === 429 ? "refused"'),
         "I2 a signed-out session read as an error": ("    if (r.status === 401) return null;\n", ""),
-        "I3 the store put in the address unescaped": ("${encodeURIComponent(store)}", "${store}"),
-        "I4 a refused read taken as an error, not a sign-out": ('    if (r.status === 401) return "signed-out";\n', ""),
+        "I3 the store put in the address unescaped": ("${encodeURIComponent(store)}/alerts", "${store}/alerts"),
+        "I5 the store put in the coolers' address unescaped": ("${encodeURIComponent(store)}/coolers", "${store}/coolers"),
+        "I4 a refused read taken as an error, not a sign-out": (
+            '    if (r.status === 401) return "signed-out";\n    if (!r.ok) throw new Error(`alerts:', '    if (!r.ok) throw new Error(`alerts:'),
+        "I6 a refused coolers read taken as an error": (
+            '    if (r.status === 401) return "signed-out";\n    if (!r.ok) throw new Error(`coolers:', '    if (!r.ok) throw new Error(`coolers:'),
     }),
     "page-live": ("src/dashboard-web/src/live.ts", "npm:test", {
         "V1 no re-read after a reconnect": ('    state("live");\n    connected();\n  });', '    state("live");\n  });'),
@@ -490,6 +505,9 @@ TARGETS = {
             "total += await InOneTransaction([one], ct).ConfigureAwait(false);",
             "total += await InOneTransaction([one with { Reason = \"refused\" }], ct).ConfigureAwait(false);"),
         "D5 the hash taken of the key": ("SHA256.HashData(m.Value ?? [])", "SHA256.HashData(m.Key ?? [])"),
+        "Q1 a stored batch tells the dashboard nothing": (
+            "        await Changes.NotifyAsync(transaction, Changes.Events, changed, ct).ConfigureAwait(false);\n", ""),
+        "Q2 a batch read again rings the page": ("if (stored.Stored > 0)", "if (stored.Stored + stored.ReRead > 0)"),
         "D6 a rejected message stored cut": ("m.Topic, m.Partition, m.Offset, storeId, key, reason, m.Value ?? [], sha",
                                              "m.Topic, m.Partition, m.Offset, storeId, key, reason, (m.Value ?? []).Take(16).ToArray(), sha"),
         "D7 a refused message loses its store and key": (
@@ -618,6 +636,12 @@ TARGETS = {
         "R3 oldest first": ("ORDER BY created_at DESC, raised_at DESC", "ORDER BY created_at, raised_at DESC"),
         "R4 by event time, so a late arrival drops out": (
             "ORDER BY created_at DESC, raised_at DESC", "ORDER BY raised_at DESC, created_at DESC"),
+        "R5 a bucket's average, so a spike is smoothed away": (
+            "max(r.value) FILTER (WHERE r.metric = 'air_temperature_c')", "avg(r.value) FILTER (WHERE r.metric = 'air_temperature_c')"),
+        "R6 reported defrosts not shown": ("coalesce(bool_or(r.value = 1) FILTER", "coalesce(bool_or(false) FILTER"),
+        "R7 every reading, not the last 24 hours": ("WHERE r.at > c.latest - make_interval(hours => $1)", "WHERE $1 > 0"),
+        "R8 a value that is not a number reaches the cast": (
+            "CASE WHEN jsonb_typeof(data->'Value') = 'number' THEN (data->'Value')::numeric END AS value", "(data->'Value')::numeric AS value"),
     }),
     "cloud-consumer": ("src/CloudService/Ingest/EventConsumer.cs", "EventConsumerTests", {
         "N1 marked done before it is stored": [

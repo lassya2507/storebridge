@@ -2,17 +2,64 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** item 6 slice **b**: each cooler's temperature against the 5 °C limit, with defrosts
-and alerts marked; the consumer's stored-batch notice ("events STORE-001") joins then, with the
-panel that reads events. Propose its design first. Then c (the backlog status first, its design
-proposed before building) and d (sales per half hour). Later, if wanted: shorten run 5 (now 1 min
-16 s of the real run). `.env` needs `DASHBOARD_STORE_KEY` before `docker compose up` works (see
-.env.example).
+**Next step:** item 6 slice **c**, the data-health panel: files read, rows quarantined and why, how
+fresh each feed is, events waiting at the edge. Propose first how the agent's backlog reaches the
+cloud (it is only in the agent's outbox today). Then d (sales per half hour). Check CI's "Build and
+test" is green again: a4's run failed on the flaky listener test fixed in this slice. Later, if
+wanted: shorten run 5 (1 min 16 s of the real run).
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Mon Nov 30, 2026 (evening) — item 6b: each cooler against its limit
+
+### Built
+
+- `GET /api/stores/{storeId}/coolers` (`StoreReader.CoolersAsync`): each cooler in five-minute
+  buckets (lowest, highest, defrost reported) over the 24 hours up to the store's latest reading,
+  under RLS, with the cooler rule's limit.
+- The consumer sends `events STORE-001` in the transaction that stores a batch (`EventStore`); after
+  a reconnect the listener rings every panel.
+- The page: `coolers.ts` (the sentence, the chart's geometry), `CoolerCharts.tsx` (plain SVG: the
+  limit dashed, warm bars red, defrosts grey, warm alerts pink), `latest.ts` (the newest answer wins,
+  for both panels). The coolers re-read on an `events` ring.
+- Tests: 7 server (`DashboardTests.Coolers.cs`, `EventStoreTests`, `ChangesTests`), 10 page. The
+  browser check now also checks the chart (6 checks); docker_check reads the coolers.
+- `.env`: `DASHBOARD_STORE_KEY` added (permissions now 600). Docker started after the restart.
+
+### Measured
+
+- Mutations (18:32–18:38 EST): 45 caught of 45 (page-latest, page-coolers, page-dashboard, page-api,
+  cloud-store, cloud-store-reader, cloud-changes); cloud-dashboard (18:39–18:53 EST): 31 of 31.
+- Tests (18:38 EST): `dotnet test` 322/322; `pytest` 99/99; `npm test` 55/55; lint clean; build
+  291.1 KiB; `npm audit` 0.
+- `run_agent.py` (18:53:57–18:58:36 EST): 37/37. `docker_check.py` (18:58:36–19:02:22 EST): 27/27;
+  coolers 2 × 288 buckets in 45,144 bytes; dashboard 68.4 MiB, peak 77 MiB.
+- `demo_check.py` (19:02:22–19:05:06 EST): 6/6 in Chrome; the chart's sentence "COOLER-01: latest
+  1.9 °C; highest 17.2 °C at 13:35 UTC; at or above 5 °C in 49 five-minute blocks; 3 defrosts.",
+  230 points drawn; 40 rings; **3.9 s** evidence to screen.
+- CI on a4 (`360e107`): 5 of 6 jobs green, the demo in Chrome among them (3.2 s on CI's machine);
+  "Build and test" failed on the listener test below.
+
+### Learned
+
+- Estimate, then measure: I expected about 20 KB for the coolers answer; it is 45 KB.
+- Bucket with the extremes, never the average: the spike is the point (R5 plants the average).
+
+### Broke and fixed
+
+- CI: "the listener never sits in a transaction" sampled it running its LISTEN. "Ready" had been
+  taken from an idle connection, which a new connection is before its first statement; it now
+  waits for the LISTEN itself. Three local runs pass; CI is the proof.
+- Two a2 tests expected only `alerts` rings; a stored batch now rings `events` too, and a reconnect
+  rings every panel. Updated to the new behaviour.
+- `Coolers.tsx` and `coolers.ts` were one file to macOS: renamed `CoolerCharts.tsx`.
+- The React linter refused readers built in `useMemo` (refs during rendering): built in the effect.
+- Three planted-bug patterns matched twice once the coolers repeated a line: made exact (I3–I6).
 
 ---
 

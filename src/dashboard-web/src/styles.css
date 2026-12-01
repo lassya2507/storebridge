@@ -46,3 +46,17 @@ button:focus-visible, input:focus-visible { outline: 3px solid #1f6feb; outline-
 .check { color: #24324a; }
 .when { font-size: 0.85rem; color: #4a5565; }
 footer { max-width: 56rem; margin: 0 auto; padding: 0 1.2rem 2rem; font-size: 0.85rem; color: #4a5565; }
+
+.coolers { list-style: none; padding: 0; display: grid; gap: 0.8rem; }
+.cooler { background: #fff; border-radius: 10px; padding: 0.9rem 1.1rem; }
+.cooler h3 { font-size: 1.05rem; margin: 0; }
+.cooler p { margin: 0.35rem 0 0.5rem; }
+.chart { width: 100%; height: auto; }
+.chart .temperature { fill: none; stroke: #1f6feb; stroke-width: 1.5; }
+.chart .bar { stroke: #9cb8e6; stroke-width: 2; }
+.chart .bar.warm { stroke: #c1121f; }
+.chart .limit { stroke: #c1121f; stroke-width: 1.5; stroke-dasharray: 6 4; }
+.chart .defrost { fill: #e9ecf1; }
+.chart .warm-alert { fill: #fde2e1; }
+.chart .tick { font-size: 11px; fill: #4a5565; }
+.legend { font-size: 0.85rem; color: #4a5565; }

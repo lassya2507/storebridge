@@ -44,9 +44,10 @@ public sealed partial class DashboardTests
         var pageB = await ConnectAsync(app, cookieB);
         var rules = new AlertRules(_db.Ingest, new RuleOptions { CoolerMinutes = 45 });
 
-        await StoreFileNotReadAsync("STORE-002");
+        await StoreFileNotReadAsync("STORE-002"); // its event rings the events panel (the coolers read events)
         Assert.Equal(1, await rules.RaiseAsync(null, Ct)); // as the consumer does, logged in as ingest
 
+        Assert.Equal(Changes.Events, await NextAsync(pageB));
         Assert.Equal(Changes.Alerts, await NextAsync(pageB));
         using (var read = await GetAsync(client, "/api/stores/STORE-002/alerts", cookieB))
         {
@@ -57,6 +58,7 @@ public sealed partial class DashboardTests
 
         await StoreFileNotReadAsync("STORE-001");
         Assert.Equal(1, await rules.RaiseAsync(null, Ct));
+        Assert.Equal(Changes.Events, await NextAsync(pageA));
         Assert.Equal(Changes.Alerts, await NextAsync(pageA));
         await QuietAsync(pageB);
     }
@@ -97,8 +99,8 @@ public sealed partial class DashboardTests
             Assert.Equal(true, await kill.ExecuteScalarAsync(Ct));
         }
 
-        // Notices sent while it was away are gone, so every page re-reads.
-        Assert.Equal(Changes.Alerts, await NextAsync(page));
+        // Notices sent while it was away are gone, so every page re-reads every panel.
+        Assert.Equal(Changes.Panels, [await NextAsync(page), await NextAsync(page)]);
         Assert.NotEqual(first, await ListenerPidAsync());
         await NotifyAsync(["alerts STORE-001"]);
         Assert.Equal(Changes.Alerts, await NextAsync(page));
@@ -249,7 +251,12 @@ public sealed partial class DashboardTests
         return await client.SendAsync(request, Ct);
     }
 
-    /// <summary>The listener's process ID once it is listening and idle, and not <paramref name="not"/>.</summary>
+    /// <summary>
+    /// The listener's process ID once it is listening and idle, and not <paramref name="not"/>. Idle
+    /// alone is not enough: a connection is idle for a moment after it opens, before its LISTEN (CI
+    /// caught that: the next sample found the LISTEN running). So its last statement must be the
+    /// LISTEN, or the queue check that follows it.
+    /// </summary>
     private async Task<int> ListenerPidAsync(int? not = null)
     {
         var until = DateTime.UtcNow + Heard;
@@ -258,9 +265,11 @@ public sealed partial class DashboardTests
             await using var look = _db.Admin.CreateCommand("""
                 SELECT pid FROM pg_stat_activity
                 WHERE datname = current_database() AND application_name = $1 AND state = 'idle' AND pid IS DISTINCT FROM $2
+                  AND query IN ($3, 'SELECT pg_notification_queue_usage()')
                 """);
             look.Parameters.Add(new NpgsqlParameter { Value = ChangeListener.ApplicationName });
             look.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Integer, Value = (object?)not ?? DBNull.Value });
+            look.Parameters.Add(new NpgsqlParameter { Value = $"LISTEN {Changes.Channel}" });
             if (await look.ExecuteScalarAsync(Ct) is int pid)
             {
                 return pid;

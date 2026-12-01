@@ -4,7 +4,7 @@
 - **Status:** proposed 2026-11-30, decisions agreed before any code; built in slices (item 6): a1 the
   API and the store check (decisions 1, 2, 3, 5), a2 the live notice and the hub (4; built
   2026-11-30 for alerts; the stored batch's notice comes with slice b, the first panel that reads
-  events), a3 the page (3, 6; built 2026-11-30), a4 Compose, the demo and a real browser (built 2026-11-30)
+  events), a3 the page (3, 6; built 2026-11-30), a4 Compose, the demo and a real browser (built 2026-11-30); b the cooler chart (8; built 2026-11-30)
 
 ## Context
 
@@ -65,6 +65,13 @@ whether the data is flowing, and sales. Its constraints:
    browser's own refusals under the policy, the hub's WebSocket and the time from evidence written
    to alert on screen are measured in a real browser, which jsdom cannot do.
 
+8. **The cooler chart** (slice b): `GET /api/stores/{storeId}/coolers` returns each cooler in
+   five-minute buckets, the lowest and highest air temperature and whether a defrost was reported,
+   over the 24 hours up to the store's latest reading (the store's clock, as the rules use), with
+   the cooler rule's limit. The page draws it as plain SVG, with a sentence above each chart saying
+   the same in words; warm alerts are marked from the alert list it already has. The consumer sends
+   `events STORE-001` in the transaction that stores a batch; the chart re-reads on it.
+
 ## Alternatives considered
 
 - **The API in the consumer's process:** the process with the open port would hold the password
@@ -84,6 +91,10 @@ whether the data is flowing, and sales. Its constraints:
   alert for good. **Polling:** the reader sees one store per transaction, so one query per store
   every few seconds, changed or not. **A Kafka topic for alerts:** a topic and a consumer group for
   a few rows a day.
+- **Every reading on the chart:** 1,440 points a cooler a day, five times the data for nothing a
+  manager can see on a phone. **An average per bucket:** smooths away the spike that matters.
+  **A chart library (Recharts, Chart.js):** packages to audit and, for some, inline styles the policy
+  refuses; the chart is a line, bars, a dashed limit and shaded spans.
 - **Playwright's own Chromium:** another 150–300 MB to download on the development Mac and on every
   CI run; the Google Chrome both already have (158 on each) is what store PCs run. **The demo's
   checks in docker_check.py:** that run needs the whole day at once; the demo needs it over time.
@@ -114,6 +125,12 @@ started in an effect whose state changes could run synchronously; the page sets 
 request's callbacks. Two answers in flight can arrive out of order, so each read is numbered and
 an older answer is dropped (a test and a planted bug, D1). Tests run in a non-UTC zone
 (Asia/Kolkata), or a page showing the machine's own zone would pass on CI's UTC machines.
+
+**Found while building b:** the chart component `Coolers.tsx` and its data `coolers.ts` differed only
+in case; macOS's file system ignores case, so an import opened the wrong file (it would have passed
+on CI's Linux): renamed `CoolerCharts.tsx`. CI found a flaky a2 test: "listening" was taken from an
+idle connection, which a connection also is for a moment after it opens, before its LISTEN; the
+test now waits for the LISTEN itself (`pg_stat_activity.query`).
 
 **Found while building a2:** SignalR ends a connection whose session has expired by checking the
 real clock (`DateTimeOffset.UtcNow` in ASP.NET Core 10.0.15's `HttpConnectionManager`), not the
@@ -155,6 +172,12 @@ real clock (`DateTimeOffset.UtcNow` in ASP.NET Core 10.0.15's `HttpConnectionMan
   browser's, one machine's clock); dashboard 41.7 MiB, peak 48 MiB. Again on the final code
   (15:01:51–15:04:36 EST): 5/5, **4.0 s**, peak 52 MiB. A policy refusing the stylesheet (X1,
   `python3 -I tools/mutate.py "$PWD" demo-policy`, 14:49–14:52 EST) failed the check, as it must.
+- b (2026-11-30, 18:33–19:05 EST): the coolers answer for the real day: 2 coolers × 288 buckets in
+  **45,144 bytes** (docker_check); 36,090 bytes mid-replay (demo_check). In Chrome the chart drew 230
+  points and said "COOLER-01: latest 1.9 °C; highest 17.2 °C at 13:35 UTC; at or above 5 °C in 49
+  five-minute blocks; 3 defrosts.", with no policy violation; 40 rings over the one WebSocket; 3.9 s
+  evidence to screen. 45 planted bugs (page-latest, page-coolers, page-dashboard, page-api,
+  cloud-store, cloud-store-reader, cloud-changes) and cloud-dashboard's 31, all caught.
 - The size of an alerts answer: **529 bytes** for the real day's two alerts (docker_check, 14:43 EST;
   530 in the demo, its `created_at` one digit longer). At the cap of 200 alerts that is about 53 KB
   (arithmetic, not measured).

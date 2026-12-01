@@ -36,6 +36,20 @@ public sealed class EventStoreTests(PostgresFixture postgres) : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_stored_batch_tells_the_dashboard_once_per_store_with_new_events_and_a_reread_tells_nobody()
+    {
+        await using var notices = await HeardNotices.ListenAsync(_db.Reader, Ct);
+        var batch = new[] { Messages.Event("STORE-001", "k1", 0), Messages.Event("STORE-001", "k2", 1), Messages.Event("STORE-002", "k3", 2) };
+
+        await _store.StoreAsync(batch, Ct);
+        Assert.Equal(["events STORE-001", "events STORE-002"], (await notices.TakeAsync(Ct)).Order());
+
+        await _store.StoreAsync(batch, Ct); // read again after a crash: nothing new
+        await _store.StoreAsync([Messages.Raw("STORE-001", "not json", 3)], Ct); // rejected: no event
+        Assert.Empty(await notices.TakeAsync(Ct));
+    }
+
+    [Fact]
     public async Task Reading_a_batch_again_after_a_crash_changes_nothing()
     {
         // Stored and committed, then the service died before Kafka was told: the same messages come again.

@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { arrive, describe, keyOf, utcDayTime, type Alert } from "./alerts";
 import type { Api } from "./api";
+import { CoolerCharts } from "./CoolerCharts";
+import type { Coolers as CoolersView } from "./coolers";
+import { latest } from "./latest";
 import type { Connect, LiveState } from "./live";
 
 const LIVE_TEXT: Record<LiveState, string> = {
@@ -12,9 +15,10 @@ const LIVE_TEXT: Record<LiveState, string> = {
 const SEVERITIES = new Set(["critical", "warning", "info"]);
 
 /**
- * One store's alerts, kept current: read at once, then again on every ring from the hub and after
- * every (re)connect (ADR 016, decision 4). The list is always the server's newest alerts; the page
- * only remembers which keys it has seen, to mark the ones that arrived while it was open as new.
+ * One store's alerts and coolers, kept current: each read at once, then again on every ring for its
+ * panel ("alerts", "events") and after every (re)connect (ADR 016, decision 4). The alert list is
+ * always the server's newest alerts; the page only remembers which keys it has seen, to mark the
+ * ones that arrived while it was open as new.
  */
 export function Dashboard({ store, api, connect, onSignedOut }: { store: string; api: Api; connect: Connect; onSignedOut: () => void }) {
   const [alerts, setAlerts] = useState<Alert[] | null>(null); // null until the first read
@@ -22,48 +26,55 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
   const [live, setLive] = useState<LiveState>("connecting");
   const [readAt, setReadAt] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [coolers, setCoolers] = useState<CoolersView | null>(null);
+  const [coolersFailed, setCoolersFailed] = useState(false);
   const known = useRef<ReadonlySet<string> | null>(null);
   const freshNow = useRef<ReadonlySet<string>>(new Set());
-  const started = useRef(0); // reads started
-  const shown = useRef(0); // the newest read shown: an older answer that arrives late is dropped
   const signedOut = useRef(onSignedOut);
   useEffect(() => {
     signedOut.current = onSignedOut;
   });
 
-  // Each read is numbered; state changes only when its answer comes, in the callbacks.
-  const read = useCallback(() => {
-    const n = ++started.current;
-    api.alerts(store).then(
-      (got) => {
-        if (n < shown.current) return;
-        shown.current = n;
-        if (got === "signed-out") return signedOut.current();
-        const next = arrive(got, known.current, freshNow.current);
-        known.current = next.known;
-        freshNow.current = next.fresh;
-        setAlerts(got);
-        setFresh(next.fresh);
-        setReadAt(new Date().toISOString());
-        setFailed(false);
-      },
-      () => {
-        if (n >= shown.current) setFailed(true);
-      },
-    );
-  }, [api, store]);
-
+  // One reader per panel, made with the connection: state changes only when an answer comes, and a
+  // late, older one is dropped. Re-read on its panel's ring and after every (re)connect.
   useEffect(() => {
+    const leave = () => signedOut.current();
+    const readAlerts = latest(() => api.alerts(store), {
+        show: (got) => {
+          const next = arrive(got, known.current, freshNow.current);
+          known.current = next.known;
+          freshNow.current = next.fresh;
+          setAlerts(got);
+          setFresh(next.fresh);
+          setReadAt(new Date().toISOString());
+          setFailed(false);
+        },
+        failed: () => setFailed(true),
+        signedOut: leave,
+      });
+    const readCoolers = latest(() => api.coolers(store), {
+      show: (got) => {
+        setCoolers(got);
+        setCoolersFailed(false);
+      },
+      failed: () => setCoolersFailed(true),
+      signedOut: leave,
+    });
+    const readAll = () => {
+      readAlerts();
+      readCoolers();
+    };
     const connection = connect({
       changed: (panel) => {
-        if (panel === "alerts") read();
+        if (panel === "alerts") readAlerts();
+        if (panel === "events") readCoolers();
       },
-      connected: read,
+      connected: readAll,
       state: setLive,
     });
-    read();
+    readAll();
     return () => void connection.stop();
-  }, [connect, read]);
+  }, [api, store, connect]);
 
   // Cut off from the hub: has the session ended (8 hours, or signed out elsewhere)?
   useEffect(() => {
@@ -127,6 +138,16 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
               ))}
             </ul>
           )}
+        </section>
+        <section aria-labelledby="coolers-heading">
+          <h2 id="coolers-heading">Coolers, last 24 hours</h2>
+          <p className="legend">Blue: each five minutes' lowest to highest; dashed red: the limit; grey: a defrost; pink: a warm alert.</p>
+          {coolersFailed && (
+            <p role="alert" className="error">
+              Could not read the coolers; showing what was last read.
+            </p>
+          )}
+          <CoolerCharts view={coolers} alerts={alerts ?? []} />
         </section>
       </main>
       <footer>Times are in UTC.{readAt && ` Last read ${utcDayTime(readAt)}.`}</footer>

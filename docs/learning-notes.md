@@ -987,3 +987,25 @@ one taught three more things:
 | `page.addInitScript` + `securitypolicyviolation` | code run in the page before its own, to record what the browser refused | a browser extension, or CDP events |
 | `docker compose -f a.yaml -f b.yaml` | one system from two files, the second overriding | none built in: a merged dict of two YAML files |
 | `ConfigureKestrel(k => k.Limits.MaxRequestBodySize = …)` | refuse a large body with 413 | `client_max_body_size` in nginx, or Starlette middleware |
+
+### The cooler chart (item 6b, ADR 016)
+
+- **Bucket, and keep the extremes.** Five-minute buckets cut a day from 1,440 readings to 288 points
+  a cooler. Each keeps its lowest and highest value (`min`, `max` with `FILTER`), never the average:
+  a three-minute spike to 17 °C is the thing a manager must see.
+- **`date_bin('5 minutes', t, origin)`** puts each time in its bucket in PostgreSQL; the store's
+  clock (its latest reading) sets the window, never the server's wall clock, so a replayed day or a
+  late upload draws the same.
+- **A chart is a picture of a sentence.** Each chart has a sentence above it ("latest 3.2 °C; highest
+  17.2 °C at 11:50 UTC; at or above 5 °C in 2 five-minute blocks; 2 defrosts"), and the SVG's
+  `aria-label` repeats it for a screen reader. The tests check the sentence, which is easier to
+  check than pixels.
+- **Plain SVG instead of a chart library**: `<polyline>`, `<line>` and `<rect>` with CSS classes. No
+  package to audit, and nothing the Content Security Policy has to allow.
+- **Refs belong in effects, not in rendering.** The React linter refused readers built in `useMemo`
+  (which runs while drawing) because they hold refs; they are now made in the effect that connects.
+- **macOS ignores the case of file names; Linux does not.** `Coolers.tsx` and `coolers.ts` were the
+  same file to macOS. Name files so they differ by more than case.
+- **"Idle" is not "ready".** A database connection is idle for a moment after it opens, before it has
+  run anything. A test that waited for idle passed here and failed on CI's slower machine; it now
+  waits for the statement it needs (`pg_stat_activity.query = 'LISTEN …'`).

@@ -31,6 +31,13 @@ public sealed class ChangesTests(PostgresFixture postgres)
     }
 
     [Fact]
+    public void The_events_panel_is_a_notice_too()
+    {
+        Assert.True(Changes.TryRead("events STORE-001", out var panel, out var store));
+        Assert.Equal(("events", "STORE-001"), (panel, store));
+    }
+
+    [Fact]
     public async Task A_notice_is_delivered_only_when_its_transaction_commits()
     {
         await using var db = await postgres.DatabaseAsync();
