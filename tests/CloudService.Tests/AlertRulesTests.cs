@@ -350,7 +350,7 @@ public sealed class AlertRulesTests(PostgresFixture postgres)
         // A day with one export missing, then the agent's own status messages, sent a week later:
         // with an event time they would move the store's clock to their day, whose slots all lack a file.
         var statuses = Enumerable.Range(0, 5).Select(i => Messages.Raw("STORE-001",
-            AgentStatus.Message("STORE-001", new Backlog(0, 0, null), Day.AddDays(7).AddMinutes(i), 60), _offset++));
+            AgentStatus.Message("STORE-001", new Backlog(0, 0, null), Day.AddDays(7).AddMinutes(i), 60, "Europe/London"), _offset++));
         // A sale at 22:30 sets the store's clock past every slot of the day, as a real day's sales do.
         var alerts = await Find(db, TenMinutes, [.. ExportsExcept("STORE-001", At(19, 0)), Sale("STORE-001", At(22, 30)), .. statuses]);
 

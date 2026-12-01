@@ -1025,3 +1025,47 @@ one taught three more things:
 - **Keep checks exact rather than tolerant.** The real run's pause checks count exactly what Kafka
   wrote; a status in that socket would make the count off by one for an unrelated reason. Statuses
   are off there (`StatusEverySeconds: 0`) and on in the replayed day, whose alerts must still match.
+
+### Sales per half hour: money by when it happened (item 6d, ADR 016)
+
+- **Event time, not arrival time.** A sale belongs to the half hour it was rung up in. Totalled by
+  when it reached the cloud, an outage would show as a dead hour and then a rush when the backlog
+  landed. `date_bin('30 minutes', occurred_at, …)` in PostgreSQL puts each sale in its half hour
+  (Python: `t.replace(minute=t.minute // 30 * 30, second=0)`).
+- **An empty bar is not a zero.** The bars match the till's export cadence, so a missing export is
+  exactly one half hour with nothing in it. The page names it ("No sales arrived for 18:30–19:00
+  UTC") instead of drawing £0, which would read as a quiet half hour.
+- **Money stays exact end to end**: `numeric` in PostgreSQL, `decimal` in C#, `Decimal` in the
+  check's Python. The browser's numbers are floating point, but it only adds a day's half hours and
+  shows two decimals, so the rounding never reaches a penny.
+- **Check against the source, not against yourself.** The container check works out each half hour
+  from the till files in Python, with the agent's documented rules (what it sets aside, what counts
+  as the same sale), and the dashboard's answer must match to the penny. Re-running the server's own
+  query would only prove the query agrees with itself.
+- **A test must be able to tell two answers apart.** The first busiest-half-hour test had the most
+  sales and the most receipts in the same half hour, so picking by receipts would have passed.
+- **A gap means something only against a schedule.** "No sales from 22:00 to 07:00" is a closed
+  store, not a fault. The panel shows the store's trading day and names empty half hours only
+  between its opening and closing, so a missing first export is caught and the night never is.
+- **"Today" is the store's, not the server's.** The day and its half hours come from the store's
+  time zone. In Kathmandu (5 h 45 min ahead of UTC) a half hour starts at :15 or :45 UTC, and a sale
+  at 18:20 UTC is already the next day there. On the day the clocks go forward, 01:00 never happens
+  in London; an opening set to it becomes 02:00, the first time the clock showed.
+  Python: `datetime.combine(day, time, tzinfo=ZoneInfo("Europe/London"))`.
+- **Two settings that must agree should be checked, not trusted.** The agent reads the till's times
+  in its `StoreTimeZone`; the dashboard draws the sales day in its own. The agent now says its zone in
+  each status, and the panel warns when they differ. Two names for the same clock (`GB` and
+  `Europe/London`) count as the same: the check compares the zones' rules, not their names.
+- **A name from outside is data, even when it is "just" a time zone.** The zone's name comes from
+  the store, and the lookup reads a file named after it; a test sends `../../../etc/passwd`, and the
+  answer must be "not the same", never a file read.
+
+### An advisory that arrived mid-session (`cross-spawn`)
+
+- **Check an advisory before you upgrade for it.** A critical advisory for `cross-spawn` (a tool
+  eslint uses) arrived mid-session, with four releases in ten hours. Before installing: the
+  advisory is GitHub-reviewed with a CVE, published in the project's own repository by its
+  long-time maintainer, the same npm publisher as before; it affects Windows only. The release notes
+  showed 7.1.0 fixed it, 7.1.1 fixed a second injection found the same day, and 7.1.2 a regression,
+  so 7.1.2, not the first fixed version. A burst of new releases is also what a hijacked package
+  looks like, which is why the 7-day rule exists and why the exception needs that evidence.

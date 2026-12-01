@@ -40,6 +40,26 @@ public sealed class DashboardOptions
     public string PageFolder { get; set; } = "";
 
     /// <summary>
+    /// The tills' currency, as an ISO 4217 code: the sales panel shows amounts in it. One for the whole
+    /// deployment: the cloud is not told a store's currency, and the simulated store is in the UK.
+    /// </summary>
+    [RegularExpression("^[A-Z]{3}$")]
+    public string Currency { get; set; } = "GBP";
+
+    /// <summary>
+    /// The store's time zone, an IANA name: the same as the agent's <c>EdgeAgent:StoreTimeZone</c>. The
+    /// sales panel's day and half hours are the store's. With <see cref="Opens"/> and
+    /// <see cref="Closes"/>, one for the whole deployment: the cloud has no list of stores' hours yet.
+    /// </summary>
+    public string StoreTimeZone { get; set; } = "Europe/London";
+
+    /// <summary>When the store opens, HH:mm on the half hour, by its clock (an assumption: the simulator's hours).</summary>
+    public string Opens { get; set; } = "07:00";
+
+    /// <summary>When the store closes, HH:mm on the half hour, after <see cref="Opens"/>; 24:00 for midnight.</summary>
+    public string Closes { get; set; } = "22:00";
+
+    /// <summary>
     /// Plain HTTP, for the local demo on 127.0.0.1 only: the cookie is then sent without TLS, so it
     /// loses <c>Secure</c> and the <c>__Host-</c> prefix. Off unless set.
     /// </summary>

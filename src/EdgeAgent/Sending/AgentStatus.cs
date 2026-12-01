@@ -18,16 +18,18 @@ public static class AgentStatus
     public const string Connector = "Agent";
 
     /// <summary>The status message, in the same envelope as an event; its key is unique to this moment.</summary>
-    public static byte[] Message(string storeId, Backlog backlog, DateTimeOffset now, int everySeconds)
+    /// <param name="timeZone">The store's time zone as the agent is set (<c>EdgeAgent:StoreTimeZone</c>), so the cloud can check its own.</param>
+    public static byte[] Message(string storeId, Backlog backlog, DateTimeOffset now, int everySeconds, string? timeZone)
     {
         ArgumentNullException.ThrowIfNull(backlog);
         var at = now.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
-        var payload = JsonSerializer.Serialize(new Payload(storeId, backlog.Pending, backlog.Dead, backlog.OldestStoredAt, at, everySeconds));
+        var payload = JsonSerializer.Serialize(new Payload(storeId, backlog.Pending, backlog.Dead, backlog.OldestStoredAt, at, everySeconds, timeZone));
         var key = $"agent-status-{now.UtcTicks.ToString(CultureInfo.InvariantCulture)}";
         return OutboxSender.Envelope(new OutboxEvent(0, key, Connector, Type, "agent", payload, at), storeId);
     }
 
     /// <param name="SentAtUtc">The agent's clock when it sent this; not an event time.</param>
     /// <param name="EverySeconds">How often the agent says this, so the cloud can tell late from quiet.</param>
-    private sealed record Payload(string StoreId, long Pending, long Dead, string? OldestStoredAt, string SentAtUtc, int EverySeconds);
+    /// <param name="TimeZone">The time zone the agent reads the till's times in: the dashboard's sales days and half hours need the same.</param>
+    private sealed record Payload(string StoreId, long Pending, long Dead, string? OldestStoredAt, string SentAtUtc, int EverySeconds, string? TimeZone);
 }

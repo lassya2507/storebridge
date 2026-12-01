@@ -62,12 +62,13 @@ public static class KafkaSetup
         services.AddHostedService(sp =>
         {
             var o = sp.GetRequiredService<IOptions<KafkaOptions>>().Value;
-            var storeId = sp.GetRequiredService<IOptions<EdgeAgentOptions>>().Value.StoreId;
+            var agent = sp.GetRequiredService<IOptions<EdgeAgentOptions>>().Value;
+            var storeId = agent.StoreId;
             var logger = sp.GetRequiredService<ILoggerFactory>().CreateLogger("EdgeAgent.Kafka");
             var settings = ProducerSettings(o, storeId);
             return new OutboxSender(sp.GetRequiredService<Outbox>(), () => new KafkaPublisher(settings, o.Topic, logger),
                 o.BatchSize, storeId, sp.GetRequiredService<TimeProvider>(), logger,
-                o.StatusEverySeconds > 0 ? TimeSpan.FromSeconds(o.StatusEverySeconds) : null);
+                o.StatusEverySeconds > 0 ? TimeSpan.FromSeconds(o.StatusEverySeconds) : null, agent.StoreTimeZone);
         });
     }
 

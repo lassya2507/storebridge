@@ -113,6 +113,26 @@ public sealed partial class DashboardTests
         Assert.Equal((0L, 1L, JsonValueKind.Null, 60), (agent.GetProperty("pending").GetInt64(), agent.GetProperty("dead").GetInt64(),
             agent.GetProperty("oldestStoredAt").ValueKind, agent.GetProperty("everySeconds").GetInt32()));
         Assert.InRange(health.GetProperty("now").GetDateTimeOffset() - agent.GetProperty("lastHeardAt").GetDateTimeOffset(), TimeSpan.Zero, TimeSpan.FromMinutes(5));
+        Assert.Equal(("Europe/London", true, "Europe/London"), (agent.GetProperty("timeZone").GetString(),
+            agent.GetProperty("sameTimeZone").GetBoolean(), health.GetProperty("storeTimeZone").GetString()));
+    }
+
+    [Theory]
+    [InlineData("Europe/London", true)]
+    [InlineData("GB", true)]                       // another name for the same clock
+    [InlineData("Asia/Kolkata", false)]            // the agent reads the till in another zone: the sales half hours would be wrong
+    [InlineData("Mars/Olympus_Mons", false)]       // a name no machine knows
+    [InlineData("../../../etc/passwd", false)]     // from the store, so never looked up as a path
+    [InlineData(null, null)]                       // an agent that does not say is not judged
+    public async Task The_agents_time_zone_is_checked_against_the_dashboards(string? theirs, bool? same)
+    {
+        await StoreStatusAsync("STORE-001", new Backlog(0, 0, null), Day.AddDays(7), theirs);
+        var (_, client) = await StartAsync();
+
+        var agent = (await ReadHealthAsync(client, await SignInAsync(client, "STORE-001", KeyA))).GetProperty("agent");
+
+        Assert.Equal(theirs, agent.GetProperty("timeZone").ValueKind == JsonValueKind.Null ? null : agent.GetProperty("timeZone").GetString());
+        Assert.Equal(same, agent.GetProperty("sameTimeZone").ValueKind == JsonValueKind.Null ? null : agent.GetProperty("sameTimeZone").GetBoolean());
     }
 
     [Fact]
@@ -125,9 +145,9 @@ public sealed partial class DashboardTests
     }
 
     /// <summary>An agent status as the edge makes it (its own code), stored by the consumer's store.</summary>
-    private async Task StoreStatusAsync(string store, Backlog backlog, DateTimeOffset now)
+    private async Task StoreStatusAsync(string store, Backlog backlog, DateTimeOffset now, string? timeZone = "Europe/London")
     {
-        var message = Messages.Raw(store, AgentStatus.Message(store, backlog, now, 60), _offset++);
+        var message = Messages.Raw(store, AgentStatus.Message(store, backlog, now, 60, timeZone), _offset++);
         Assert.Equal(1, (await new EventStore(_db.Ingest).StoreAsync([message], Ct)).Stored);
     }
 

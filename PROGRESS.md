@@ -2,15 +2,73 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** item 6 slice **d**, sales per half hour (design to agree first). Then the Must
-tier's two chaos cases through the real run (a half-written file, a renamed column), then the
-wrap-up (ADR 016 accepted, the README's demo section). Later, if wanted: shorten run 5 (1 min 16 s
-of the real run).
+**Next step:** the Must tier's two chaos cases through the real run (a half-written file, a
+renamed column), then the wrap-up (ADR 016 accepted, the README's demo section).
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Tue Dec 1, 2026 (early morning) — item 6d: sales per half hour on the store's trading day; the agent's time zone checked
+
+### Built
+
+- `GET /api/stores/{storeId}/sales` (`StoreReader.SalesAsync`, ADR 016 decision 10): the store's
+  latest trading day by its own clock, per half hour of that clock: sold (quantity times price, a
+  returned line counting against its receipt), cancelled (C invoices) and receipts, by event time.
+  Exact money (`numeric`, `decimal`). Settings, checked at start: `Currency` (GBP),
+  `StoreTimeZone` (Europe/London), `Opens` and `Closes` (07:00 and 22:00, the simulator's hours: an
+  assumption; on the half hour; past midnight refused) in `TradingHours`.
+- The page (`sales.ts`, `SalesChart.tsx`): the day's sentence and bars; a half hour with no sales
+  named only while the store was open, the day's first export included; closed hours drawn pale;
+  re-read on an `events` ring.
+- The agent's status says its time zone; the health answer gives it, whether it keeps the
+  dashboard's clock (same rules count as same), and the dashboard's own; the panel warns when not.
+- `cross-spawn` 7.0.6 → 7.1.2 in the lock file (via eslint): GHSA-ghv9-86vm-4v8m, critical,
+  Windows only, published 2026-11-28. Newer than 7 days, under ADR 016's exception for a fix we
+  need: the advisory is GitHub-reviewed (CVE-2026-137199), published by the project's maintainer,
+  the same npm publisher as 7.0.6; 7.1.1 fixed a second injection, 7.1.2 a regression. The lock's
+  hash matches the registry's.
+- Tests: 12 server (sales), 6 server (time zone), 11 page (sales, the time-zone warning, the
+  API). docker_check: sales against the till files worked out in Python (29 checks);
+  the browser check: the sales sentence with the missing export (9 checks).
+
+### Measured
+
+- Mutations: 23:20–23:52 EST, 103 of 103 (page-sales, page-dashboard, page-api,
+  cloud-trading-hours, cloud-dashboard-options, cloud-store-reader, cloud-dashboard to W32), then a
+  stale W33 pattern stopped it; 00:12–00:48 EST, 143 of 144 (agent-status, sender, outbox,
+  page-health, page-alerts, cloud-store-reader, cloud-rules, cloud-dashboard with W33–W34); R26
+  survived (below).
+- Final run (02:37–02:50 EST): `dotnet test` 352/352, `pytest` 99/99, `npm test` 82/82, build
+  300.5 KiB, `npm audit` 0. `docker_check.py` 29/29: the sales answer 2,557 bytes, 29 half hours,
+  30,846.52 sold on 852 receipts, 432.22 cancelled, none in 18:30–19:00 (the missing export), each
+  half hour equal to the till files' to the penny; the agent keeps Europe/London, as the dashboard
+  does. `demo_check.py` 9/9: "23 Nov: £23,636.64 from 671 receipts, up to 19:29 UTC; busiest
+  16:30–17:00 UTC (£2,264.40); £432.22 cancelled. No sales arrived for 18:30–19:00 UTC.", 24 bars.
+
+### Learned
+
+- A window length does not fix a gap a closed store makes: 24 hours or 12, read in the morning, it
+  spans the night. Opening hours do, and they caught a case the window missed: the day's first
+  export.
+- Kathmandu (5 h 45 min ahead) is the test that tells the store's half hours from UTC's, and the
+  store's day from UTC's date; London's spring-forward day has no 01:00.
+- A burst of fresh releases for a security fix is also what a hijacked package looks like: the
+  evidence above is why the 7-day exception applied.
+
+### Broke and fixed
+
+- The first sales window (24 hours) named the closed night as missing sales; replaced by the
+  trading day.
+- "Adds money in pennies" passed with plain addition too; the penny summing and its claim went.
+  The busiest-half-hour test had the most sales and receipts in one half hour; its data now differ.
+- Patterns gone stale under new code: D11, D13 (the events ring), W33 (the reader's construction).
+- R26 survived: a check on the time zone's name before the lookup; .NET's lookup already refuses a
+  path. The check went; the test sending `../../../etc/passwd` stayed.
 
 ---
 

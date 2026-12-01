@@ -6,7 +6,17 @@ export interface FeedHealth { connector: string; records: number; files: FileOut
 export interface QuarantineReason { reason: string; rows: number; lastSource: string; lastRow: number | null }
 export interface RejectedReason { reason: string; messages: number }
 /** The agent's latest word on what waits at the store (ADR 018). */
-export interface AgentHealth { lastHeardAt: string; pending: number; dead: number; oldestStoredAt: string | null; everySeconds: number }
+export interface AgentHealth {
+  lastHeardAt: string;
+  pending: number;
+  dead: number;
+  oldestStoredAt: string | null;
+  everySeconds: number;
+  /** The time zone the agent reads the till's times in; null from an agent that does not say. */
+  timeZone: string | null;
+  /** Whether it keeps the same clock as the dashboard's setting; null when the agent does not say. */
+  sameTimeZone: boolean | null;
+}
 
 /** GET /api/stores/{store}/health: the last 24 hours of the cloud's clock (ADR 016). */
 export interface Health {
@@ -18,6 +28,8 @@ export interface Health {
   rejected: RejectedReason[];
   deadLettered: number;
   agent: AgentHealth | null;
+  /** The dashboard's own StoreTimeZone, which sets the sales panel's days and half hours. */
+  storeTimeZone: string;
 }
 
 /** An agent quiet for this many of its own intervals is overdue: its link, or the agent, may be down. */
@@ -63,6 +75,14 @@ export function describeFeed(feed: FeedHealth): string {
  * What waits at the store, as the agent last said, and whether it has gone quiet: judged on the
  * cloud's clock (`now`) against how often the agent says it reports.
  */
+/** When the agent and the dashboard keep different clocks, what that breaks and what to set; otherwise null. */
+export function zoneMismatch(h: Health): string | null {
+  const a = h.agent;
+  if (a?.sameTimeZone !== false) return null;
+  return `The store's agent reads the till's times in ${a.timeZone ?? "?"}, but this dashboard is set to ${h.storeTimeZone}, ` +
+    "so the sales panel's day and half hours are wrong. Set the dashboard's StoreTimeZone to the agent's.";
+}
+
 export function describeAgent(h: Health): { text: string; overdue: boolean } {
   const a = h.agent;
   if (a === null) return { text: "No word from the store's agent in the last 24 hours.", overdue: true };

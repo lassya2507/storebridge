@@ -22,11 +22,6 @@ public sealed record CoolerView(string AssetId, IReadOnlyList<CoolerBucket> Buck
 /// </summary>
 public sealed record CoolersView(decimal LimitC, DateTimeOffset? From, DateTimeOffset? To, IReadOnlyList<CoolerView> Coolers);
 
-/// <summary>
-/// Reads one store's rows for the dashboard, logged in as <c>storebridge_reader</c>. Every read is
-/// one transaction scoped to one store (<see cref="StoreScope"/>), so PostgreSQL itself returns only
-/// that store's rows: the queries have no <c>WHERE store_id</c> of their own (ADR 016, decision 2).
-/// </summary>
 /// <summary>What became of one feed's files: by outcome, how many files and how many reads (a growing log is read again).</summary>
 public sealed record FileOutcomes(string Outcome, int Files, int Reads);
 
@@ -44,14 +39,42 @@ public sealed record RejectedReason(string Reason, int Messages);
 /// The agent's latest word on what waits at the store (ADR 018): when the cloud heard it, and what it said.
 /// </summary>
 /// <param name="EverySeconds">How often the agent says it: a page can tell an agent gone quiet from one with nothing new.</param>
-public sealed record AgentHealth(DateTimeOffset LastHeardAt, long Pending, long Dead, string? OldestStoredAt, int EverySeconds);
+/// <param name="TimeZone">The time zone the agent reads the till's times in; null from an agent that does not say.</param>
+/// <param name="SameTimeZone">Whether it keeps the same clock as the dashboard's <c>StoreTimeZone</c>, which sets the
+/// sales panel's days and half hours; null when the agent does not say.</param>
+public sealed record AgentHealth(
+    DateTimeOffset LastHeardAt, long Pending, long Dead, string? OldestStoredAt, int EverySeconds, string? TimeZone, bool? SameTimeZone);
 
 /// <summary>The data-health panel: everything over the last <see cref="StoreReader.HealthHours"/> hours of the cloud's clock.</summary>
+/// <param name="StoreTimeZone">The dashboard's own setting, to show beside the agent's when they differ.</param>
 public sealed record HealthView(
     DateTimeOffset Now, IReadOnlyList<FeedHealth> Feeds, int QuarantinedRows, int Resolved, IReadOnlyList<QuarantineReason> Reasons,
-    IReadOnlyList<RejectedReason> Rejected, int DeadLettered, AgentHealth? Agent);
+    IReadOnlyList<RejectedReason> Rejected, int DeadLettered, AgentHealth? Agent, string StoreTimeZone);
 
-public sealed class StoreReader(NpgsqlDataSource reader, decimal coolerLimitC = 5.0m)
+/// <summary>Half an hour of one store's tills, by when each sale happened.</summary>
+/// <param name="Sales">Quantity times unit price over the lines of receipts that are not cancellations (a returned line counts against its receipt).</param>
+/// <param name="Cancelled">What cancellations (invoices that start with C) reversed, as a positive amount.</param>
+/// <param name="Receipts">Receipts that are not cancellations.</param>
+public sealed record SalesBucket(DateTimeOffset At, decimal Sales, decimal Cancelled, int Receipts);
+
+/// <summary>
+/// The store's sales on its latest trading day (<see cref="TradingHours"/>), in
+/// <see cref="StoreReader.SalesBucketMinutes"/>-minute buckets of its own clock. A half hour with no
+/// sales has no bucket. All null and empty until the store has a sale.
+/// </summary>
+/// <param name="Opens">When the store opened that day; with <paramref name="Closes"/>, the hours in which a half hour with no sales is named.</param>
+/// <param name="From">The chart's start: the opening, or an earlier half hour that sold.</param>
+/// <param name="To">The chart's end: the closing, or the end of a later half hour that sold.</param>
+public sealed record SalesView(
+    string Currency, int BucketMinutes, DateOnly? Day, DateTimeOffset? Opens, DateTimeOffset? Closes,
+    DateTimeOffset? From, DateTimeOffset? To, DateTimeOffset? LatestSaleAt, IReadOnlyList<SalesBucket> Buckets);
+
+/// <summary>
+/// Reads one store's rows for the dashboard, logged in as <c>storebridge_reader</c>. Every read is
+/// one transaction scoped to one store (<see cref="StoreScope"/>), so PostgreSQL itself returns only
+/// that store's rows: the queries have no <c>WHERE store_id</c> of their own (ADR 016, decision 2).
+/// </summary>
+public sealed class StoreReader(NpgsqlDataSource reader, decimal coolerLimitC, string currency, TradingHours hours)
 {
     /// <summary>How far back the cooler chart reaches from the store's latest reading.</summary>
     public const int CoolerHours = 24;
@@ -208,14 +231,87 @@ public sealed class StoreReader(NpgsqlDataSource reader, decimal coolerLimitC = 
                    CASE WHEN jsonb_typeof(data->'Pending') = 'number' THEN (data->>'Pending')::bigint END,
                    CASE WHEN jsonb_typeof(data->'Dead') = 'number' THEN (data->>'Dead')::bigint END,
                    CASE WHEN jsonb_typeof(data->'OldestStoredAt') = 'string' THEN data->>'OldestStoredAt' END,
-                   CASE WHEN jsonb_typeof(data->'EverySeconds') = 'number' THEN (data->>'EverySeconds')::int END
+                   CASE WHEN jsonb_typeof(data->'EverySeconds') = 'number' THEN (data->>'EverySeconds')::int END,
+                   CASE WHEN jsonb_typeof(data->'TimeZone') = 'string' THEN left(data->>'TimeZone', 100) END
             FROM events WHERE type = 'AgentStatus' AND {Recent}
             ORDER BY received_at DESC, key DESC LIMIT 1
             """, r => r.IsDBNull(1) || r.IsDBNull(2) || r.IsDBNull(4) ? null
-                : new AgentHealth(r.GetFieldValue<DateTimeOffset>(0), r.GetInt64(1), r.GetInt64(2), r.IsDBNull(3) ? null : r.GetString(3), r.GetInt32(4))))
+                : new AgentHealth(r.GetFieldValue<DateTimeOffset>(0), r.GetInt64(1), r.GetInt64(2), r.IsDBNull(3) ? null : r.GetString(3), r.GetInt32(4),
+                    r.IsDBNull(5) ? null : r.GetString(5), r.IsDBNull(5) ? null : SameClock(r.GetString(5)))))
             .FirstOrDefault();
-        return new HealthView(now, feeds, counts.Quarantined, counts.Resolved, reasons, rejected, counts.Dead, agent);
+        return new HealthView(now, feeds, counts.Quarantined, counts.Resolved, reasons, rejected, counts.Dead, agent, hours.Zone.Id);
     }, ct);
+
+    /// <summary>Minutes per bar: the till exports' own cadence, so a missing export is one empty bar.</summary>
+    public const int SalesBucketMinutes = 30;
+
+    // A till line as the panel counts it: quantity times price, both numbers; a cancellation's lines apart.
+    private const string Sales = """
+        WITH lines AS (
+            SELECT occurred_at AS at, data->>'Invoice' AS invoice,
+                   CASE WHEN jsonb_typeof(data->'Quantity') = 'number' AND jsonb_typeof(data->'UnitPrice') = 'number'
+                        THEN (data->'Quantity')::numeric * (data->'UnitPrice')::numeric END AS amount
+            FROM events
+            WHERE type = 'PosLine' AND occurred_at IS NOT NULL AND jsonb_typeof(data->'Invoice') = 'string'
+        ),
+        sales AS (SELECT at, invoice, amount, starts_with(invoice, 'C') AS cancellation FROM lines WHERE amount IS NOT NULL)
+        """;
+
+    /// <summary>
+    /// The store's sales per half hour on its latest trading day (the day of its latest sale, by its own
+    /// clock), by event time, so sales that arrive late after an outage fill their own half hour
+    /// instead of piling onto the one they arrived in. The half hours are the store's. Only lines the
+    /// agent accepted are events; rows it set aside never count. A line whose quantity or price is not
+    /// a number is left out.
+    /// </summary>
+    public Task<SalesView> SalesAsync(string storeId, CancellationToken ct) => InStoreAsync(storeId, async (connection, tx) =>
+    {
+        await using (var last = new NpgsqlCommand($"{Sales} SELECT max(at) FROM sales", connection, tx))
+        {
+            if (await last.ExecuteScalarAsync(ct).ConfigureAwait(false) is not DateTime latestUtc)
+            {
+                return new SalesView(currency, SalesBucketMinutes, null, null, null, null, null, null, []);
+            }
+            var latest = new DateTimeOffset(DateTime.SpecifyKind(latestUtc, DateTimeKind.Utc));
+            var day = hours.DayOf(latest);
+            var (start, end) = (hours.At(day, TimeSpan.Zero), hours.At(day.AddDays(1), TimeSpan.Zero));
+            var (opens, closes) = (hours.At(day, hours.Opens), hours.At(day, hours.Closes));
+
+            await using var command = new NpgsqlCommand($"""
+                {Sales}
+                SELECT date_bin(make_interval(mins => $3), at, $1) AS bucket,
+                       coalesce(sum(amount) FILTER (WHERE NOT cancellation), 0),
+                       coalesce(-sum(amount) FILTER (WHERE cancellation), 0),
+                       count(DISTINCT invoice) FILTER (WHERE NOT cancellation)::int
+                FROM sales
+                WHERE at >= $1 AND at < $2
+                GROUP BY bucket
+                ORDER BY bucket
+                """, connection, tx);
+            command.Parameters.Add(new NpgsqlParameter { Value = start }); // the store's midnight: its half hours, whatever its offset
+            command.Parameters.Add(new NpgsqlParameter { Value = end });
+            command.Parameters.Add(new NpgsqlParameter { Value = SalesBucketMinutes });
+            await using var row = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            var buckets = new List<SalesBucket>();
+            while (await row.ReadAsync(ct).ConfigureAwait(false))
+            {
+                buckets.Add(new SalesBucket(row.GetFieldValue<DateTimeOffset>(0), row.GetDecimal(1), row.GetDecimal(2), row.GetInt32(3)));
+            }
+            // The chart spans the opening hours, and any half hour sold in outside them.
+            var from = buckets[0].At < opens ? buckets[0].At : opens;
+            var to = buckets[^1].At.AddMinutes(SalesBucketMinutes) > closes ? buckets[^1].At.AddMinutes(SalesBucketMinutes) : closes;
+            return new SalesView(currency, SalesBucketMinutes, day, opens, closes, from, to, latest, buckets);
+        }
+    }, ct);
+
+    /// <summary>
+    /// Whether a time zone the agent names keeps the same clock as the dashboard's. The name comes from
+    /// the store; one this machine does not know is not the same. .NET's lookup refuses a name that is
+    /// a path (a test sends <c>../../../etc/passwd</c>), and the query cuts the name to 100 characters.
+    /// </summary>
+    private bool SameClock(string zone) =>
+        TimeZoneInfo.TryFindSystemTimeZoneById(zone, out var theirs)
+        && (theirs.Id == hours.Zone.Id || theirs.HasSameRules(hours.Zone));
 
     private async Task<T> InStoreAsync<T>(string storeId, Func<NpgsqlConnection, NpgsqlTransaction, Task<T>> read, CancellationToken ct)
     {

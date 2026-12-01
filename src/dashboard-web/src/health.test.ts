@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { delay, describeAgent, describeFeed, files, problems, type FeedHealth, type Health } from "./health";
+import { delay, describeAgent, zoneMismatch, describeFeed, files, problems, type FeedHealth, type Health } from "./health";
 
 const feed = (over: Partial<FeedHealth> = {}): FeedHealth => ({
   connector: "POS", records: 9214, lastReceivedAt: "2026-11-30T19:12:03Z", lastDelaySeconds: 0.8,
@@ -7,7 +7,8 @@ const feed = (over: Partial<FeedHealth> = {}): FeedHealth => ({
 });
 const healthy: Health = {
   now: "2026-11-30T19:12:05Z", feeds: [feed()], quarantinedRows: 0, resolved: 0, reasons: [], rejected: [], deadLettered: 0,
-  agent: { lastHeardAt: "2026-11-30T19:11:40Z", pending: 0, dead: 0, oldestStoredAt: null, everySeconds: 60 },
+  agent: { lastHeardAt: "2026-11-30T19:11:40Z", pending: 0, dead: 0, oldestStoredAt: null, everySeconds: 60, timeZone: "Europe/London", sameTimeZone: true },
+  storeTimeZone: "Europe/London",
 };
 
 it("says each feed's day in one line: records, files, when last heard, store to cloud", () => {
@@ -65,4 +66,15 @@ it("says the agent has gone quiet once it is three of its intervals late, and wh
       "what it reads meanwhile waits at the store. It last said: nothing waiting to be sent.",
   );
   expect(describeAgent({ ...healthy, agent: null })).toEqual({ text: "No word from the store's agent in the last 24 hours.", overdue: true });
+});
+
+it("says when the agent reads the till in another time zone than the dashboard's, and not when it is the same or unsaid", () => {
+  const kolkata = { ...healthy, agent: { ...healthy.agent!, timeZone: "Asia/Kolkata", sameTimeZone: false } };
+  expect(zoneMismatch(kolkata)).toBe(
+    "The store's agent reads the till's times in Asia/Kolkata, but this dashboard is set to Europe/London, " +
+      "so the sales panel's day and half hours are wrong. Set the dashboard's StoreTimeZone to the agent's.",
+  );
+  expect(zoneMismatch(healthy)).toBeNull();
+  expect(zoneMismatch({ ...healthy, agent: { ...healthy.agent!, timeZone: null, sameTimeZone: null } })).toBeNull();
+  expect(zoneMismatch({ ...healthy, agent: null })).toBeNull();
 });

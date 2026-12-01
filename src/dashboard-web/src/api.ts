@@ -3,6 +3,7 @@
 import type { Alert } from "./alerts";
 import type { Coolers } from "./coolers";
 import type { Health } from "./health";
+import type { Sales } from "./sales";
 
 export type SignInResult = "ok" | "refused" | "too-many" | "failed";
 
@@ -17,6 +18,8 @@ export interface Api {
   coolers(store: string): Promise<Coolers | "signed-out">;
   /** What reached the cloud from the store's feeds over the last 24 hours; "signed-out" when the session has ended. */
   health(store: string): Promise<Health | "signed-out">;
+  /** The store's sales per half hour over the 24 hours up to its latest sale; "signed-out" when the session has ended. */
+  sales(store: string): Promise<Sales | "signed-out">;
 }
 
 const json = { "Content-Type": "application/json", Accept: "application/json" };
@@ -73,5 +76,16 @@ export const httpApi: Api = {
       throw new Error("health: not a health report");
     }
     return body as Health;
+  },
+
+  async sales(store) {
+    const r = await fetch(`/api/stores/${encodeURIComponent(store)}/sales`, { headers: json });
+    if (r.status === 401) return "signed-out";
+    if (!r.ok) throw new Error(`sales: ${r.status}`);
+    const body: unknown = await r.json();
+    if (typeof body !== "object" || body === null || !Array.isArray((body as { buckets?: unknown }).buckets)) {
+      throw new Error("sales: not a sales report");
+    }
+    return body as Sales;
   },
 };

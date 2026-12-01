@@ -26,7 +26,7 @@ public sealed class OutboxSenderTests : IDisposable
     }
 
     private OutboxSender Sender(int batchSize = 500, TimeSpan? statusEvery = null) =>
-        new(_outbox, _kafka.New, batchSize, "STORE-001", _time, _logger, statusEvery);
+        new(_outbox, _kafka.New, batchSize, "STORE-001", _time, _logger, statusEvery, "Europe/London");
 
     private List<JsonElement> Statuses() =>
         [.. _kafka.Acknowledged.Where(m => m.Message.GetProperty("Type").GetString() == AgentStatus.Type).Select(m => m.Message)];
@@ -215,6 +215,7 @@ public sealed class OutboxSenderTests : IDisposable
             first.GetProperty("Data").GetProperty("Dead").GetInt64(), first.GetProperty("Data").GetProperty("OldestStoredAt").GetString()));
         Assert.Equal((0, JsonValueKind.Null), (later.GetProperty("Data").GetProperty("Pending").GetInt64(), later.GetProperty("Data").GetProperty("OldestStoredAt").ValueKind));
         Assert.Equal(60, later.GetProperty("Data").GetProperty("EverySeconds").GetInt32());
+        Assert.All(Statuses(), m => Assert.Equal("Europe/London", m.GetProperty("Data").GetProperty("TimeZone").GetString())); // the cloud checks its own against it
         Assert.All(Statuses(), m =>
         {
             Assert.Equal(("STORE-001", AgentStatus.Connector), (m.GetProperty("StoreId").GetString(), m.GetProperty("Connector").GetString()));

@@ -7,8 +7,9 @@ tick (REPLAY_SPEED, REPLAY_TICK), so the warm cooler comes about a minute and a 
 (src/dashboard-web/e2e) signs in as STORE-001 and waits for the day's alerts. Checks: the page runs
 under its Content Security Policy with nothing refused; the rings come over the hub's WebSocket and
 nothing over HTTP polling; each alert appears while the page is open; another store's alerts are
-refused from the signed-in browser. Measures the time from the replayer writing the reading that
-raised the warm-cooler alert (Docker's timestamp on its log line) to the alert on screen (the
+refused from the signed-in browser; the cooler chart, the sales (the missing export a half hour with
+none) and the data health are drawn; Kafka stopped for real, the panel says the agent has gone quiet.
+Measures the time from the replayer writing the reading that raised the warm-cooler alert (Docker's timestamp on its log line) to the alert on screen (the
 browser's clock; both clocks are this machine's). Uses the five secrets from the environment, or
 makes them up for this run (never written down). Leaves the containers stopped.
 """
@@ -103,6 +104,9 @@ health_text = result.get("healthText") or ""
 check("demo: the data-health panel says what each feed delivered, and that nothing was set aside",
       "Till exports:" in health_text and "Cooler sensors:" in health_text and "Nothing set aside, refused or given up." in health_text,
       health_text[:400] or "no panel text")
+check("demo: the sales drawn in Chrome as the exports arrived, the export that never came a half hour with none",
+      "No sales arrived for 18:30–19:00 UTC" in (result.get("salesText") or "") and result.get("salesBars", 0) >= 20,
+      f"{result.get('salesText')!r}; {result.get('salesBars')} bars drawn; sales answer {result.get('salesBytes')} bytes")
 
 quiet = next((json.loads(l.split(" ", 1)[1]) for l in run.stdout.splitlines() if l.startswith("DEMO_QUIET ")), None)
 check("demo: Kafka stopped for real, the agent's word stopped reaching the cloud, and the page said so",

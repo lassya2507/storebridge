@@ -6,6 +6,8 @@ import { DataHealth } from "./DataHealth";
 import type { Health } from "./health";
 import type { Coolers as CoolersView } from "./coolers";
 import { latest } from "./latest";
+import { SalesChart } from "./SalesChart";
+import type { Sales } from "./sales";
 import type { Connect, LiveState } from "./live";
 
 const LIVE_TEXT: Record<LiveState, string> = {
@@ -19,7 +21,7 @@ const SEVERITIES = new Set(["critical", "warning", "info"]);
 export const HEALTH_EVERY_MS = 30_000;
 
 /**
- * One store's alerts and coolers, kept current: each read at once, then again on every ring for its
+ * One store's alerts, coolers, sales and data health, kept current: each read at once, then again on every ring for its
  * panel ("alerts", "events") and after every (re)connect (ADR 016, decision 4). The alert list is
  * always the server's newest alerts; the page only remembers which keys it has seen, to mark the
  * ones that arrived while it was open as new.
@@ -34,6 +36,8 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
   const [coolersFailed, setCoolersFailed] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
   const [healthFailed, setHealthFailed] = useState(false);
+  const [sales, setSales] = useState<Sales | null>(null);
+  const [salesFailed, setSalesFailed] = useState(false);
   const known = useRef<ReadonlySet<string> | null>(null);
   const freshNow = useRef<ReadonlySet<string>>(new Set());
   const signedOut = useRef(onSignedOut);
@@ -74,9 +78,18 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
       failed: () => setHealthFailed(true),
       signedOut: leave,
     });
+    const readSales = latest(() => api.sales(store), {
+      show: (got) => {
+        setSales(got);
+        setSalesFailed(false);
+      },
+      failed: () => setSalesFailed(true),
+      signedOut: leave,
+    });
     const readAll = () => {
       readAlerts();
       readCoolers();
+      readSales();
       readHealth();
     };
     const connection = connect({
@@ -84,6 +97,7 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
         if (panel === "alerts") readAlerts();
         if (panel === "events") {
           readCoolers();
+          readSales();
           readHealth();
         }
       },
@@ -172,6 +186,16 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
             </p>
           )}
           <CoolerCharts view={coolers} alerts={alerts ?? []} />
+        </section>
+        <section aria-labelledby="sales-heading">
+          <h2 id="sales-heading">Sales per half hour, latest trading day</h2>
+          <p className="legend">Green: each half hour's sales, by when they happened; grey: open, but no sales arrived; pale, dashed edge: closed. Hover a bar for its receipts.</p>
+          {salesFailed && (
+            <p role="alert" className="error">
+              Could not read the sales; showing what was last read.
+            </p>
+          )}
+          <SalesChart view={sales} />
         </section>
         <section aria-labelledby="health-heading">
           <h2 id="health-heading">Data health</h2>

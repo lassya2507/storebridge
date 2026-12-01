@@ -1,10 +1,11 @@
 # 016 — The store dashboard: a reader-only server, the store from a cookie, a database notice to push
 
 - **Date:** 2026-11-30
-- **Status:** proposed 2026-11-30, decisions agreed before any code; built in slices (item 6): a1 the
-  API and the store check (decisions 1, 2, 3, 5), a2 the live notice and the hub (4; built
-  2026-11-30 for alerts; the stored batch's notice comes with slice b, the first panel that reads
-  events), a3 the page (3, 6; built 2026-11-30), a4 Compose, the demo and a real browser (built 2026-11-30); b the cooler chart (8; built 2026-11-30); c1 the data-health panel (9; built 2026-11-30); c2 events waiting at the store (9, ADR 018; built 2026-11-30)
+- **Status:** accepted 2026-12-01: decisions 1–6 agreed before any code (2026-11-30), then built in
+  slices (item 6): a1 the API and the store check (1, 2, 3, 5); a2 the live notice and the hub (4);
+  a3 the page (3, 6); a4 Compose, the demo and a real browser (7); b the cooler chart (8); c1 data
+  health and c2 events waiting at the store (9, ADR 018); d sales per half hour (10). All built
+  2026-11-30 to 2026-12-01; measured in PROGRESS.md.
 
 ## Context
 
@@ -82,10 +83,29 @@ whether the data is flowing, and sales. Its constraints:
    from the store's agent since …" once it is three of its intervals late; the panel is read again
    every 30 s, since a quiet agent rings nothing.
 
+10. **Sales per half hour** (slice d): `GET /api/stores/{storeId}/sales` returns the store's latest
+    trading day (the day of its latest sale, by its own clock), per half hour of that clock (the till
+    exports' cadence): what receipts sold (quantity times unit price; a returned line counts against
+    its receipt), what cancellations reversed, and how many receipts. Sales go by when they happened,
+    so sales that arrive late after an outage fill their own half hour instead of looking like a rush
+    when they land. Only lines the agent accepted are events, so rows set aside never count, and the
+    cloud keeps each sale once, so a resent file adds nothing. Amounts are exact (PostgreSQL
+    `numeric`, C# `decimal`), in the deployment's `Currency` (GBP unless set). The store's
+    `StoreTimeZone`, `Opens` and `Closes` (Europe/London, 07:00 and 22:00 unless set: the simulator's
+    hours, an assumption) say when it trades: a stretch with no sales is named only while it was open,
+    the day's first export included ("No sales arrived for 18:30–19:00 UTC" is the missing export),
+    and the night it was closed never is. Sales outside the hours still count, and widen the chart.
+    The page draws bars, with a sentence above; re-read on an `events` ring.
+
 ## Alternatives considered
 
 - **The API in the consumer's process:** the process with the open port would hold the password
   that sees every store; one wrong data source in a handler would get past RLS.
+- **Sales totalled by when they arrived** (simpler: no event time needed): after an outage the
+  backlog lands at once and looks like a rush. **A half hour with no sales drawn as zero:** hides
+  a missing export behind a quiet half hour. **The last 24 hours, or a shorter window, with no
+  opening hours:** a window that spans a closed night names the night as missing sales, and a
+  shorter one still spans it in the morning; its total mixes two days' takings.
 - **The store taken from the URL and trusted:** that is BOLA. **A JSON Web Token in
   `localStorage`:** any script in the page can read it, and SignalR's browser client puts tokens
   in the WebSocket URL, where logs keep them. **One store per deployment:** no cross-store check to
@@ -225,6 +245,13 @@ real clock (`DateTimeOffset.UtcNow` in ASP.NET Core 10.0.15's `HttpConnectionMan
 - A notice that comes while the listener is reconnecting is lost; the ring after the reconnect makes
   every page re-read, so it costs a delay, never an alert. A link that dies without a word is found
   by the 30-second check, so the delay can reach about a minute.
+
+- The currency, time zone and opening hours are one per deployment: the cloud has no list of
+  stores yet, so a chain whose stores keep different hours needs one per store (with sign-in and
+  roles). Hours past midnight (07:00 to 02:00) are refused at start; a store open all night is
+  00:00 to 24:00: supporting later hours means a trading day with its own cutoff (say 05:00), as
+  till systems end their day. The time zone must match the agent's `StoreTimeZone`: the agent says
+  its own in each status (ADR 018), and the data-health panel says when they differ.
 
 **At 500 stores:** every dashboard replica listens, so PostgreSQL fans each notice out with no
 backplane; a notice costs one indexed read per open page of that store.

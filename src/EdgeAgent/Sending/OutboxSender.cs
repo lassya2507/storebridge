@@ -54,16 +54,19 @@ public sealed class OutboxSender : BackgroundService
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
     private readonly TimeSpan? _statusEvery;
+    private readonly string? _timeZone;
     private DateTimeOffset _nextStatus = DateTimeOffset.MinValue;
     private IEventPublisher _publisher;
 
     /// <param name="newPublisher">Makes a publisher: one now, and a new one after a fatal error.</param>
     /// <param name="storeId">Every message's key, so one store's events stay in order on one partition.</param>
     /// <param name="statusEvery">How often to send <see cref="AgentStatus"/>; null sends none.</param>
+    /// <param name="timeZone">The store's time zone, said in each status.</param>
     public OutboxSender(Outbox outbox, Func<IEventPublisher> newPublisher, int batchSize, string storeId, TimeProvider time, ILogger logger,
-        TimeSpan? statusEvery = null)
+        TimeSpan? statusEvery = null, string? timeZone = null)
     {
         _statusEvery = statusEvery;
+        _timeZone = timeZone;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
         _outbox = outbox ?? throw new ArgumentNullException(nameof(outbox));
@@ -250,7 +253,7 @@ public sealed class OutboxSender : BackgroundService
         byte[] message;
         try
         {
-            message = AgentStatus.Message(_storeId, _outbox.Waiting(), _time.GetUtcNow(), (int)every.TotalSeconds);
+            message = AgentStatus.Message(_storeId, _outbox.Waiting(), _time.GetUtcNow(), (int)every.TotalSeconds, _timeZone);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {

@@ -209,6 +209,7 @@ TARGETS = {
         "G4 a status waits for Kafka for ever": (
             "var waited = Task.Delay(StatusWait, _time, stoppingToken);", "var waited = Task.Delay(Timeout.InfiniteTimeSpan, _time, stoppingToken);"),
         "G5 one status, never another": ("_nextStatus = _time.GetUtcNow() + every;", "_nextStatus = DateTimeOffset.MaxValue;"),
+        "G7 the status without the store's time zone": ("(int)every.TotalSeconds, _timeZone);", "(int)every.TotalSeconds, null);"),
         "S1 marked sent without Kafka's acknowledgement": (
             "if (outcome.IsCompleted && outcome.Result is null)", "if (!outcome.IsCompleted || outcome.Result is null)"),
         "S2 a send Kafka did not acknowledge dead-lettered": (
@@ -446,10 +447,14 @@ TARGETS = {
         "D2 a ring not re-read": ('if (panel === "alerts") readAlerts();', 'if (panel === "never") readAlerts();'),
         "D3 any panel's ring re-reads the alerts": ('if (panel === "alerts") readAlerts();', "readAlerts();"),
         "D4 no re-read after a reconnect": ("      connected: readAll,", "      connected: () => {},"),
-        "D11 an events ring does not re-read the coolers": ("          readCoolers();\n          readHealth();\n        }", "          readHealth();\n        }"),
+        "D11 an events ring does not re-read the coolers": ("          readCoolers();\n          readSales();\n", "          readSales();\n"),
         "D14 no reading on a timer, so a quiet agent never shows": (
             "const timer = setInterval(readHealth, HEALTH_EVERY_MS);", "const timer = setInterval(() => {}, HEALTH_EVERY_MS);"),
-        "D13 an events ring does not re-read the data health": ("          readCoolers();\n          readHealth();\n        }", "          readCoolers();\n        }"),
+        "D13 an events ring does not re-read the data health": ("          readSales();\n          readHealth();\n        }", "          readSales();\n        }"),
+        # Sales (item 6d).
+        "D16 an events ring does not re-read the sales": ("          readCoolers();\n          readSales();\n          readHealth();", "          readCoolers();\n          readHealth();"),
+        "D17 no sales read after a reconnect": ("      readSales();\n      readHealth();\n    };", "      readHealth();\n    };"),
+        "D18 a failed sales read not said": ("failed: () => setSalesFailed(true),", "failed: () => {},"),
         "D5 the live connection left open": ("      clearInterval(timer);\n      void connection.stop();\n", "      clearInterval(timer);\n"),
         "D15 the health timer left running after the page closes": [
             ("    const timer = setInterval(readHealth, HEALTH_EVERY_MS);", "    setInterval(readHealth, HEALTH_EVERY_MS);"),
@@ -478,6 +483,25 @@ TARGETS = {
         "HL3 dead letters not listed": ("if (h.deadLettered > 0) lines.push(", "if (h.deadLettered > 1e9) lines.push("),
         "HL4 minutes shown as seconds": ("if (seconds < 120) return", "if (seconds < 7_200) return"),
         "HL5 a quiet agent never called overdue": ("if (quiet > OVERDUE_INTERVALS * a.everySeconds)", "if (quiet > 1e12)"),
+        "HL6 a time zone that differs never said": ("if (a?.sameTimeZone !== false) return null;", "if (a?.sameTimeZone !== false || a) return null;"),
+    }),
+    "page-sales": ("src/dashboard-web/src/sales.ts", "npm:test", {
+        "SL1 every half hour called a gap": ("    if (sold.has(t)) continue;\n", ""),
+        "SL9 the hours the store was closed named": ("const end = Math.min(closes, Math.max(...sold));", "const end = Math.max(...sold);"),
+        "SL10 the day's first export never named": ("for (let t = opens; t < end; t += step)", "for (let t = Math.min(...sold); t < end; t += step)"),
+        "SL11 empty half hours in a row not joined": [
+            ("    const last = out.at(-1);\n", ""),
+            ("    if (last?.to === t) last.to = t + step;\n    else out.push(", "    out.push(")],
+        "SL12 the closed hours not drawn": ("      { start: closes, end: to },\n", ""),
+        "SL13 the day not named": ("`${dayName(s.day)}: ${money(", "`${money("),
+        "SL2 the busiest by receipts, not by sales": ("(x.sales > b.sales ? x : b)", "(x.receipts > b.receipts ? x : b)"),
+        "SL3 every empty stretch named": ("empty.slice(0, GAPS_NAMED)", "empty"),
+        "SL4 a half hour it cannot read counted": (
+            "    .filter((b) => Number.isFinite(Date.parse(b.at)) && finite(b.sales) && finite(b.cancelled) && finite(b.receipts))\n", ""),
+        "SL5 a returned half hour drawn above zero": ("bottom = y(Math.min(0, b.sales))", "bottom = y(0)"),
+        "SL6 an empty stretch drawn where it ends": ("({ x: round(x(g.from)), width:", "({ x: round(x(g.to)), width:"),
+        "SL7 cancellations left out of the sentence": ('cancelled === 0 ? "nothing cancelled"', 'true ? "nothing cancelled"'),
+        "SL8 a bar's title without its cancellations": ("(b.cancelled > 0 ? `; ${money(b.cancelled, s.currency)} cancelled` : \"\")", '""'),
     }),
     "page-signin": ("src/dashboard-web/src/SignIn.tsx", "npm:test", {
         "S1 the typed store trusted over the server's": ("if (session) onSignedIn(session);", "if (session) onSignedIn(store.trim());"),
@@ -492,6 +516,10 @@ TARGETS = {
         "I7 the store put in the health address unescaped": ("${encodeURIComponent(store)}/health", "${store}/health"),
         "I8 a refused health read taken as an error": (
             '    if (r.status === 401) return "signed-out";\n    if (!r.ok) throw new Error(`health:', '    if (!r.ok) throw new Error(`health:'),
+        "I9 the store put in the sales address unescaped": ("${encodeURIComponent(store)}/sales", "${store}/sales"),
+        "I10 a refused sales read taken as an error": (
+            '    if (r.status === 401) return "signed-out";\n    if (!r.ok) throw new Error(`sales:', '    if (!r.ok) throw new Error(`sales:'),
+        "I11 any answer taken as sales": ("!Array.isArray((body as { buckets?: unknown }).buckets)", "false"),
         "I4 a refused read taken as an error, not a sign-out": (
             '    if (r.status === 401) return "signed-out";\n    if (!r.ok) throw new Error(`alerts:', '    if (!r.ok) throw new Error(`alerts:'),
         "I6 a refused coolers read taken as an error": (
@@ -625,6 +653,26 @@ TARGETS = {
         "W30 a page folder with no page accepted": (
             'if (page.Length > 0 && !File.Exists(Path.Combine(page, "index.html")))', "if (page.Length > 0 && page.Length < 0)"),
         "W31 the address sent to other sites": ('            http.Response.Headers["Referrer-Policy"] = "no-referrer"; // no store\'s address leaks to another site\n', ""),
+        # Sales (item 6d).
+        "W32 the sales not served": (
+            '        store.MapGet("/sales", async (ClaimsPrincipal user, StoreReader reader, CancellationToken ct) =>\n'
+            '            Results.Ok(await reader.SalesAsync(StoreOf(user)!, ct).ConfigureAwait(false)));\n', ""),
+        "W33 the currency setting ignored": ("limit, o.Currency, TradingHours.Parse(", 'limit, "GBP", TradingHours.Parse('),
+        "W34 hours that cannot be read accepted at start": (
+            "            .Validate(o => TradingHours.Parse(o.StoreTimeZone, o.Opens, o.Closes, out _) is not null,\n", "            .Validate(o => true,\n"),
+    }),
+    "cloud-dashboard-options": ("src/CloudService/Dashboard/DashboardOptions.cs", "DashboardTests", {
+        "O1 any currency accepted": ('    [RegularExpression("^[A-Z]{3}$")]\n', ""),
+    }),
+    "cloud-trading-hours": ("src/CloudService/Dashboard/TradingHours.cs", "DashboardTests", {
+        "T1 the day by UTC's date, not the store's": ("DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(at, Zone).DateTime)", "DateOnly.FromDateTime(at.UtcDateTime)"),
+        "T2 a time off the half hour accepted": ("&& m is 0 or 30 &&", "&& m < 60 &&"),
+        "T3 closing before opening accepted": ("if (close <= open)", "if (close < TimeSpan.Zero)"),
+        "T4 a time past 24:00 accepted": ("(h < 24 || (h == 24 && m == 0))", "h <= 24"),
+        "T5 an unknown time zone taken as UTC": (
+            "|| !TimeZoneInfo.TryFindSystemTimeZoneById(zone, out var tz))",
+            "|| !(TimeZoneInfo.TryFindSystemTimeZoneById(zone, out var tz) || (tz = TimeZoneInfo.Utc) is not null))"),
+        "T6 a time the clock skipped not moved on": ("while (Zone.IsInvalidTime(local))", "while (false && Zone.IsInvalidTime(local))"),
     }),
     "cloud-changes": ("src/CloudService/Storage/Changes.cs", "ChangesTests AlertRulesTests", {
         "C1 any panel read": ("|| !Panels.Contains(p) ||", "||"),
@@ -677,6 +725,22 @@ TARGETS = {
             "left(coalesce(data->>'Reason', '?'), 200)", "left(coalesce(data->>'Reason', '?') || ' ' || coalesce(data->>'Content', ''), 200)"),
         "R14 the agent's oldest word shown, not its latest": ("ORDER BY received_at DESC, key DESC LIMIT 1", "ORDER BY received_at, key LIMIT 1"),
         "R15 the agent's statuses counted as a feed": ("FROM events WHERE {Recent} AND type <> 'AgentStatus'", "FROM events WHERE {Recent}"),
+        # Sales (item 6d).
+        "R16 sales by when they arrived, not when they happened": (
+            "SELECT occurred_at AS at, data->>'Invoice' AS invoice,", "SELECT received_at AS at, data->>'Invoice' AS invoice,"),
+        "R17 cancellations added to the sales": ("coalesce(sum(amount) FILTER (WHERE NOT cancellation), 0),", "coalesce(sum(amount), 0),"),
+        "R18 receipts counted by line": ("count(DISTINCT invoice) FILTER", "count(invoice) FILTER"),
+        "R19 every day, not the latest trading day": ("WHERE at >= $1 AND at < $2", "WHERE $1 < $2"),
+        "R20 a price that is not a number reaches the cast": (
+            "CASE WHEN jsonb_typeof(data->'Quantity') = 'number' AND jsonb_typeof(data->'UnitPrice') = 'number'", "CASE WHEN true"),
+        "R21 bars that are not the exports' half hours": ("public const int SalesBucketMinutes = 30;", "public const int SalesBucketMinutes = 5;"),
+        "R22 the currency not given": ("return new SalesView(currency, SalesBucketMinutes, day,", 'return new SalesView("GBP", SalesBucketMinutes, day,'),
+        "R23 half hours on UTC's clock, not the store's": (
+            "SELECT date_bin(make_interval(mins => $3), at, $1) AS bucket,", "SELECT date_bin(make_interval(mins => $3), at, timestamptz '2000-01-01') AS bucket,"),
+        "R24 the chart not widened to a sale before opening": ("var from = buckets[0].At < opens ? buckets[0].At : opens;", "var from = opens;"),
+        # The agent's time zone against the dashboard's (ADR 018).
+        "R25 another time zone called the same": ("&& (theirs.Id == hours.Zone.Id || theirs.HasSameRules(hours.Zone));", "&& theirs is not null;"),
+        "R27 the agent's time zone not passed on": ("r.IsDBNull(5) ? null : r.GetString(5), r.IsDBNull(5) ? null : SameClock", "null, r.IsDBNull(5) ? null : SameClock"),
         "R8 a value that is not a number reaches the cast": (
             "CASE WHEN jsonb_typeof(data->'Value') = 'number' THEN (data->'Value')::numeric END AS value", "(data->'Value')::numeric AS value"),
     }),

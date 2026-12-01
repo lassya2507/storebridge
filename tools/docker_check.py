@@ -2,7 +2,7 @@
 
 Usage (from the repo root):  python3 -I tools/docker_check.py "$PWD"
 Needs Docker running and the simulator output (.venv/bin/python -m sim.run --seed 1 --date 2026-11-23).
-Deletes the volumes first, so each run starts clean. Takes about four minutes.
+Deletes the volumes first, so each run starts clean. Takes about four and a half minutes.
 Uses the five secrets in .env.example from the environment, or makes them up for this run (never written down).
 The dashboard is reached as a browser would, on 127.0.0.1:8080; tools/demo_check.py drives a real one.
 The agent's image has no SQLite tools, so its outbox is read by a throwaway container: the pinned
@@ -10,6 +10,7 @@ Python image the scheduling API runs on, the agent's volume, the agent's user, n
 is read the same way, by Kafka's own console consumer in a throwaway container, so no Java tool runs
 inside the broker's memory limit. PostgreSQL is read with its own psql, as its admin.
 """
+import csv
 import json
 import os
 import re
@@ -19,8 +20,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 root = Path(sys.argv[1])
 day = root / "data/out/feeds/2026-11-23/STORE-001"
@@ -248,6 +252,64 @@ check("dashboard: the page on 127.0.0.1:8080 under its Content Security Policy; 
       f"({', '.join(sorted(a['rule'] + ' ' + a['assetId'] for a in alerts))}); other store {other}, foreign Origin {foreign}, "
       f"100 KB body {too_big}; coolers {coolers_status}: {buckets} five-minute buckets in {len(coolers_body):,} bytes; health {health_status}: {feeds}, "
       f"{health.get('quarantinedRows')} set aside, in {len(health_body):,} bytes")
+
+
+def till_sales(folder, zone="Europe/London"):
+    """Each half hour's sales, cancellations and receipts, worked out here from the till files, not by
+    the agent's parser: a row is a sale unless a field count, a quantity (zero or not whole), a price
+    (negative or not a number) or a time is wrong, as the parser's rules say; the same sale (invoice,
+    item, quantity, price, time) read from two files counts once, two in one file twice."""
+    sales, keys = {}, set()
+    for f in sorted(folder.glob("*.csv")):
+        with f.open(newline="", encoding="utf-8") as h:
+            rows = csv.reader(h)
+            header = next(rows, [])
+            col = {name: i for i, name in enumerate(header)}
+            seen = Counter()
+            for row in rows:
+                if len(row) != len(header):
+                    continue
+                invoice, sku, qty, price, when = (row[col[c]] for c in ("Invoice", "StockCode", "Quantity", "Price", "InvoiceDate"))
+                if not (invoice.strip() and sku.strip() and re.fullmatch(r"[+-]?\d+", qty) and re.fullmatch(r"[+-]?(\d+\.?\d*|\.\d+)", price)):
+                    continue
+                qty, price = int(qty), Decimal(price)
+                try:
+                    at = datetime.strptime(when, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ZoneInfo(zone)).astimezone(timezone.utc)
+                except ValueError:
+                    continue
+                if qty == 0 or price < 0:
+                    continue
+                identity = (invoice, sku, qty, price.normalize(), at)
+                seen[identity] += 1
+                if (identity, seen[identity]) in keys:
+                    continue
+                keys.add((identity, seen[identity]))
+                half = at.replace(minute=at.minute // 30 * 30, second=0)
+                b = sales.setdefault(half, [Decimal(0), Decimal(0), set()])
+                if invoice.startswith("C"):
+                    b[1] -= qty * price
+                else:
+                    b[0] += qty * price
+                    b[2].add(invoice)
+    return {half: (s, c, len(r)) for half, (s, c, r) in sales.items()}
+
+
+# Sales per half hour (item 6d): the dashboard's answer against the till files, to the penny. The day's
+# files are one trading day, so every sale in them is on the panel.
+truth = till_sales(day / "pos")
+sales_status, _, sales_body = http("GET", "/api/stores/STORE-001/sales", cookie=cookie)
+sales = json.loads(sales_body, parse_float=Decimal) if sales_status == 200 else {}
+answered = {datetime.fromisoformat(b["at"]): (Decimal(b["sales"]), Decimal(b["cancelled"]), b["receipts"]) for b in sales.get("buckets", [])}
+halves = sorted(truth)
+gaps = [f"{(a + timedelta(minutes=30)):%H:%M}–{b:%H:%M}" for a, b in zip(halves, halves[1:]) if b - a > timedelta(minutes=30)]
+check("dashboard: sales per half hour match the till files to the penny, worked out here with the agent's rules",
+      sales_status == 200 and sales.get("currency") == "GBP" and sales.get("bucketMinutes") == 30 and answered == truth
+      and sales.get("day") == "2026-11-23" and (sales.get("opens"), sales.get("closes")) == ("2026-11-23T07:00:00+00:00", "2026-11-23T22:00:00+00:00"),
+      f"{sales.get('day')}, open {sales.get('opens', '')[11:16]}–{sales.get('closes', '')[11:16]} UTC: {len(answered)} half hours in {len(sales_body):,} bytes; {sum(v[0] for v in truth.values()):,} sold on "
+      f"{sum(v[2] for v in truth.values()):,} receipts, {sum(v[1] for v in truth.values()):,} cancelled; "
+      f"no sales in {', '.join(gaps) or 'no half hour'} UTC (the export that never came)"
+      if answered == truth else f"sales {sales_status}: {len(answered)} half hours answered, {len(truth)} in the files; "
+      f"differ at {sorted(h.strftime('%H:%M') for h in set(answered) ^ set(truth) | {h for h in truth if answered.get(h) != truth[h]})[:5]}")
 # Once the edge marks an event sent, Kafka holds the only copy until the cloud stores it (ADR 013).
 described = sh("docker", "run", "--rm", "--network", "storebridge_default", "--entrypoint", "/opt/kafka/bin/kafka-configs.sh",
                kafka_image, "--bootstrap-server", "kafka:19092", "--entity-type", "topics", "--entity-name", "store-events",
@@ -316,10 +378,12 @@ check("dashboard: a session from before the restart still opens (its cookie keys
 agent_status, _, agent_body = http("GET", "/api/stores/STORE-001/health", cookie=cookie)
 agent = (json.loads(agent_body).get("agent") if agent_status == 200 else None) or {}
 heard = (datetime.fromisoformat(json.loads(agent_body)["now"]) - datetime.fromisoformat(agent["lastHeardAt"])).total_seconds() if agent else None
-check("dashboard: the agent's status reaches it every 60 s, never as an event; it says nothing waits at the store",
+check("dashboard: the agent's status reaches it every 60 s, never as an event; it says nothing waits, and keeps the dashboard's time zone",
       agent.get("pending") == 0 and agent.get("dead") == 0 and agent.get("everySeconds") == 60 and heard is not None and heard < 120
-      and sql("SELECT count(*) FROM events WHERE type = 'AgentStatus' AND occurred_at IS NOT NULL") == "0",
-      f"{agent.get('pending')} waiting, {agent.get('dead')} given up, last heard {heard:.0f} s before the dashboard's now"
+      and sql("SELECT count(*) FROM events WHERE type = 'AgentStatus' AND occurred_at IS NOT NULL") == "0"
+      and agent.get("timeZone") == "Europe/London" and agent.get("sameTimeZone") is True,
+      f"{agent.get('pending')} waiting, {agent.get('dead')} given up, last heard {heard:.0f} s before the dashboard's now; "
+      f"the agent's time zone {agent.get('timeZone')}, the same as the dashboard's: {agent.get('sameTimeZone')}"
       if heard is not None else f"health {agent_status}: no word from the agent")
 again, held_again = len(topic()), cloud()
 check("restart reads, sends and stores nothing again", state() == first and again == len(messages)

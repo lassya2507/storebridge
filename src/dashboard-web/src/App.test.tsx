@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { Alert } from "./alerts";
 import type { Coolers } from "./coolers";
 import type { Health } from "./health";
+import type { Sales } from "./sales";
 import type { Api, SignInResult } from "./api";
 import { App } from "./App";
 import type { Connect, LiveHandlers, LiveState } from "./live";
@@ -30,7 +31,8 @@ function fakeApi(over: Partial<Api> = {}, reads: (Alert[] | "signed-out" | Promi
     signIn: vi.fn<Api["signIn"]>(async () => "ok" as SignInResult),
     signOut: vi.fn<Api["signOut"]>(async () => {}),
     coolers: vi.fn<Api["coolers"]>(async () => ({ limitC: 5, from: null, to: null, coolers: [] }) as Coolers),
-    health: vi.fn<Api["health"]>(async () => ({ now: "2026-11-30T19:00:00Z", feeds: [], quarantinedRows: 0, resolved: 0, reasons: [], rejected: [], deadLettered: 0, agent: null }) as Health),
+    health: vi.fn<Api["health"]>(async () => ({ now: "2026-11-30T19:00:00Z", feeds: [], quarantinedRows: 0, resolved: 0, reasons: [], rejected: [], deadLettered: 0, agent: null, storeTimeZone: "Europe/London" }) as Health),
+    sales: vi.fn<Api["sales"]>(async () => ({ currency: "GBP", bucketMinutes: 30, day: null, opens: null, closes: null, from: null, to: null, latestSaleAt: null, buckets: [] }) as Sales),
     alerts: vi.fn<Api["alerts"]>(async () => {
       const next = reads.length > 1 ? reads.shift()! : reads[0]!;
       return next;
@@ -244,7 +246,7 @@ it("shows a cooler's name as text, and says so when the coolers could not be rea
 
 it("shows the data health in words, re-read on an events ring, with a hostile reason shown as text", async () => {
   const report: Health = {
-    now: "2026-11-30T19:12:05Z", quarantinedRows: 1, resolved: 0, rejected: [], deadLettered: 0, agent: null,
+    now: "2026-11-30T19:12:05Z", quarantinedRows: 1, resolved: 0, rejected: [], deadLettered: 0, agent: null, storeTimeZone: "Europe/London",
     feeds: [{ connector: "POS", records: 3, files: [{ outcome: "Processed", files: 1, reads: 1 }], lastReceivedAt: "2026-11-30T19:12:03Z", lastDelaySeconds: 2 }],
     reasons: [{ reason: "<img src=x onerror=alert(1)>", rows: 1, lastSource: "pos_bad.csv", lastRow: 4 }],
   };
@@ -261,12 +263,22 @@ it("shows the data health in words, re-read on an events ring, with a hostile re
   expect(health).toHaveBeenCalledTimes(2);
 });
 
+it("warns on the data-health panel when the agent reads the till in another time zone than the dashboard's", async () => {
+  const report: Health = {
+    now: "2026-11-30T19:12:05Z", feeds: [], quarantinedRows: 0, resolved: 0, reasons: [], rejected: [], deadLettered: 0, storeTimeZone: "Europe/London",
+    agent: { lastHeardAt: "2026-11-30T19:12:00Z", pending: 0, dead: 0, oldestStoredAt: null, everySeconds: 60, timeZone: "Asia/Kolkata", sameTimeZone: false },
+  };
+  render(<App api={fakeApi({ health: vi.fn<Api["health"]>(async () => report) })} connect={fakeHub().connect} />);
+  expect(await screen.findByText(/^The store's agent reads the till's times in Asia\/Kolkata, but this dashboard is set to Europe\/London/)).toBeTruthy();
+});
+
 it("reads the health again every 30 s with no ring, so an agent gone quiet shows, and stops once signed out", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   try {
     const quiet: Health = {
       now: "2026-11-30T19:20:00Z", feeds: [], quarantinedRows: 0, resolved: 0, reasons: [], rejected: [], deadLettered: 0,
-      agent: { lastHeardAt: "2026-11-30T19:12:00Z", pending: 4, dead: 0, oldestStoredAt: null, everySeconds: 60 },
+      agent: { lastHeardAt: "2026-11-30T19:12:00Z", pending: 4, dead: 0, oldestStoredAt: null, everySeconds: 60, timeZone: "Europe/London", sameTimeZone: true },
+      storeTimeZone: "Europe/London",
     };
     const health = vi.fn<Api["health"]>().mockResolvedValueOnce({ ...quiet, now: "2026-11-30T19:12:30Z" }).mockResolvedValue(quiet);
     render(<App api={fakeApi({ health })} connect={fakeHub().connect} />);
@@ -284,4 +296,41 @@ it("reads the health again every 30 s with no ring, so an agent gone quiet shows
   } finally {
     vi.useRealTimers();
   }
+});
+
+const till: Sales = {
+  currency: "GBP", bucketMinutes: 30, day: "2026-11-23", opens: "2026-11-23T18:00:00Z", closes: "2026-11-23T22:00:00Z",
+  from: "2026-11-23T18:00:00Z", to: "2026-11-23T22:00:00Z", latestSaleAt: "2026-11-23T19:58:00Z",
+  buckets: [
+    { at: "2026-11-23T18:00:00Z", sales: 2052.71, cancelled: 0, receipts: 59 },
+    { at: "2026-11-23T19:00:00Z", sales: 888.2, cancelled: 12.5, receipts: 42 },
+  ],
+};
+
+it("draws the sales with their sentence, and re-reads them on an events ring, not an alerts one", async () => {
+  const sales = vi.fn<Api["sales"]>(async () => till);
+  const hub = fakeHub();
+  render(<App api={fakeApi({ sales })} connect={hub.connect} />);
+
+  const sentence = "23 Nov: £2,940.91 from 101 receipts, up to 19:58 UTC; busiest 18:00–18:30 UTC (£2,052.71); £12.50 cancelled. No sales arrived for 18:30–19:00 UTC.";
+  expect(await screen.findByText(sentence)).toBeTruthy();
+  expect(screen.getByRole("img", { name: sentence })).toBeTruthy(); // the chart says the same, for a screen reader
+  expect(sales).toHaveBeenCalledTimes(1);
+
+  hub.ring("alerts");
+  hub.ring("events");
+  await vi.waitFor(() => expect(sales).toHaveBeenCalledTimes(2));
+  hub.connected(); // after a reconnect, every panel
+  await vi.waitFor(() => expect(sales).toHaveBeenCalledTimes(3));
+});
+
+it("says so when the sales could not be read, and keeps what it last read", async () => {
+  const sales = vi.fn<Api["sales"]>().mockResolvedValueOnce(till).mockRejectedValue(new Error("503"));
+  const hub = fakeHub();
+  render(<App api={fakeApi({ sales })} connect={hub.connect} />);
+  expect(await screen.findByText(/^23 Nov: £2,940\.91 from 101 receipts/)).toBeTruthy();
+
+  hub.ring("events");
+  expect((await screen.findByRole("alert")).textContent).toBe("Could not read the sales; showing what was last read.");
+  expect(screen.getByText(/^23 Nov: £2,940\.91 from 101 receipts/)).toBeTruthy();
 });

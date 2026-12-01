@@ -105,7 +105,11 @@ public static class DashboardApp
         services.AddSingleton(_ => NpgsqlDataSource.Create(reader));
         // The chart's limit is the cooler rule's (CloudService:Rules:CoolerLimitC; 5 °C unless set).
         var limit = builder.Configuration.GetSection(CloudService.Alerts.RuleOptions.SectionName).Get<CloudService.Alerts.RuleOptions>()?.CoolerLimitC ?? 5.0m;
-        services.AddSingleton(sp => new StoreReader(sp.GetRequiredService<NpgsqlDataSource>(), limit));
+        services.AddSingleton(sp =>
+        {
+            var o = sp.GetRequiredService<IOptions<DashboardOptions>>().Value;
+            return new StoreReader(sp.GetRequiredService<NpgsqlDataSource>(), limit, o.Currency, TradingHours.Parse(o.StoreTimeZone, o.Opens, o.Closes, out _)!);
+        });
 
         services.AddOptions<DashboardOptions>()
             .Bind(builder.Configuration.GetSection(DashboardOptions.SectionName))
@@ -114,6 +118,8 @@ public static class DashboardApp
                 $"{DashboardOptions.SectionName}: no StoreKeys; set CloudService__Dashboard__StoreKeys__<store ID> for each store")
             .Validate(o => o.StoreKeys.All(k => EnvelopeReader.IsId(k.Key) && k.Value.Length >= Schema.MinPasswordLength),
                 $"{DashboardOptions.SectionName}: each store key needs a valid store ID and at least {Schema.MinPasswordLength} characters")
+            .Validate(o => TradingHours.Parse(o.StoreTimeZone, o.Opens, o.Closes, out _) is not null,
+                $"{DashboardOptions.SectionName}: StoreTimeZone, Opens or Closes is wrong: an IANA time zone such as Europe/London, and HH:mm on the half hour, Closes after Opens")
             .ValidateOnStart();
 
         // The keys that encrypt the cookie, in the folder named in the settings and nowhere else. Held
@@ -208,6 +214,8 @@ public static class DashboardApp
             Results.Ok(await reader.CoolersAsync(StoreOf(user)!, ct).ConfigureAwait(false)));
         store.MapGet("/health", async (ClaimsPrincipal user, StoreReader reader, CancellationToken ct) =>
             Results.Ok(await reader.HealthAsync(StoreOf(user)!, ct).ConfigureAwait(false)));
+        store.MapGet("/sales", async (ClaimsPrincipal user, StoreReader reader, CancellationToken ct) =>
+            Results.Ok(await reader.SalesAsync(StoreOf(user)!, ct).ConfigureAwait(false)));
 
         // The live hub: a session, the API's limit, WebSockets only (the browser always sends Origin
         // on them; one transport, one path to test), and closed when the session ends.

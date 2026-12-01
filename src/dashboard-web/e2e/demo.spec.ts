@@ -72,13 +72,22 @@ test("a store manager watches the day's alerts arrive", async ({ page }) => {
   await expect(tillLine).toContainText(/\d+ files read/, { timeout: 60_000 });
   const healthText = await page.locator(".health").textContent();
 
+  // Sales per half hour (item 6d), growing as the exports arrive: once the 19:30 export is in, the
+  // 19:00 export that never came shows as a half hour with no sales.
+  const salesSentence = page.locator(".sales > p");
+  await expect(salesSentence).toContainText("No sales arrived for 18:30–19:00 UTC", { timeout: 60_000 });
+  const salesText = await salesSentence.textContent();
+  const salesBars = await page.locator(".sales svg rect.sale").count();
+
   const other = await page.request.get("/api/stores/STORE-002/alerts"); // with this session's cookie
   const own = await page.request.get("/api/stores/STORE-001/alerts");
   const csp = await page.evaluate(() => window.cspViolations);
   const coolers = await page.request.get("/api/stores/STORE-001/coolers");
+  const sales = await page.request.get("/api/stores/STORE-001/sales");
   const result = {
     opened, seen, csp, refused, sockets, polled, other: other.status(), alertsBytes: (await own.body()).length,
     coolerText, linePoints, coolersBytes: (await coolers.body()).length, healthText,
+    salesText, salesBars, salesBytes: (await sales.body()).length,
   };
   console.log(`DEMO_RESULT ${JSON.stringify(result)}`);
 
