@@ -1009,3 +1009,19 @@ one taught three more things:
 - **"Idle" is not "ready".** A database connection is idle for a moment after it opens, before it has
   run anything. A test that waited for idle passed here and failed on CI's slower machine; it now
   waits for the statement it needs (`pg_stat_activity.query = 'LISTEN …'`).
+
+### Events waiting at the store: a heartbeat outside the queue (item 6c2, ADR 018)
+
+- **A heartbeat says "I am alive, and here is my state".** The agent sends one every minute: how many
+  events wait, how many it gave up on, when the oldest waiting one was stored.
+- **Not through the outbox.** The outbox is a queue: during an outage a heartbeat would wait behind
+  the backlog and arrive stale, after the backlog it describes had gone. Sent directly, a heartbeat
+  either arrives now or not at all, and "not at all" is the honest signal of an outage.
+- **Silence needs a clock on the reader's side.** A quiet agent sends nothing that could ring the
+  page, so the page reads the health on a 30-second timer, and calls the agent overdue after three of
+  its own intervals.
+- **Telemetry must not look like data.** The status has no event time: the rules read the store's
+  clock from event times, and a status stamped a week later hid the day's real missing export.
+- **Keep checks exact rather than tolerant.** The real run's pause checks count exactly what Kafka
+  wrote; a status in that socket would make the count off by one for an unrelated reason. Statuses
+  are off there (`StatusEverySeconds: 0`) and on in the replayed day, whose alerts must still match.

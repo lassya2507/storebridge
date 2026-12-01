@@ -4,7 +4,7 @@
 - **Status:** proposed 2026-11-30, decisions agreed before any code; built in slices (item 6): a1 the
   API and the store check (decisions 1, 2, 3, 5), a2 the live notice and the hub (4; built
   2026-11-30 for alerts; the stored batch's notice comes with slice b, the first panel that reads
-  events), a3 the page (3, 6; built 2026-11-30), a4 Compose, the demo and a real browser (built 2026-11-30); b the cooler chart (8; built 2026-11-30); c1 the data-health panel (9; built 2026-11-30)
+  events), a3 the page (3, 6; built 2026-11-30), a4 Compose, the demo and a real browser (built 2026-11-30); b the cooler chart (8; built 2026-11-30); c1 the data-health panel (9; built 2026-11-30); c2 events waiting at the store (9, ADR 018; built 2026-11-30)
 
 ## Context
 
@@ -78,7 +78,9 @@ whether the data is flowing, and sales. Its constraints:
    cloud; the rows set aside by reason (the ten most common, each cut to 200 characters, with the
    latest file and row, never the row's content); the messages the cloud refused; the agent's dead
    letters. Times are shown as times, never as "ago", so a page left open never looks fresher than
-   it is. Events waiting at the store are not in the cloud yet (slice c2).
+   it is. Events waiting at the store (slice c2): the agent's latest status (ADR 018), and "Not heard
+   from the store's agent since …" once it is three of its intervals late; the panel is read again
+   every 30 s, since a quiet agent rings nothing.
 
 ## Alternatives considered
 

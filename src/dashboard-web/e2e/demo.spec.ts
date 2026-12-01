@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
 // A store manager's view of the replayed day, in Google Chrome (tools/demo_check.py starts the demo).
@@ -86,6 +87,17 @@ test("a store manager watches the day's alerts arrive", async ({ page }) => {
   expect(sockets.filter((s) => new URL(s.url).pathname === "/hub")).toHaveLength(1);
   expect(sockets[0]!.rings).toBeGreaterThanOrEqual(ALERTS.length);
   expect(linePoints).toBeGreaterThan(100); // a day's five-minute points, drawn
+
+  // Last, the link cut for real (tools/demo_check.py asks for it): Kafka stopped, the agent's word
+  // stops reaching the cloud, and the panel says so once it is three of its 5 s intervals late.
+  if (process.env.DEMO_STOP_KAFKA === "1") {
+    await expect(page.locator(".health .agent")).toHaveText(/^At the store: nothing waiting to be sent\./, { timeout: 60_000 });
+    execFileSync("docker", ["compose", "-f", "compose.yaml", "-f", "compose.demo.yaml", "stop", "kafka"], { cwd: "../..", stdio: "ignore" });
+    await page.waitForTimeout(20_000);
+    await page.reload();
+    await expect(page.locator(".health .agent.overdue")).toHaveText(/^Not heard from the store's agent since /, { timeout: 30_000 });
+    console.log(`DEMO_QUIET ${JSON.stringify(await page.locator(".health .agent").textContent())}`);
+  }
   expect(polled).toEqual([]);
   expect(other.status()).toBe(404);
 });

@@ -97,6 +97,40 @@ public sealed partial class DashboardTests
         Assert.InRange(now - pos.GetProperty("lastReceivedAt").GetDateTimeOffset(), TimeSpan.Zero, TimeSpan.FromMinutes(5));
     }
 
+    [Fact]
+    public async Task The_health_panel_gives_the_agents_latest_word_and_leaves_its_statuses_out_of_the_feeds()
+    {
+        await StoreEventsAsync("STORE-001", Ev("PosLine", "POS", "pos_0730.csv", """{"Invoice":"1"}"""));
+        await StoreStatusAsync("STORE-001", new Backlog(11, 1, "2026-11-30T19:00:00.0000000+00:00"), Day.AddDays(7));
+        await StoreStatusAsync("STORE-001", new Backlog(0, 1, null), Day.AddDays(7).AddMinutes(1)); // the latest
+        await StoreStatusAsync("STORE-002", new Backlog(999, 0, null), Day.AddDays(7).AddMinutes(2)); // another store's
+        var (_, client) = await StartAsync();
+
+        var health = await ReadHealthAsync(client, await SignInAsync(client, "STORE-001", KeyA));
+
+        Assert.Equal(["POS"], health.GetProperty("feeds").EnumerateArray().Select(f => f.GetProperty("connector").GetString()));
+        var agent = health.GetProperty("agent");
+        Assert.Equal((0L, 1L, JsonValueKind.Null, 60), (agent.GetProperty("pending").GetInt64(), agent.GetProperty("dead").GetInt64(),
+            agent.GetProperty("oldestStoredAt").ValueKind, agent.GetProperty("everySeconds").GetInt32()));
+        Assert.InRange(health.GetProperty("now").GetDateTimeOffset() - agent.GetProperty("lastHeardAt").GetDateTimeOffset(), TimeSpan.Zero, TimeSpan.FromMinutes(5));
+    }
+
+    [Fact]
+    public async Task A_store_whose_agent_has_said_nothing_has_no_agent_in_its_health()
+    {
+        await StoreEventsAsync("STORE-001", Ev("PosLine", "POS", "pos_0730.csv", """{"Invoice":"1"}"""));
+        var (_, client) = await StartAsync();
+        var health = await ReadHealthAsync(client, await SignInAsync(client, "STORE-001", KeyA));
+        Assert.Equal(JsonValueKind.Null, health.GetProperty("agent").ValueKind);
+    }
+
+    /// <summary>An agent status as the edge makes it (its own code), stored by the consumer's store.</summary>
+    private async Task StoreStatusAsync(string store, Backlog backlog, DateTimeOffset now)
+    {
+        var message = Messages.Raw(store, AgentStatus.Message(store, backlog, now, 60), _offset++);
+        Assert.Equal(1, (await new EventStore(_db.Ingest).StoreAsync([message], Ct)).Stored);
+    }
+
     private static List<(string?, int, int)> Outcomes(JsonElement feed) => feed.GetProperty("files").EnumerateArray()
         .Select(f => (f.GetProperty("outcome").GetString(), f.GetProperty("files").GetInt32(), f.GetProperty("reads").GetInt32())).ToList();
 

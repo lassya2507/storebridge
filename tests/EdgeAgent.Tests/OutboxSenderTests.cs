@@ -25,7 +25,11 @@ public sealed class OutboxSenderTests : IDisposable
         _state.Delete(recursive: true);
     }
 
-    private OutboxSender Sender(int batchSize = 500) => new(_outbox, _kafka.New, batchSize, "STORE-001", _time, _logger);
+    private OutboxSender Sender(int batchSize = 500, TimeSpan? statusEvery = null) =>
+        new(_outbox, _kafka.New, batchSize, "STORE-001", _time, _logger, statusEvery);
+
+    private List<JsonElement> Statuses() =>
+        [.. _kafka.Acknowledged.Where(m => m.Message.GetProperty("Type").GetString() == AgentStatus.Type).Select(m => m.Message)];
 
     private static PosLine Line(string invoice) => new(
         $"key-{invoice}", "STORE-001", invoice, "4087", "TOMATOES", 1, 3.27m,
@@ -189,5 +193,68 @@ public sealed class OutboxSenderTests : IDisposable
         await stopping;
 
         Assert.Empty(_outbox.Unsent(10));
+    }
+
+    [Fact]
+    public async Task The_agent_tells_the_cloud_what_waits_every_interval_with_no_event_time()
+    {
+        Store(Line("A1"), Line("A2"), Line("A3"), Line("A4")); // and the file's FileReceived: 5 events
+        var oldest = _outbox.Unsent(1)[0].StoredAt;
+        using var sender = Sender(batchSize: 2, statusEvery: TimeSpan.FromSeconds(60));
+
+        await sender.StartAsync(CancellationToken.None);
+        await Until(() => Statuses().Count == 1);
+        await Drive(() => _outbox.Pending() == 0);
+        _time.Advance(TimeSpan.FromSeconds(60));
+        await Until(() => Statuses().Count == 2);
+        await sender.StopAsync(CancellationToken.None);
+
+        var (first, later) = (Statuses()[0], Statuses()[1]);
+        // The first went after the first batch of 2: 3 still waiting, the oldest of them stored when they all were.
+        Assert.Equal((3, 0, oldest), (first.GetProperty("Data").GetProperty("Pending").GetInt64(),
+            first.GetProperty("Data").GetProperty("Dead").GetInt64(), first.GetProperty("Data").GetProperty("OldestStoredAt").GetString()));
+        Assert.Equal((0, JsonValueKind.Null), (later.GetProperty("Data").GetProperty("Pending").GetInt64(), later.GetProperty("Data").GetProperty("OldestStoredAt").ValueKind));
+        Assert.Equal(60, later.GetProperty("Data").GetProperty("EverySeconds").GetInt32());
+        Assert.All(Statuses(), m =>
+        {
+            Assert.Equal(("STORE-001", AgentStatus.Connector), (m.GetProperty("StoreId").GetString(), m.GetProperty("Connector").GetString()));
+            Assert.False(m.GetProperty("Data").TryGetProperty("OccurredAtUtc", out _)); // never moves the store's clock (ADR 014)
+        });
+        Assert.NotEqual(first.GetProperty("Key").GetString(), later.GetProperty("Key").GetString());
+        Assert.All(_kafka.Acknowledged, m => Assert.Equal("STORE-001", m.Key)); // on the store's partition, after its events
+    }
+
+    [Fact]
+    public async Task No_status_is_sent_while_Kafka_is_failing_and_the_first_after_it_follows_the_events()
+    {
+        Store(Line("A1"), Line("A2")); // 3 events: the first try fails for all of them
+        _kafka.Answer = n => n <= 3 ? Task.FromException(new PublishException("Local_MsgTimedOut", fatal: false)) : null;
+        using var sender = Sender(statusEvery: TimeSpan.FromSeconds(60));
+
+        await sender.StartAsync(CancellationToken.None);
+        await Until(() => _logger.Entries.Any(e => e.Contains("not acknowledged", StringComparison.Ordinal)));
+        Assert.Empty(Statuses());
+        await Drive(() => _outbox.Pending() == 0 && Statuses().Count == 1);
+        await sender.StopAsync(CancellationToken.None);
+
+        Assert.DoesNotContain(_logger.Entries, e => e.Contains("status not taken", StringComparison.Ordinal)); // none was even tried while failing
+        Assert.Equal(AgentStatus.Type, _kafka.Acknowledged.Last().Message.GetProperty("Type").GetString()); // after the events it reports on
+        Assert.Equal(0, Statuses()[0].GetProperty("Data").GetProperty("Pending").GetInt64());
+    }
+
+    [Fact]
+    public async Task A_status_Kafka_never_answers_holds_up_nothing()
+    {
+        var never = new TaskCompletionSource().Task;
+        _kafka.Answer = n => n == 1 ? never : null; // the first send is the status: the outbox is empty
+        using var sender = Sender(statusEvery: TimeSpan.FromSeconds(60));
+
+        await sender.StartAsync(CancellationToken.None);
+        await Until(() => _kafka.Sends == 1);
+        Store(Line("A1"));
+        await Drive(() => _outbox.Pending() == 0); // the status's wait (5 s) ends, then the event goes
+        await sender.StopAsync(CancellationToken.None);
+
+        Assert.Equal(["key-A1"], Sent());
     }
 }

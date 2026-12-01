@@ -40,10 +40,16 @@ public sealed record QuarantineReason(string Reason, int Rows, string LastSource
 /// <summary>Messages the cloud refused for one reason (ADR 013).</summary>
 public sealed record RejectedReason(string Reason, int Messages);
 
+/// <summary>
+/// The agent's latest word on what waits at the store (ADR 018): when the cloud heard it, and what it said.
+/// </summary>
+/// <param name="EverySeconds">How often the agent says it: a page can tell an agent gone quiet from one with nothing new.</param>
+public sealed record AgentHealth(DateTimeOffset LastHeardAt, long Pending, long Dead, string? OldestStoredAt, int EverySeconds);
+
 /// <summary>The data-health panel: everything over the last <see cref="StoreReader.HealthHours"/> hours of the cloud's clock.</summary>
 public sealed record HealthView(
     DateTimeOffset Now, IReadOnlyList<FeedHealth> Feeds, int QuarantinedRows, int Resolved, IReadOnlyList<QuarantineReason> Reasons,
-    IReadOnlyList<RejectedReason> Rejected, int DeadLettered);
+    IReadOnlyList<RejectedReason> Rejected, int DeadLettered, AgentHealth? Agent);
 
 public sealed class StoreReader(NpgsqlDataSource reader, decimal coolerLimitC = 5.0m)
 {
@@ -175,7 +181,7 @@ public sealed class StoreReader(NpgsqlDataSource reader, decimal coolerLimitC = 
                    count(*) FILTER (WHERE type NOT IN ('FileReceived', 'Quarantined', 'Resolved', 'DeadLettered'))::int,
                    max(received_at),
                    extract(epoch FROM (array_agg(received_at - stored_at ORDER BY received_at DESC, key))[1])::float8
-            FROM events WHERE {Recent}
+            FROM events WHERE {Recent} AND type <> 'AgentStatus'
             GROUP BY connector ORDER BY connector
             """, r => new FeedHealth(r.GetString(0), r.GetInt32(1),
                 files.Where(f => f.Connector == r.GetString(0)).Select(f => f.Outcome).ToList(),
@@ -196,7 +202,19 @@ public sealed class StoreReader(NpgsqlDataSource reader, decimal coolerLimitC = 
         var rejected = await Rows($"""
             SELECT left(reason, 200), count(*)::int FROM rejected WHERE {Recent} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT $2
             """, r => new RejectedReason(r.GetString(0), r.GetInt32(1)), limited: true);
-        return new HealthView(now, feeds, counts.Quarantined, counts.Resolved, reasons, rejected, counts.Dead);
+        // The agent's latest status: the newest the cloud received. Numbers that are not numbers read as unknown.
+        var agent = (await Rows($"""
+            SELECT received_at,
+                   CASE WHEN jsonb_typeof(data->'Pending') = 'number' THEN (data->>'Pending')::bigint END,
+                   CASE WHEN jsonb_typeof(data->'Dead') = 'number' THEN (data->>'Dead')::bigint END,
+                   CASE WHEN jsonb_typeof(data->'OldestStoredAt') = 'string' THEN data->>'OldestStoredAt' END,
+                   CASE WHEN jsonb_typeof(data->'EverySeconds') = 'number' THEN (data->>'EverySeconds')::int END
+            FROM events WHERE type = 'AgentStatus' AND {Recent}
+            ORDER BY received_at DESC, key DESC LIMIT 1
+            """, r => r.IsDBNull(1) || r.IsDBNull(2) || r.IsDBNull(4) ? null
+                : new AgentHealth(r.GetFieldValue<DateTimeOffset>(0), r.GetInt64(1), r.GetInt64(2), r.IsDBNull(3) ? null : r.GetString(3), r.GetInt32(4))))
+            .FirstOrDefault();
+        return new HealthView(now, feeds, counts.Quarantined, counts.Resolved, reasons, rejected, counts.Dead, agent);
     }, ct);
 
     private async Task<T> InStoreAsync<T>(string storeId, Func<NpgsqlConnection, NpgsqlTransaction, Task<T>> read, CancellationToken ct)

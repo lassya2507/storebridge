@@ -290,6 +290,29 @@ public sealed class OutboxTests : IDisposable
         Assert.Equal(2, outbox.Pending());
     }
 
+    /// <summary>What the agent's status reports (ADR 018): one statement, so the three numbers agree.</summary>
+    [Fact]
+    public void Waiting_counts_the_unsent_and_the_dead_and_gives_the_oldest_unsent_time()
+    {
+        var outbox = Open();
+        Assert.Equal(new Backlog(0, 0, null), outbox.Waiting());
+
+        outbox.SaveFileRead("POS", Entry(), Read(Line("A1"), Line("A2"))); // 3 events: A1, A2, the file's FileReceived
+        var all = outbox.Unsent(10);
+        Assert.Equal(new Backlog(3, 0, all[0].StoredAt), outbox.Waiting());
+
+        _time.Advance(TimeSpan.FromMinutes(5));
+        outbox.RecordBatch([all[1].Seq], [new DeadLetter(all[0], "too big", 2_000_000)]); // A2 sent, A1 dead (and its notice added, 5 min later)
+        Assert.Equal(new Backlog(2, 1, all[2].StoredAt), outbox.Waiting()); // the FileReceived and the dead letter's notice
+
+        // The FileReceived sent, only the notice waits: the oldest time is of what still waits, never of
+        // an event already sent or given up.
+        var notice = outbox.Unsent(10).Single(e => e.Seq != all[2].Seq);
+        outbox.RecordBatch([all[2].Seq], []);
+        Assert.NotEqual(all[0].StoredAt, notice.StoredAt); // so the check below can tell the two apart
+        Assert.Equal(new Backlog(1, 1, notice.StoredAt), outbox.Waiting());
+    }
+
     /// <summary>The dead letter stays in the outbox with its reason; a notice without its content goes to the cloud.</summary>
     [Fact]
     public void A_dead_letter_is_never_offered_again_and_one_notice_goes_in_its_place()

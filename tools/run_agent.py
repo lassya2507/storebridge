@@ -121,7 +121,11 @@ env = dict(os.environ,
            EdgeAgent__Scheduling__PageSize="5",
            EdgeAgent__Kafka__Enabled="true",
            EdgeAgent__Kafka__BootstrapServers=f"127.0.0.1:{kafka_port}",
-           EdgeAgent__Kafka__AllowPlaintext="true")
+           EdgeAgent__Kafka__AllowPlaintext="true",
+           # The agent's status (ADR 018) off in runs 1-4: their pause checks count exactly what Kafka
+           # wrote. Run 5 reports every 2 s, and its alerts must still equal run 4's.
+           EdgeAgent__Kafka__StatusEverySeconds="0")
+STATUS = "AgentStatus"
 
 
 def connection(user, password):
@@ -133,8 +137,10 @@ cloud_env = dict(os.environ,
                  ConnectionStrings__Ingest=connection("storebridge_ingest", ingest_password),
                  CloudService__Kafka__BootstrapServers=f"127.0.0.1:{kafka_port}",
                  CloudService__Kafka__AllowPlaintext="true")
-# What the cloud holds, as one JSON value: the events' keys, then how many repeats and rejects. The admin is not filtered by RLS.
-READ_CLOUD = ("SELECT json_build_object('keys', (SELECT coalesce(json_agg(key), '[]') FROM events), "
+# What the cloud holds, as one JSON value: the events' keys (the agent's statuses apart: they are not
+# outbox events), how many statuses, repeats and rejects. The admin is not filtered by RLS.
+READ_CLOUD = ("SELECT json_build_object('keys', (SELECT coalesce(json_agg(key), '[]') FROM events WHERE type <> 'AgentStatus'), "
+              "'statuses', (SELECT count(*) FROM events WHERE type = 'AgentStatus'), "
               "'repeats', (SELECT count(*) FROM repeats), 'rejected', (SELECT count(*) FROM rejected))")
 READ_ALERTS = ("SELECT coalesce(json_agg(json_build_object('rule', rule, 'asset', asset_id, "
                "'from', evidence_from, 'at', raised_at)), '[]') FROM alerts")
@@ -143,7 +149,7 @@ READ_ALERTS = ("SELECT coalesce(json_agg(json_build_object('rule', rule, 'asset'
 # the agent's settle time (1 s) and two of its ticks (2 s each), as the replayer requires.
 DAY_FEEDS = root / "data/out/feeds/2026-11-23"
 live, REPLAY_TOPIC, REPLAY_SPEED, REPLAY_TICK = work / "live", "store-events-replay", 1200, 6
-replay_env = dict(env, EdgeAgent__StateFolder=str(state / "replay"),
+replay_env = dict(env, EdgeAgent__StateFolder=str(state / "replay"), EdgeAgent__Kafka__StatusEverySeconds="2",
                   EdgeAgent__PosDrop__DropFolder=str(live / "STORE-001/pos"),
                   EdgeAgent__CoolerDrop__DropFolder=str(live / "STORE-001/sensors"),
                   EdgeAgent__Scheduling__Enabled="false", EdgeAgent__Kafka__Topic=REPLAY_TOPIC)
@@ -263,7 +269,7 @@ def sql(query):
 def in_cloud():
     """What the cloud stored, and how many messages that accounts for (every one lands in exactly one table)."""
     held = json.loads(sql(READ_CLOUD))
-    return held, len(held["keys"]) + held["repeats"] + held["rejected"]
+    return held, len(held["keys"]) + held["statuses"] + held["repeats"] + held["rejected"]
 
 
 def committed():
@@ -677,7 +683,9 @@ try:
           and errors == failed == 0, f"nothing waiting {drained} s after start; exit code {code}; {errors} errors")
 
     # --- What reached Kafka, read back from the topic --------------------------------------------
-    messages = topic()
+    everything = topic()  # every message: the events, and the agent's statuses (ADR 018)
+    statuses = [e for _, e in everything if e["Type"] == STATUS]
+    messages = [(k, e) for k, e in everything if e["Type"] != STATUS]
     after_all, events = saved(), outbox_events()
     kept = {}  # what a consumer keeping one message per key ends with
     for _, envelope in messages:
@@ -713,7 +721,7 @@ try:
     lines4 = list(cloud.lines)
     (_, held_at_kill), committed_at_kill = in_cloud(), committed()
     cloud = Cloud("4b")
-    caught_up = wait_for(lambda: in_cloud()[1] >= len(messages), 60, unless=cloud.exited)
+    caught_up = wait_for(lambda: in_cloud()[1] >= len(everything), 60, unless=cloud.exited)
     alive(cloud)
     t = time.monotonic()
     cloud_code = cloud.stop()
@@ -731,9 +739,10 @@ try:
     check("run 4b: restarted, it read those again and stored nothing twice: the outbox's events, "
           "the topic's repeats, none rejected",
           caught_up is not None and sorted(held["keys"]) == sorted(events) and held["repeats"] == len(messages) - len(kept)
-          and held["rejected"] == 0 and accounted == len(messages) and read_again == held_at_kill - committed_at_kill,
-          f"{len(held['keys']):,} events, {held['repeats']} repeats, {held['rejected']} rejected for {len(messages):,} "
-          f"messages; {read_again:,} read again; caught up {caught_up} s after the restart")
+          and held["rejected"] == 0 and held["statuses"] == len(statuses) and accounted == len(everything)
+          and read_again == held_at_kill - committed_at_kill,
+          f"{len(held['keys']):,} events, {held['statuses']} agent statuses, {held['repeats']} repeats, {held['rejected']} rejected "
+          f"for {len(everything):,} messages; {read_again:,} read again; caught up {caught_up} s after the restart")
     check("run 4b: SIGTERM: exit 0 within 10 s, its offsets committed to the topic's end; no errors logged",
           cloud_code == 0 and cloud_stop_seconds < 10 and committed_end == end and cloud_errors == 0,
           f"exit code {cloud_code} after {cloud_stop_seconds} s; {committed_end:,} of {end:,} committed; {cloud_errors} errors")
@@ -752,8 +761,10 @@ try:
                    and utc(i["detectable_at"]) <= utc(a["at"]) <= utc(i["ended_at"]) + timedelta(minutes=120) for a in raised)
     # Besides those, exactly one alert for each till file with rows set aside: the two made above.
     others = sorted((a["rule"], a["asset"]) for a in raised if a["rule"] not in ("cooler_warm", "missing_export"))
+    # And no more missing exports than the day has: an agent status that moved the store's clock would add some.
+    missing = sum(a["rule"] == "missing_export" for a in raised)
     check("run 4b: the cloud's own rules raised the day's labelled incidents, and one alert per file with quarantined rows",
-          len(truth) == 2 and all(found(i) for i in truth)
+          len(truth) == 2 and all(found(i) for i in truth) and missing == sum(i["kind"] == "missing_export" for i in truth)
           and others == sorted([("rows_quarantined", BAD_QUOTE), ("rows_quarantined", LONG_LINE)]),
           f"{sum(map(found, truth))} of {len(truth)} labelled incidents alerted; {len(raised)} alerts in all: "
           + ", ".join(sorted(f"{a['rule']} {a['asset']}" for a in raised)))
@@ -791,12 +802,19 @@ try:
     def caught_up():
         s = saved(outbox5)
         return (s.counts[("POS", "PosLine")] == day_rows["pos"] and s.counts[("Cooler", "SensorReading")] == day_rows["sensors"]
-                and s.pending == 0 and in_cloud()[1] == len(s.keys))
+                and s.pending == 0 and len(in_cloud()[0]["keys"]) == len(s.keys))
 
     caught = wait_for(lambda: (watch(), caught_up())[1], 60, unless=lambda: agent.exited() or cloud.exited())
     alive(agent)
     alive(cloud)
     wait_for(lambda: (watch(), set(first_seen) >= set(day_alerts))[1], 15)  # the last batch's rules
+    # The agent's last word once the day is in: nothing waiting (it reports every 2 s).
+    LAST_STATUS = ("SELECT coalesce(json_build_object('n', (SELECT count(*) FROM events WHERE type = 'AgentStatus'), "
+                   "'timed', (SELECT count(*) FROM events WHERE type = 'AgentStatus' AND (data ? 'OccurredAtUtc' OR occurred_at IS NOT NULL)), "
+                   "'last', (SELECT data FROM events WHERE type = 'AgentStatus' ORDER BY received_at DESC, key DESC LIMIT 1)), '{}')")
+    said = wait_for(lambda: (json.loads(sql(LAST_STATUS)).get("last") or {}).get("Pending") == 0, 15)
+    statuses5 = json.loads(sql(LAST_STATUS))
+    last5 = statuses5.get("last") or {}
     s5 = saved(outbox5)
     code5 = (agent.stop(), cloud.stop())
     lines5 = agent.lines + cloud.lines
@@ -819,6 +837,10 @@ try:
           and all(first_seen.get(a, replay_seconds + 1) < replay_seconds for a in day_alerts),
           "; ".join(f"{r} {asset} (store {at:%H:%M}) at {first_seen.get((r, asset, f, at))} s" for r, asset, f, at in replayed_alerts)
           + f"; the replay ended at {replay_seconds} s")
+    check("run 5: the agent's status reached the cloud every 2 s, never with an event time; its last said nothing waits",
+          said is not None and statuses5.get("n", 0) >= 10 and statuses5.get("timed") == 0 and last5.get("Dead") == 0,
+          f"{statuses5.get('n')} statuses, {statuses5.get('timed')} with an event time; the last: {last5.get('Pending')} waiting, "
+          f"{last5.get('Dead')} given up; the alerts above match run 4's, which had none")
     check("run 5: agent and cloud stop cleanly on SIGTERM; no errors logged",
           code5 == (0, 0) and not any("fail: " in l for l in lines5), f"exit codes {code5}")
 

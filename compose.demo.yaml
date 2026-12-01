@@ -42,6 +42,8 @@ services:
       EdgeAgent__HeartbeatSeconds: "2"
       EdgeAgent__PosDrop__SettleSeconds: "1"
       EdgeAgent__CoolerDrop__SettleSeconds: "1"
+      # Its word on what waits (ADR 018) every 5 s, so the dashboard notices a cut link within 15 s.
+      EdgeAgent__Kafka__StatusEverySeconds: "5"
     volumes:
       - live:/live:ro
     depends_on:

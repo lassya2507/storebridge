@@ -19,6 +19,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -52,7 +53,7 @@ for secret in ("SCHEDULING_CLIENT_SECRET", "POSTGRES_PASSWORD", "CLOUD_INGEST_PA
     env.setdefault(secret, secrets.token_urlsafe(32))
 results = []
 # One JSON value from PostgreSQL: the events' keys, then the repeats and rejects. The admin is not filtered by RLS.
-READ_CLOUD = ("SELECT json_build_object('keys', (SELECT coalesce(json_agg(key), '[]') FROM events), "
+READ_CLOUD = ("SELECT json_build_object('keys', (SELECT coalesce(json_agg(key), '[]') FROM events WHERE type <> 'AgentStatus'), "
               "'repeats', (SELECT count(*) FROM repeats), 'rejected', (SELECT count(*) FROM rejected))")
 
 
@@ -87,11 +88,12 @@ def state():
 
 
 def topic():
-    """Every message in the topic, oldest first, as (message key, envelope)."""
+    """Every event message in the topic, oldest first, as (message key, envelope); the agent's statuses (ADR 018) are not events."""
     r = sh("docker", "run", "--rm", "--network", "storebridge_default", "--entrypoint", "/opt/kafka/bin/kafka-console-consumer.sh",
            kafka_image, "--bootstrap-server", "kafka:19092", "--topic", "store-events", "--from-beginning",
            "--timeout-ms", "15000", "--formatter-property", "print.key=true")
-    return [(key, json.loads(value)) for key, value in (line.split("\t", 1) for line in r.stdout.splitlines() if "\t" in line)]
+    every = [(key, json.loads(value)) for key, value in (line.split("\t", 1) for line in r.stdout.splitlines() if "\t" in line)]
+    return [(key, e) for key, e in every if e.get("Type") != "AgentStatus"]
 
 
 def sql(query):
@@ -310,6 +312,15 @@ time.sleep(75)  # two 30 s ticks: a restarted agent would have re-read and re-se
 again_status = http("GET", "/api/session", cookie=cookie)[0]
 check("dashboard: a session from before the restart still opens (its cookie keys on their volume)", again_status == 200,
       f"GET /api/session {again_status}")
+# The agent's word on what waits at the store (ADR 018), every 60 s as shipped, through Kafka to the dashboard.
+agent_status, _, agent_body = http("GET", "/api/stores/STORE-001/health", cookie=cookie)
+agent = (json.loads(agent_body).get("agent") if agent_status == 200 else None) or {}
+heard = (datetime.fromisoformat(json.loads(agent_body)["now"]) - datetime.fromisoformat(agent["lastHeardAt"])).total_seconds() if agent else None
+check("dashboard: the agent's status reaches it every 60 s, never as an event; it says nothing waits at the store",
+      agent.get("pending") == 0 and agent.get("dead") == 0 and agent.get("everySeconds") == 60 and heard is not None and heard < 120
+      and sql("SELECT count(*) FROM events WHERE type = 'AgentStatus' AND occurred_at IS NOT NULL") == "0",
+      f"{agent.get('pending')} waiting, {agent.get('dead')} given up, last heard {heard:.0f} s before the dashboard's now"
+      if heard is not None else f"health {agent_status}: no word from the agent")
 again, held_again = len(topic()), cloud()
 check("restart reads, sends and stores nothing again", state() == first and again == len(messages)
       and sorted(held_again["keys"]) == sorted(held["keys"]) and held_again["repeats"] == held["repeats"],

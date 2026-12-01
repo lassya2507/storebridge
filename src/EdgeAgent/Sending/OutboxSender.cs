@@ -43,6 +43,9 @@ public sealed class OutboxSender : BackgroundService
     private static readonly TimeSpan LongestPause = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan StopGrace = TimeSpan.FromSeconds(5);
 
+    /// <summary>How long a status waits for Kafka's answer: a link that has just died must not hold up the backlog or a stop.</summary>
+    public static readonly TimeSpan StatusWait = TimeSpan.FromSeconds(5);
+
     private readonly Outbox _outbox;
     private readonly Func<IEventPublisher> _newPublisher;
     private readonly int _batchSize;
@@ -50,12 +53,17 @@ public sealed class OutboxSender : BackgroundService
     private readonly int _keyBytes;
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
+    private readonly TimeSpan? _statusEvery;
+    private DateTimeOffset _nextStatus = DateTimeOffset.MinValue;
     private IEventPublisher _publisher;
 
     /// <param name="newPublisher">Makes a publisher: one now, and a new one after a fatal error.</param>
     /// <param name="storeId">Every message's key, so one store's events stay in order on one partition.</param>
-    public OutboxSender(Outbox outbox, Func<IEventPublisher> newPublisher, int batchSize, string storeId, TimeProvider time, ILogger logger)
+    /// <param name="statusEvery">How often to send <see cref="AgentStatus"/>; null sends none.</param>
+    public OutboxSender(Outbox outbox, Func<IEventPublisher> newPublisher, int batchSize, string storeId, TimeProvider time, ILogger logger,
+        TimeSpan? statusEvery = null)
     {
+        _statusEvery = statusEvery;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
         ArgumentException.ThrowIfNullOrWhiteSpace(storeId);
         _outbox = outbox ?? throw new ArgumentNullException(nameof(outbox));
@@ -151,6 +159,14 @@ public sealed class OutboxSender : BackgroundService
                 _logger.LogError(e, "Kafka: sending stopped ({Error}); trying again in {Seconds:0.#} s", e.GetType().Name, pause.TotalSeconds);
             }
 
+            // The status, only while Kafka is answering: during an outage the cloud hears nothing, which
+            // is the truth, and a status would only wait out its timeout in front of the backlog.
+            if (_statusEvery is { } every && failures == 0 && !stoppingToken.IsCancellationRequested && _time.GetUtcNow() >= _nextStatus)
+            {
+                await SendStatusAsync(every, stoppingToken).ConfigureAwait(false);
+                _nextStatus = _time.GetUtcNow() + every;
+            }
+
             try
             {
                 await Task.Delay(pause, _time, stoppingToken).ConfigureAwait(false);
@@ -226,6 +242,27 @@ public sealed class OutboxSender : BackgroundService
             broken.Dispose();
         }
         return (sent, dead, failed, error);
+    }
+
+    /// <summary>Sends <see cref="AgentStatus"/>, waiting at most <see cref="StatusWait"/>; a status Kafka did not take is not tried again.</summary>
+    private async Task SendStatusAsync(TimeSpan every, CancellationToken stoppingToken)
+    {
+        byte[] message;
+        try
+        {
+            message = AgentStatus.Message(_storeId, _outbox.Waiting(), _time.GetUtcNow(), (int)every.TotalSeconds);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            _logger.LogWarning("Kafka: no status this time ({Error})", e.GetType().Name);
+            return;
+        }
+        var publish = Outcome(() => _publisher.PublishAsync(_storeId, message));
+        var waited = Task.Delay(StatusWait, _time, stoppingToken);
+        if (await Task.WhenAny(publish, waited).ConfigureAwait(false) == publish && publish.Result is { } error)
+        {
+            _logger.LogInformation("Kafka: status not taken ({Error}); the next one follows", error.Message);
+        }
     }
 
     /// <summary>A send as a task that never throws: null once acknowledged, otherwise what went wrong.</summary>

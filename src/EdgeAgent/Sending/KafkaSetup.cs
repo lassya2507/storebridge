@@ -35,6 +35,10 @@ public sealed class KafkaOptions
     /// <summary>How long Kafka has to acknowledge a message before its batch counts as failed and is tried again.</summary>
     [Range(1, 3600)]
     public int AckTimeoutSeconds { get; set; } = 30;
+
+    /// <summary>How often the agent tells the cloud what waits at the store (<see cref="AgentStatus"/>, ADR 018); 0 sends none.</summary>
+    [Range(0, 3600)]
+    public int StatusEverySeconds { get; set; } = 60;
 }
 
 public static class KafkaSetup
@@ -62,7 +66,8 @@ public static class KafkaSetup
             var logger = sp.GetRequiredService<ILoggerFactory>().CreateLogger("EdgeAgent.Kafka");
             var settings = ProducerSettings(o, storeId);
             return new OutboxSender(sp.GetRequiredService<Outbox>(), () => new KafkaPublisher(settings, o.Topic, logger),
-                o.BatchSize, storeId, sp.GetRequiredService<TimeProvider>(), logger);
+                o.BatchSize, storeId, sp.GetRequiredService<TimeProvider>(), logger,
+                o.StatusEverySeconds > 0 ? TimeSpan.FromSeconds(o.StatusEverySeconds) : null);
         });
     }
 

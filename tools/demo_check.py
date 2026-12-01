@@ -79,6 +79,7 @@ while not ready() and time.time() < deadline:
 check("demo: up from empty volumes, the dashboard answering on 127.0.0.1:8080", ready(), f"{time.time() - started:.0f} s after up")
 
 web = root / "src/dashboard-web"
+env["DEMO_STOP_KAFKA"] = "1"  # the spec's last step: Kafka stopped for real, the panel must notice
 run = sh("npx", "playwright", "test", cwd=web, timeout=900)
 line = next((l for l in run.stdout.splitlines() if l.startswith("DEMO_RESULT ")), None)
 result = json.loads(line.split(" ", 1)[1]) if line else {}
@@ -102,6 +103,11 @@ health_text = result.get("healthText") or ""
 check("demo: the data-health panel says what each feed delivered, and that nothing was set aside",
       "Till exports:" in health_text and "Cooler sensors:" in health_text and "Nothing set aside, refused or given up." in health_text,
       health_text[:400] or "no panel text")
+
+quiet = next((json.loads(l.split(" ", 1)[1]) for l in run.stdout.splitlines() if l.startswith("DEMO_QUIET ")), None)
+check("demo: Kafka stopped for real, the agent's word stopped reaching the cloud, and the page said so",
+      quiet is not None and quiet.startswith("Not heard from the store's agent since") and "it reports every 5 s" in quiet,
+      quiet or "the page never said it")
 
 # Evidence written to alert on screen, for the warm cooler: the first tick that wrote readings up to
 # the reading that raised it, against when the browser first showed it.

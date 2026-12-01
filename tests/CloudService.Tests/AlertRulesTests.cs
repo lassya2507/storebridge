@@ -344,6 +344,21 @@ public sealed class AlertRulesTests(PostgresFixture postgres)
     }
 
     [Fact]
+    public async Task An_agents_status_never_moves_the_stores_clock_so_it_raises_no_alert()
+    {
+        await using var db = await postgres.DatabaseAsync();
+        // A day with one export missing, then the agent's own status messages, sent a week later:
+        // with an event time they would move the store's clock to their day, whose slots all lack a file.
+        var statuses = Enumerable.Range(0, 5).Select(i => Messages.Raw("STORE-001",
+            AgentStatus.Message("STORE-001", new Backlog(0, 0, null), Day.AddDays(7).AddMinutes(i), 60), _offset++));
+        // A sale at 22:30 sets the store's clock past every slot of the day, as a real day's sales do.
+        var alerts = await Find(db, TenMinutes, [.. ExportsExcept("STORE-001", At(19, 0)), Sale("STORE-001", At(22, 30)), .. statuses]);
+
+        var alert = Assert.Single(alerts);
+        Assert.Equal((AlertRules.MissingExport, At(19, 0)), (alert.Rule, alert.EvidenceFrom));
+    }
+
+    [Fact]
     public async Task Raising_tells_the_dashboard_once_per_store_with_a_new_alert_and_not_when_nothing_is_new()
     {
         await using var db = await postgres.DatabaseAsync();

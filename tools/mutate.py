@@ -137,6 +137,8 @@ TARGETS = {
             "storeId, row.ToString(CultureInfo.InvariantCulture), content, reason)"),
     }),
     "outbox": ("src/EdgeAgent/Storage/Outbox.cs", "OutboxTests", {
+        "G6 the oldest of every event, not of those waiting": (
+            "count(dead_reason), min(stored_at) FILTER (WHERE {UnsentRows}) FROM events", "count(dead_reason), min(stored_at) FROM events"),
         "B1 a repeated key stored again": [
             ("key        TEXT NOT NULL UNIQUE,", "key        TEXT NOT NULL,"),
             ("                ON CONFLICT (key) DO NOTHING\n", "")],
@@ -198,7 +200,15 @@ TARGETS = {
         "B28 quarantined rows counted as lines": (
             "read?.Records.Count ?? 0, read?.Quarantined.Count ?? 0,", "(read?.Records.Count + read?.Quarantined.Count) ?? 0, read?.Quarantined.Count ?? 0,"),
     }),
+    "agent-status": ("src/EdgeAgent/Sending/AgentStatus.cs", "OutboxSenderTests", {
+        "G1 the status carries an event time": ("string? OldestStoredAt, string SentAtUtc,", "string? OldestStoredAt, string OccurredAtUtc,"),
+        "G2 every status under one key": ('var key = $"agent-status-{now.UtcTicks.ToString(CultureInfo.InvariantCulture)}";', 'var key = "agent-status";'),
+    }),
     "sender": ("src/EdgeAgent/Sending/OutboxSender.cs", "OutboxSenderTests", {
+        "G3 a status sent while Kafka is failing": ("if (_statusEvery is { } every && failures == 0 && ", "if (_statusEvery is { } every && "),
+        "G4 a status waits for Kafka for ever": (
+            "var waited = Task.Delay(StatusWait, _time, stoppingToken);", "var waited = Task.Delay(Timeout.InfiniteTimeSpan, _time, stoppingToken);"),
+        "G5 one status, never another": ("_nextStatus = _time.GetUtcNow() + every;", "_nextStatus = DateTimeOffset.MaxValue;"),
         "S1 marked sent without Kafka's acknowledgement": (
             "if (outcome.IsCompleted && outcome.Result is null)", "if (!outcome.IsCompleted || outcome.Result is null)"),
         "S2 a send Kafka did not acknowledge dead-lettered": (
@@ -207,7 +217,8 @@ TARGETS = {
             "if (message.Length + _keyBytes > MaxMessageBytes)", "if (message.Length < 0)"),
         "S4 no new publisher after a fatal error": ("        if (fatal)\n", "        if (fatal && failed < 0)\n"),
         "S5 messages keyed by the event, not the store": (
-            "_publisher.PublishAsync(_storeId, message)", "_publisher.PublishAsync(e.Key, message)"),
+            "sends.Add((e, Outcome(() => _publisher.PublishAsync(_storeId, message))));",
+            "sends.Add((e, Outcome(() => _publisher.PublishAsync(e.Key, message))));"),
         "S6 the stored event sent as a string of JSON": ("json.WriteRawValue(e.Payload);", "json.WriteStringValue(e.Payload);"),
         "S7 a payload that is not JSON sent anyway": (
             "json.WriteRawValue(e.Payload);", "json.WriteRawValue(e.Payload, skipInputValidation: true);"),
@@ -436,8 +447,13 @@ TARGETS = {
         "D3 any panel's ring re-reads the alerts": ('if (panel === "alerts") readAlerts();', "readAlerts();"),
         "D4 no re-read after a reconnect": ("      connected: readAll,", "      connected: () => {},"),
         "D11 an events ring does not re-read the coolers": ("          readCoolers();\n          readHealth();\n        }", "          readHealth();\n        }"),
+        "D14 no reading on a timer, so a quiet agent never shows": (
+            "const timer = setInterval(readHealth, HEALTH_EVERY_MS);", "const timer = setInterval(() => {}, HEALTH_EVERY_MS);"),
         "D13 an events ring does not re-read the data health": ("          readCoolers();\n          readHealth();\n        }", "          readCoolers();\n        }"),
-        "D5 the live connection left open": ("    return () => void connection.stop();", "    return () => {};"),
+        "D5 the live connection left open": ("      clearInterval(timer);\n      void connection.stop();\n", "      clearInterval(timer);\n"),
+        "D15 the health timer left running after the page closes": [
+            ("    const timer = setInterval(readHealth, HEALTH_EVERY_MS);", "    setInterval(readHealth, HEALTH_EVERY_MS);"),
+            ("      clearInterval(timer);\n      void connection.stop();\n", "      void connection.stop();\n")],
         "D6 a cut-off page never asks if the session ended": (
             'if (live !== "reconnecting" && live !== "offline") return;', 'if (live !== "never") return;'),
         "D7 a failed read empties the list": ("failed: () => setFailed(true),", "failed: () => { setFailed(true); setAlerts([]); },"),
@@ -461,6 +477,7 @@ TARGETS = {
         "HL2 the cloud's refusals not listed": ("  for (const r of h.rejected) lines.push(", "  for (const r of [] as typeof h.rejected) lines.push("),
         "HL3 dead letters not listed": ("if (h.deadLettered > 0) lines.push(", "if (h.deadLettered > 1e9) lines.push("),
         "HL4 minutes shown as seconds": ("if (seconds < 120) return", "if (seconds < 7_200) return"),
+        "HL5 a quiet agent never called overdue": ("if (quiet > OVERDUE_INTERVALS * a.everySeconds)", "if (quiet > 1e12)"),
     }),
     "page-signin": ("src/dashboard-web/src/SignIn.tsx", "npm:test", {
         "S1 the typed store trusted over the server's": ("if (session) onSignedIn(session);", "if (session) onSignedIn(store.trim());"),
@@ -658,6 +675,8 @@ TARGETS = {
             "count(*) FILTER (WHERE type NOT IN ('FileReceived', 'Quarantined', 'Resolved', 'DeadLettered'))::int", "count(*)::int"),
         "R13 a row's content in its reason": (
             "left(coalesce(data->>'Reason', '?'), 200)", "left(coalesce(data->>'Reason', '?') || ' ' || coalesce(data->>'Content', ''), 200)"),
+        "R14 the agent's oldest word shown, not its latest": ("ORDER BY received_at DESC, key DESC LIMIT 1", "ORDER BY received_at, key LIMIT 1"),
+        "R15 the agent's statuses counted as a feed": ("FROM events WHERE {Recent} AND type <> 'AgentStatus'", "FROM events WHERE {Recent}"),
         "R8 a value that is not a number reaches the cast": (
             "CASE WHEN jsonb_typeof(data->'Value') = 'number' THEN (data->'Value')::numeric END AS value", "(data->'Value')::numeric AS value"),
     }),

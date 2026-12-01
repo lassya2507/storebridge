@@ -15,6 +15,8 @@ const LIVE_TEXT: Record<LiveState, string> = {
   offline: "Offline: showing what was last read",
 };
 const SEVERITIES = new Set(["critical", "warning", "info"]);
+/** How often the health panel is read when nothing rings: an agent gone quiet shows within this. */
+export const HEALTH_EVERY_MS = 30_000;
 
 /**
  * One store's alerts and coolers, kept current: each read at once, then again on every ring for its
@@ -89,7 +91,13 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
       state: setLive,
     });
     readAll();
-    return () => void connection.stop();
+    // A quiet agent sends nothing that would ring this page, so the health is read again on a timer:
+    // that is how "not heard since" shows.
+    const timer = setInterval(readHealth, HEALTH_EVERY_MS);
+    return () => {
+      clearInterval(timer);
+      void connection.stop();
+    };
   }, [api, store, connect]);
 
   // Cut off from the hub: has the session ended (8 hours, or signed out elsewhere)?

@@ -15,6 +15,9 @@ public sealed record OutboxEvent(long Seq, string Key, string Connector, string 
 /// <summary>An event the agent will never send, and why. <paramref name="Bytes"/> is the size of its message.</summary>
 public sealed record DeadLetter(OutboxEvent Event, string Reason, int Bytes);
 
+/// <summary>What waits at the store: events not yet sent, dead letters, and when the oldest waiting event was stored (null if none).</summary>
+public sealed record Backlog(long Pending, long Dead, string? OldestStoredAt);
+
 /// <summary>
 /// The agent's one store: a SQLite database, <c>outbox.db</c>, in its state folder. Every event a
 /// connector reads waits here until Kafka has acknowledged it, next to what each connector has done:
@@ -256,6 +259,19 @@ public sealed class Outbox : IDisposable
     }
 
     /// <summary>Events waiting to be sent: the outbox's depth.</summary>
+    /// <summary>What waits to be sent, read in one statement so the three agree.</summary>
+    public Backlog Waiting()
+    {
+        lock (_gate)
+        {
+            using var command = Command(
+                $"SELECT count(*) FILTER (WHERE {UnsentRows}), count(dead_reason), min(stored_at) FILTER (WHERE {UnsentRows}) FROM events");
+            using var row = command.ExecuteReader();
+            row.Read();
+            return new Backlog(row.GetInt64(0), row.GetInt64(1), row.IsDBNull(2) ? null : row.GetString(2));
+        }
+    }
+
     public long Pending()
     {
         lock (_gate)

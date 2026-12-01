@@ -2,16 +2,68 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** item 6 slice **c2**, events waiting at the store, once its design is agreed (proposed
-2026-11-30: the agent sends an `AgentStatus` message straight to Kafka every 60 s, outside its
-outbox, so an outage shows as "not heard since" and the first status after it shows the real
-backlog; no event time, so the store's clock never moves). Then d (sales per half hour). Later, if
-wanted: shorten run 5 (1 min 16 s of the real run).
+**Next step:** item 6 slice **d**, sales per half hour (design to agree first). Then the Must
+tier's two chaos cases through the real run (a half-written file, a renamed column), then the
+wrap-up (ADR 016 accepted, the README's demo section). Later, if wanted: shorten run 5 (1 min 16 s
+of the real run).
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Mon Nov 30, 2026 (late night) — item 6c2: events waiting at the store (ADR 018)
+
+### Built
+
+- The agent sends an `AgentStatus` message straight to Kafka every `StatusEverySeconds` (60 by
+  default, 5 in the demo, 0 for none), outside its outbox and only while Kafka answers, waiting at
+  most 5 s: events waiting, dead letters, when the oldest waiting event was stored. No event time
+  (`Outbox.Waiting`, `AgentStatus.cs`, `OutboxSender`).
+- The cloud stores it as an event of its own type; the health answer gives the latest (`agent`), and
+  the feeds leave it out. The page says "At the store: nothing waiting…" or "N events waiting…", and
+  "Not heard from the store's agent since …" once three intervals pass; it reads the panel every 30 s.
+- Tests: 3 sender, 1 outbox, 2 server, 1 alert rule (a status never moves the store's clock), 3 page;
+  the timer test also checks the timer stops once signed out. The real run: statuses off in runs
+  1–4, every 2 s in run 5 (38 checks); docker_check reads the status (28); the browser check stops
+  Kafka and waits for "Not heard" (8).
+
+### Measured
+
+- Mutations (21:45–22:10 EST): agent-status G1–G5, sender S1–S10, outbox G6 and B1–B28,
+  cloud-store-reader R1–R15, page-health HL1–HL5, page-dashboard D2–D11 and D13–D15: 77 of 77
+  caught, after the fixes below (G6 had survived).
+- Tests (21:45 EST, and after the two test fixes at 22:11 EST, same totals): `dotnet test` 331/331;
+  `pytest` 99/99; `npm test` 70/70; build 295.0 KiB; `npm audit` 0. `run_agent.py` (21:46:18–21:50:46 EST): 38/38; run 5's agent sent 31 statuses,
+  none with an event time, and the day's alerts still equalled run 4's. `docker_check.py`
+  (21:50:46–21:54:28 EST): 28/28; status last heard 14 s before the dashboard's clock; dashboard
+  peak 77 MiB. `demo_check.py` (21:54:28–21:57:37 EST): 8/8 in Chrome; Kafka stopped, the page said
+  "Not heard from the store's agent since 02:57 UTC (it reports every 5 s)"; 4.2 s evidence to
+  screen; 66 rings.
+
+### Learned
+
+- An event time on the status did worse than the false alerts predicted: stamped a week ahead, it
+  moved the store's clock, the rule judged the real day too old, and the day's missing export was
+  never raised.
+- A message sent on a timer can land beside a batch a test counts exactly; the real run's pause
+  checks count what Kafka wrote, so statuses stay off until run 5.
+
+### Broke and fixed
+
+- The status-clock test first found no alerts: its store had no clock. A sale at 22:30 gives it one.
+- Run 5's status check would have crashed on an empty answer; it now fails with a reason.
+- The status send repeats the sender's publish line, so the S5 planted bug matched twice and the
+  mutation tool stopped, skipping the targets after it. The pattern is exact now; those targets ran
+  again.
+- G6 survived: an outbox reporting the oldest of all its events, not of those waiting, passed the
+  test, since every event in it was stored at the same fake time. The test now moves the clock on
+  and sends the oldest, so the two answers differ.
+- D5's pattern no longer matched the page's cleanup. Fixed, and D15 added (the health timer left
+  running): first caught only by lint (an unused variable); written as a real slip would be, no
+  test caught it, so the timer test now signs out and checks no read follows.
 
 ---
 

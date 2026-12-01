@@ -30,7 +30,7 @@ function fakeApi(over: Partial<Api> = {}, reads: (Alert[] | "signed-out" | Promi
     signIn: vi.fn<Api["signIn"]>(async () => "ok" as SignInResult),
     signOut: vi.fn<Api["signOut"]>(async () => {}),
     coolers: vi.fn<Api["coolers"]>(async () => ({ limitC: 5, from: null, to: null, coolers: [] }) as Coolers),
-    health: vi.fn<Api["health"]>(async () => ({ now: "2026-11-30T19:00:00Z", feeds: [], quarantinedRows: 0, resolved: 0, reasons: [], rejected: [], deadLettered: 0 }) as Health),
+    health: vi.fn<Api["health"]>(async () => ({ now: "2026-11-30T19:00:00Z", feeds: [], quarantinedRows: 0, resolved: 0, reasons: [], rejected: [], deadLettered: 0, agent: null }) as Health),
     alerts: vi.fn<Api["alerts"]>(async () => {
       const next = reads.length > 1 ? reads.shift()! : reads[0]!;
       return next;
@@ -244,7 +244,7 @@ it("shows a cooler's name as text, and says so when the coolers could not be rea
 
 it("shows the data health in words, re-read on an events ring, with a hostile reason shown as text", async () => {
   const report: Health = {
-    now: "2026-11-30T19:12:05Z", quarantinedRows: 1, resolved: 0, rejected: [], deadLettered: 0,
+    now: "2026-11-30T19:12:05Z", quarantinedRows: 1, resolved: 0, rejected: [], deadLettered: 0, agent: null,
     feeds: [{ connector: "POS", records: 3, files: [{ outcome: "Processed", files: 1, reads: 1 }], lastReceivedAt: "2026-11-30T19:12:03Z", lastDelaySeconds: 2 }],
     reasons: [{ reason: "<img src=x onerror=alert(1)>", rows: 1, lastSource: "pos_bad.csv", lastRow: 4 }],
   };
@@ -259,4 +259,29 @@ it("shows the data health in words, re-read on an events ring, with a hostile re
   await vi.waitFor(() => expect(health).toHaveBeenCalledTimes(2));
   hub.ring("alerts");
   expect(health).toHaveBeenCalledTimes(2);
+});
+
+it("reads the health again every 30 s with no ring, so an agent gone quiet shows, and stops once signed out", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const quiet: Health = {
+      now: "2026-11-30T19:20:00Z", feeds: [], quarantinedRows: 0, resolved: 0, reasons: [], rejected: [], deadLettered: 0,
+      agent: { lastHeardAt: "2026-11-30T19:12:00Z", pending: 4, dead: 0, oldestStoredAt: null, everySeconds: 60 },
+    };
+    const health = vi.fn<Api["health"]>().mockResolvedValueOnce({ ...quiet, now: "2026-11-30T19:12:30Z" }).mockResolvedValue(quiet);
+    render(<App api={fakeApi({ health })} connect={fakeHub().connect} />);
+    expect(await screen.findByText(/^At the store: 4 events waiting to be sent\./)).toBeTruthy();
+
+    await act(async () => void vi.advanceTimersByTime(30_000));
+    expect(await screen.findByText(/^Not heard from the store's agent since 30 Nov, 19:12 UTC/)).toBeTruthy();
+    expect(health).toHaveBeenCalledTimes(2);
+
+    // Signed out, the dashboard has closed, and its timer with it.
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByLabelText("Access key")).toBeTruthy();
+    await act(async () => void vi.advanceTimersByTime(90_000));
+    expect(health).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
