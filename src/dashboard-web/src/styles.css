@@ -60,3 +60,7 @@ footer { max-width: 56rem; margin: 0 auto; padding: 0 1.2rem 2rem; font-size: 0.
 .chart .warm-alert { fill: #fde2e1; }
 .chart .tick { font-size: 11px; fill: #4a5565; }
 .legend { font-size: 0.85rem; color: #4a5565; }
+
+.health { background: #fff; border-radius: 10px; padding: 0.9rem 1.1rem; }
+.health ul { margin: 0.3rem 0; padding-left: 1.1rem; }
+.health .issues li { color: #8a4b00; }

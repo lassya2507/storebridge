@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, expect, it, vi } from "vitest";
 import type { Alert } from "./alerts";
 import type { Coolers } from "./coolers";
+import type { Health } from "./health";
 import type { Api, SignInResult } from "./api";
 import { App } from "./App";
 import type { Connect, LiveHandlers, LiveState } from "./live";
@@ -29,6 +30,7 @@ function fakeApi(over: Partial<Api> = {}, reads: (Alert[] | "signed-out" | Promi
     signIn: vi.fn<Api["signIn"]>(async () => "ok" as SignInResult),
     signOut: vi.fn<Api["signOut"]>(async () => {}),
     coolers: vi.fn<Api["coolers"]>(async () => ({ limitC: 5, from: null, to: null, coolers: [] }) as Coolers),
+    health: vi.fn<Api["health"]>(async () => ({ now: "2026-11-30T19:00:00Z", feeds: [], quarantinedRows: 0, resolved: 0, reasons: [], rejected: [], deadLettered: 0 }) as Health),
     alerts: vi.fn<Api["alerts"]>(async () => {
       const next = reads.length > 1 ? reads.shift()! : reads[0]!;
       return next;
@@ -238,4 +240,23 @@ it("shows a cooler's name as text, and says so when the coolers could not be rea
   render(<App api={fakeApi({ coolers: vi.fn<Api["coolers"]>(async () => Promise.reject(new Error("503"))) })} connect={fakeHub().connect} />);
   expect((await screen.findByRole("alert")).textContent).toBe("Could not read the coolers; showing what was last read.");
   expect(await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes")).toBeTruthy();
+});
+
+it("shows the data health in words, re-read on an events ring, with a hostile reason shown as text", async () => {
+  const report: Health = {
+    now: "2026-11-30T19:12:05Z", quarantinedRows: 1, resolved: 0, rejected: [], deadLettered: 0,
+    feeds: [{ connector: "POS", records: 3, files: [{ outcome: "Processed", files: 1, reads: 1 }], lastReceivedAt: "2026-11-30T19:12:03Z", lastDelaySeconds: 2 }],
+    reasons: [{ reason: "<img src=x onerror=alert(1)>", rows: 1, lastSource: "pos_bad.csv", lastRow: 4 }],
+  };
+  const health = vi.fn<Api["health"]>(async () => report);
+  const hub = fakeHub();
+  const { container } = render(<App api={fakeApi({ health })} connect={hub.connect} />);
+
+  expect(await screen.findByText(/3 records; 1 file read; last heard 30 Nov, 19:12 UTC, 2 s from the store to the cloud\./)).toBeTruthy();
+  expect(screen.getByText("1 × <img src=x onerror=alert(1)> (latest: pos_bad.csv, row 4)")).toBeTruthy();
+  expect(container.querySelector("img")).toBeNull();
+  hub.ring("events");
+  await vi.waitFor(() => expect(health).toHaveBeenCalledTimes(2));
+  hub.ring("alerts");
+  expect(health).toHaveBeenCalledTimes(2);
 });

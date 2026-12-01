@@ -206,6 +206,8 @@ public static class DashboardApp
             Results.Ok(await reader.AlertsAsync(StoreOf(user)!, ct).ConfigureAwait(false)));
         store.MapGet("/coolers", async (ClaimsPrincipal user, StoreReader reader, CancellationToken ct) =>
             Results.Ok(await reader.CoolersAsync(StoreOf(user)!, ct).ConfigureAwait(false)));
+        store.MapGet("/health", async (ClaimsPrincipal user, StoreReader reader, CancellationToken ct) =>
+            Results.Ok(await reader.HealthAsync(StoreOf(user)!, ct).ConfigureAwait(false)));
 
         // The live hub: a session, the API's limit, WebSockets only (the browser always sends Origin
         // on them; one transport, one path to test), and closed when the session ends.

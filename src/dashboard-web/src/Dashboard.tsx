@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { arrive, describe, keyOf, utcDayTime, type Alert } from "./alerts";
 import type { Api } from "./api";
 import { CoolerCharts } from "./CoolerCharts";
+import { DataHealth } from "./DataHealth";
+import type { Health } from "./health";
 import type { Coolers as CoolersView } from "./coolers";
 import { latest } from "./latest";
 import type { Connect, LiveState } from "./live";
@@ -28,6 +30,8 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
   const [failed, setFailed] = useState(false);
   const [coolers, setCoolers] = useState<CoolersView | null>(null);
   const [coolersFailed, setCoolersFailed] = useState(false);
+  const [health, setHealth] = useState<Health | null>(null);
+  const [healthFailed, setHealthFailed] = useState(false);
   const known = useRef<ReadonlySet<string> | null>(null);
   const freshNow = useRef<ReadonlySet<string>>(new Set());
   const signedOut = useRef(onSignedOut);
@@ -60,14 +64,26 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
       failed: () => setCoolersFailed(true),
       signedOut: leave,
     });
+    const readHealth = latest(() => api.health(store), {
+      show: (got) => {
+        setHealth(got);
+        setHealthFailed(false);
+      },
+      failed: () => setHealthFailed(true),
+      signedOut: leave,
+    });
     const readAll = () => {
       readAlerts();
       readCoolers();
+      readHealth();
     };
     const connection = connect({
       changed: (panel) => {
         if (panel === "alerts") readAlerts();
-        if (panel === "events") readCoolers();
+        if (panel === "events") {
+          readCoolers();
+          readHealth();
+        }
       },
       connected: readAll,
       state: setLive,
@@ -148,6 +164,15 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
             </p>
           )}
           <CoolerCharts view={coolers} alerts={alerts ?? []} />
+        </section>
+        <section aria-labelledby="health-heading">
+          <h2 id="health-heading">Data health</h2>
+          {healthFailed && (
+            <p role="alert" className="error">
+              Could not read the data health; showing what was last read.
+            </p>
+          )}
+          <DataHealth health={health} />
         </section>
       </main>
       <footer>Times are in UTC.{readAt && ` Last read ${utcDayTime(readAt)}.`}</footer>

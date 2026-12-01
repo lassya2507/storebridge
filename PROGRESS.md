@@ -2,16 +2,57 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** item 6 slice **c**, the data-health panel: files read, rows quarantined and why, how
-fresh each feed is, events waiting at the edge. Propose first how the agent's backlog reaches the
-cloud (it is only in the agent's outbox today). Then d (sales per half hour). Check CI's "Build and
-test" is green again: a4's run failed on the flaky listener test fixed in this slice. Later, if
+**Next step:** item 6 slice **c2**, events waiting at the store, once its design is agreed (proposed
+2026-11-30: the agent sends an `AgentStatus` message straight to Kafka every 60 s, outside its
+outbox, so an outage shows as "not heard since" and the first status after it shows the real
+backlog; no event time, so the store's clock never moves). Then d (sales per half hour). Later, if
 wanted: shorten run 5 (1 min 16 s of the real run).
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Mon Nov 30, 2026 (night) — item 6c1: the data-health panel
+
+### Built
+
+- `GET /api/stores/{storeId}/health` (`StoreReader.HealthAsync`), the last 24 hours of the cloud's
+  clock: per feed its records, its files by outcome (files and reads), when last heard and how long
+  that event took from the agent to the cloud; rows set aside by reason (ten, each cut to 200
+  characters, with the latest file and row, never the content); the cloud's refusals; dead letters.
+- The page: `health.ts` (the words), `DataHealth.tsx`; re-read on an `events` ring. Times shown as
+  times, never "ago".
+- Tests: 2 server (`DashboardTests.Health.cs`), 12 page. Mutations R9–R13, I7–I8, D13, HL1–HL4; D11
+  follows the moved line. docker_check reads the health answer; the browser check (7 checks) reads
+  the panel.
+
+### Measured
+
+- Mutations (19:16–19:43 EST): 36 of 36 (page-health, page-dashboard, page-api, cloud-store-reader),
+  cloud-dashboard 31 of 31; page-health again after the wording fix: 4 of 4.
+- Tests (19:43 EST): `dotnet test` 324/324; `pytest` 99/99; `npm test` 67/67; build 294.0 KiB; `npm
+  audit` 0. `run_agent.py` (19:43:58–19:48:30 EST): 37/37. `docker_check.py` (19:48:30–19:52:09
+  EST): 27/27; health 602 bytes: POS 9,214 records from 29 files, Cooler 2,898 from 2, Scheduling
+  17, nothing set aside. `demo_check.py` (19:52:09–19:54:53 EST): 7/7 in Chrome; 4.5 s evidence to
+  screen; 39 rings.
+- CI on slice b (`f515b4e`, 19:10–19:16 EST): 6 of 6 green, "Build and test" again.
+
+### Learned
+
+- The cloud rejects an event whose body names another store than its envelope (`Envelope.cs`, line
+  118): a test that put STORE-001 in STORE-002's events found it.
+- Reading the page in a real browser finds words a unit test does not question: "no files" under
+  Scheduling, an API.
+
+### Broke and fixed
+
+- The health tests' helpers hard-coded STORE-001 inside the event body; STORE-002's events were
+  rightly rejected. The helpers take the store.
+- Every health query got both parameters, padded with `AND $2 > 0`; each now gets only its own.
+- "Scheduling: 17 records; no files": a feed with no files now says nothing about files.
 
 ---
 

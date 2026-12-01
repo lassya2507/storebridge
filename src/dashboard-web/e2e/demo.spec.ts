@@ -66,13 +66,18 @@ test("a store manager watches the day's alerts arrive", async ({ page }) => {
   const coolerText = await coolerSentence.textContent();
   const linePoints = (await page.locator("li.cooler svg polyline.temperature").first().getAttribute("points"))?.split(" ").length ?? 0;
 
+  // The data-health panel (item 6c): the till's line counts its files, and nothing is set aside.
+  const tillLine = page.locator(".health .feeds li").filter({ hasText: /^Till exports:/ });
+  await expect(tillLine).toContainText(/\d+ files read/, { timeout: 60_000 });
+  const healthText = await page.locator(".health").textContent();
+
   const other = await page.request.get("/api/stores/STORE-002/alerts"); // with this session's cookie
   const own = await page.request.get("/api/stores/STORE-001/alerts");
   const csp = await page.evaluate(() => window.cspViolations);
   const coolers = await page.request.get("/api/stores/STORE-001/coolers");
   const result = {
     opened, seen, csp, refused, sockets, polled, other: other.status(), alertsBytes: (await own.body()).length,
-    coolerText, linePoints, coolersBytes: (await coolers.body()).length,
+    coolerText, linePoints, coolersBytes: (await coolers.body()).length, healthText,
   };
   console.log(`DEMO_RESULT ${JSON.stringify(result)}`);
 

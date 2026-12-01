@@ -2,6 +2,7 @@
 // script can read it (HttpOnly). Nothing is kept in localStorage.
 import type { Alert } from "./alerts";
 import type { Coolers } from "./coolers";
+import type { Health } from "./health";
 
 export type SignInResult = "ok" | "refused" | "too-many" | "failed";
 
@@ -14,6 +15,8 @@ export interface Api {
   alerts(store: string): Promise<Alert[] | "signed-out">;
   /** The store's coolers over the 24 hours up to its latest reading; "signed-out" when the session has ended. */
   coolers(store: string): Promise<Coolers | "signed-out">;
+  /** What reached the cloud from the store's feeds over the last 24 hours; "signed-out" when the session has ended. */
+  health(store: string): Promise<Health | "signed-out">;
 }
 
 const json = { "Content-Type": "application/json", Accept: "application/json" };
@@ -59,5 +62,16 @@ export const httpApi: Api = {
       throw new Error("coolers: not a cooler list");
     }
     return body as Coolers;
+  },
+
+  async health(store) {
+    const r = await fetch(`/api/stores/${encodeURIComponent(store)}/health`, { headers: json });
+    if (r.status === 401) return "signed-out";
+    if (!r.ok) throw new Error(`health: ${r.status}`);
+    const body: unknown = await r.json();
+    if (typeof body !== "object" || body === null || !Array.isArray((body as { feeds?: unknown }).feeds)) {
+      throw new Error("health: not a health report");
+    }
+    return body as Health;
   },
 };

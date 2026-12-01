@@ -98,6 +98,10 @@ check("demo: another store's alerts refused to the signed-in browser", result.ge
 check("demo: the cooler chart drawn in Chrome, its sentence showing COOLER-01's warm spell",
       "at or above 5 °C in" in (result.get("coolerText") or "") and result.get("linePoints", 0) > 100,
       f"{result.get('coolerText')!r}; {result.get('linePoints')} points drawn; coolers answer {result.get('coolersBytes')} bytes")
+health_text = result.get("healthText") or ""
+check("demo: the data-health panel says what each feed delivered, and that nothing was set aside",
+      "Till exports:" in health_text and "Cooler sensors:" in health_text and "Nothing set aside, refused or given up." in health_text,
+      health_text[:400] or "no panel text")
 
 # Evidence written to alert on screen, for the warm cooler: the first tick that wrote readings up to
 # the reading that raised it, against when the browser first showed it.

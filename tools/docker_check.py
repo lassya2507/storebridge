@@ -228,6 +228,9 @@ other = http("GET", "/api/stores/STORE-002/alerts", cookie=cookie)[0]
 coolers_status, _, coolers_body = http("GET", "/api/stores/STORE-001/coolers", cookie=cookie)
 coolers = json.loads(coolers_body)["coolers"] if coolers_status == 200 else []
 buckets = {c["assetId"]: len(c["buckets"]) for c in coolers}
+health_status, _, health_body = http("GET", "/api/stores/STORE-001/health", cookie=cookie)
+health = json.loads(health_body) if health_status == 200 else {}
+feeds = {f["connector"]: (f["records"], {o["outcome"]: o["files"] for o in f["files"]}) for f in health.get("feeds", [])}
 foreign = http("POST", "/api/session", b"{}", headers={"Content-Type": "application/json", "Origin": "http://evil.example"})[0]
 too_big = http("POST", "/api/session", b"{" + b" " * (100 * 1024) + b"}", headers={"Content-Type": "application/json"})[0]
 check("dashboard: the page on 127.0.0.1:8080 under its Content Security Policy; a sign-in opens STORE-001's alerts and coolers, "
@@ -236,10 +239,13 @@ check("dashboard: the page on 127.0.0.1:8080 under its Content Security Policy; 
       and cookie is not None and "httponly" in set_cookie.lower() and "samesite=strict" in set_cookie.lower()
       and alerts_status == 200 and {a["rule"] for a in alerts} >= {"cooler_warm", "missing_export"}
       and other == 404 and foreign == 403 and too_big == 413
-      and set(buckets) == {"COOLER-01", "COOLER-02"} and all(n >= 280 for n in buckets.values()),
+      and set(buckets) == {"COOLER-01", "COOLER-02"} and all(n >= 280 for n in buckets.values())
+      and feeds.get("POS") == (expected["POS"][1], {"Processed": expected["POS"][0]}) and feeds.get("Cooler", (0,))[0] == expected["Cooler"][1]
+      and "Scheduling" in feeds and health.get("quarantinedRows") == 0 and health.get("rejected") == [],
       f"page {page_status}, script {script_status}; alerts {alerts_status}: {len(alerts)} alerts in {len(alerts_body):,} bytes "
       f"({', '.join(sorted(a['rule'] + ' ' + a['assetId'] for a in alerts))}); other store {other}, foreign Origin {foreign}, "
-      f"100 KB body {too_big}; coolers {coolers_status}: {buckets} five-minute buckets in {len(coolers_body):,} bytes")
+      f"100 KB body {too_big}; coolers {coolers_status}: {buckets} five-minute buckets in {len(coolers_body):,} bytes; health {health_status}: {feeds}, "
+      f"{health.get('quarantinedRows')} set aside, in {len(health_body):,} bytes")
 # Once the edge marks an event sent, Kafka holds the only copy until the cloud stores it (ADR 013).
 described = sh("docker", "run", "--rm", "--network", "storebridge_default", "--entrypoint", "/opt/kafka/bin/kafka-configs.sh",
                kafka_image, "--bootstrap-server", "kafka:19092", "--entity-type", "topics", "--entity-name", "store-events",

@@ -27,6 +27,24 @@ public sealed record CoolersView(decimal LimitC, DateTimeOffset? From, DateTimeO
 /// one transaction scoped to one store (<see cref="StoreScope"/>), so PostgreSQL itself returns only
 /// that store's rows: the queries have no <c>WHERE store_id</c> of their own (ADR 016, decision 2).
 /// </summary>
+/// <summary>What became of one feed's files: by outcome, how many files and how many reads (a growing log is read again).</summary>
+public sealed record FileOutcomes(string Outcome, int Files, int Reads);
+
+/// <summary>One feed (the till, the coolers, scheduling): what reached the cloud, and when it last did.</summary>
+/// <param name="LastDelaySeconds">From the agent storing the latest event to the cloud storing it.</param>
+public sealed record FeedHealth(string Connector, int Records, IReadOnlyList<FileOutcomes> Files, DateTimeOffset LastReceivedAt, double LastDelaySeconds);
+
+/// <summary>Rows set aside for one reason: how many, and the latest file and row (never the row's content).</summary>
+public sealed record QuarantineReason(string Reason, int Rows, string LastSource, int? LastRow);
+
+/// <summary>Messages the cloud refused for one reason (ADR 013).</summary>
+public sealed record RejectedReason(string Reason, int Messages);
+
+/// <summary>The data-health panel: everything over the last <see cref="StoreReader.HealthHours"/> hours of the cloud's clock.</summary>
+public sealed record HealthView(
+    DateTimeOffset Now, IReadOnlyList<FeedHealth> Feeds, int QuarantinedRows, int Resolved, IReadOnlyList<QuarantineReason> Reasons,
+    IReadOnlyList<RejectedReason> Rejected, int DeadLettered);
+
 public sealed class StoreReader(NpgsqlDataSource reader, decimal coolerLimitC = 5.0m)
 {
     /// <summary>How far back the cooler chart reaches from the store's latest reading.</summary>
@@ -109,6 +127,76 @@ public sealed class StoreReader(NpgsqlDataSource reader, decimal coolerLimitC = 
             latest = row.GetFieldValue<DateTimeOffset>(5);
         }
         return new CoolersView(coolerLimitC, latest?.AddHours(-CoolerHours), latest, coolers);
+    }, ct);
+
+    /// <summary>The data-health panel's window, on the cloud's clock: what reached the cloud recently.</summary>
+    public const int HealthHours = 24;
+
+    /// <summary>The most quarantine reasons listed, the most common first; a reason is cut to 200 characters.</summary>
+    public const int ReasonLimit = 10;
+
+    /// <summary>
+    /// What reached the cloud for this store over the last <see cref="HealthHours"/> hours: per feed,
+    /// its records, its files by outcome, and when it was last heard; the rows set aside, by reason;
+    /// the messages the cloud refused; the agent's dead letters. Counts and names only, never a row's content.
+    /// </summary>
+    public Task<HealthView> HealthAsync(string storeId, CancellationToken ct) => InStoreAsync(storeId, async (connection, tx) =>
+    {
+        // $1 is the window in hours; $2, where a query has one, the most rows it returns.
+        async Task<List<T>> Rows<T>(string sql, Func<NpgsqlDataReader, T> read, bool windowed = true, bool limited = false)
+        {
+            await using var command = new NpgsqlCommand(sql, connection, tx);
+            if (windowed)
+            {
+                command.Parameters.Add(new NpgsqlParameter { Value = HealthHours });
+            }
+            if (limited)
+            {
+                command.Parameters.Add(new NpgsqlParameter { Value = ReasonLimit });
+            }
+            await using var row = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            var list = new List<T>();
+            while (await row.ReadAsync(ct).ConfigureAwait(false))
+            {
+                list.Add(read(row));
+            }
+            return list;
+        }
+
+        const string Recent = "received_at > now() - make_interval(hours => $1)";
+        var now = (await Rows("SELECT now()", r => r.GetFieldValue<DateTimeOffset>(0), windowed: false))[0];
+        var files = await Rows($"""
+            SELECT connector, coalesce(data->>'Outcome', '?'), count(DISTINCT source)::int, count(*)::int
+            FROM events WHERE type = 'FileReceived' AND {Recent}
+            GROUP BY 1, 2 ORDER BY 1, 2
+            """, r => (Connector: r.GetString(0), Outcome: new FileOutcomes(r.GetString(1), r.GetInt32(2), r.GetInt32(3))));
+        var feeds = await Rows($"""
+            SELECT connector,
+                   count(*) FILTER (WHERE type NOT IN ('FileReceived', 'Quarantined', 'Resolved', 'DeadLettered'))::int,
+                   max(received_at),
+                   extract(epoch FROM (array_agg(received_at - stored_at ORDER BY received_at DESC, key))[1])::float8
+            FROM events WHERE {Recent}
+            GROUP BY connector ORDER BY connector
+            """, r => new FeedHealth(r.GetString(0), r.GetInt32(1),
+                files.Where(f => f.Connector == r.GetString(0)).Select(f => f.Outcome).ToList(),
+                r.GetFieldValue<DateTimeOffset>(2), r.GetDouble(3)));
+        var reasons = await Rows($"""
+            SELECT left(coalesce(data->>'Reason', '?'), 200) AS reason, count(*)::int,
+                   (array_agg(source ORDER BY received_at DESC, key))[1],
+                   (array_agg(CASE WHEN jsonb_typeof(data->'Row') = 'number' THEN (data->>'Row')::int END ORDER BY received_at DESC, key))[1]
+            FROM events WHERE type = 'Quarantined' AND coalesce(data->>'Part', '1') = '1' AND {Recent}
+            GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT $2
+            """, r => new QuarantineReason(r.GetString(0), r.GetInt32(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetInt32(3)), limited: true);
+        var counts = (await Rows($"""
+            SELECT count(*) FILTER (WHERE type = 'Quarantined' AND coalesce(data->>'Part', '1') = '1')::int,
+                   count(*) FILTER (WHERE type = 'Resolved')::int,
+                   count(*) FILTER (WHERE type = 'DeadLettered')::int
+            FROM events WHERE {Recent}
+            """, r => (Quarantined: r.GetInt32(0), Resolved: r.GetInt32(1), Dead: r.GetInt32(2))))[0];
+        var rejected = await Rows($"""
+            SELECT left(reason, 200), count(*)::int FROM rejected WHERE {Recent} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT $2
+            """, r => new RejectedReason(r.GetString(0), r.GetInt32(1)), limited: true);
+        return new HealthView(now, feeds, counts.Quarantined, counts.Resolved, reasons, rejected, counts.Dead);
     }, ct);
 
     private async Task<T> InStoreAsync<T>(string storeId, Func<NpgsqlConnection, NpgsqlTransaction, Task<T>> read, CancellationToken ct)

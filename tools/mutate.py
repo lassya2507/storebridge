@@ -435,7 +435,8 @@ TARGETS = {
         "D2 a ring not re-read": ('if (panel === "alerts") readAlerts();', 'if (panel === "never") readAlerts();'),
         "D3 any panel's ring re-reads the alerts": ('if (panel === "alerts") readAlerts();', "readAlerts();"),
         "D4 no re-read after a reconnect": ("      connected: readAll,", "      connected: () => {},"),
-        "D11 an events ring does not re-read the coolers": ('        if (panel === "events") readCoolers();\n', ""),
+        "D11 an events ring does not re-read the coolers": ("          readCoolers();\n          readHealth();\n        }", "          readHealth();\n        }"),
+        "D13 an events ring does not re-read the data health": ("          readCoolers();\n          readHealth();\n        }", "          readCoolers();\n        }"),
         "D5 the live connection left open": ("    return () => void connection.stop();", "    return () => {};"),
         "D6 a cut-off page never asks if the session ended": (
             'if (live !== "reconnecting" && live !== "offline") return;', 'if (live !== "never") return;'),
@@ -455,6 +456,12 @@ TARGETS = {
             'a.rule === "cooler_warm" && a.assetId === c.assetId', 'a.rule === "cooler_warm"'),
         "K4 the limit line at the wrong height": ("limitY: round(y(view.limitC)),", "limitY: round(y(view.limitC + 1)),"),
     }),
+    "page-health": ("src/dashboard-web/src/health.ts", "npm:test", {
+        "HL1 a log read again shown as read once": ("reads > n ? `", "false ? `"),
+        "HL2 the cloud's refusals not listed": ("  for (const r of h.rejected) lines.push(", "  for (const r of [] as typeof h.rejected) lines.push("),
+        "HL3 dead letters not listed": ("if (h.deadLettered > 0) lines.push(", "if (h.deadLettered > 1e9) lines.push("),
+        "HL4 minutes shown as seconds": ("if (seconds < 120) return", "if (seconds < 7_200) return"),
+    }),
     "page-signin": ("src/dashboard-web/src/SignIn.tsx", "npm:test", {
         "S1 the typed store trusted over the server's": ("if (session) onSignedIn(session);", "if (session) onSignedIn(store.trim());"),
         "S2 the key kept after a refusal": ('    setKey("");\n', ""),
@@ -465,6 +472,9 @@ TARGETS = {
         "I2 a signed-out session read as an error": ("    if (r.status === 401) return null;\n", ""),
         "I3 the store put in the address unescaped": ("${encodeURIComponent(store)}/alerts", "${store}/alerts"),
         "I5 the store put in the coolers' address unescaped": ("${encodeURIComponent(store)}/coolers", "${store}/coolers"),
+        "I7 the store put in the health address unescaped": ("${encodeURIComponent(store)}/health", "${store}/health"),
+        "I8 a refused health read taken as an error": (
+            '    if (r.status === 401) return "signed-out";\n    if (!r.ok) throw new Error(`health:', '    if (!r.ok) throw new Error(`health:'),
         "I4 a refused read taken as an error, not a sign-out": (
             '    if (r.status === 401) return "signed-out";\n    if (!r.ok) throw new Error(`alerts:', '    if (!r.ok) throw new Error(`alerts:'),
         "I6 a refused coolers read taken as an error": (
@@ -640,6 +650,14 @@ TARGETS = {
             "max(r.value) FILTER (WHERE r.metric = 'air_temperature_c')", "avg(r.value) FILTER (WHERE r.metric = 'air_temperature_c')"),
         "R6 reported defrosts not shown": ("coalesce(bool_or(r.value = 1) FILTER", "coalesce(bool_or(false) FILTER"),
         "R7 every reading, not the last 24 hours": ("WHERE r.at > c.latest - make_interval(hours => $1)", "WHERE $1 > 0"),
+        "R9 a row stored in parts counted once a part": (
+            "count(*) FILTER (WHERE type = 'Quarantined' AND coalesce(data->>'Part', '1') = '1')::int", "count(*) FILTER (WHERE type = 'Quarantined')::int"),
+        "R10 every day, not the last 24 hours": ('const string Recent = "received_at > now() - make_interval(hours => $1)";', 'const string Recent = "$1 > 0";'),
+        "R11 a log read again counted as more files": ("count(DISTINCT source)::int, count(*)::int", "count(*)::int, count(*)::int"),
+        "R12 file receipts and quarantine notes counted as records": (
+            "count(*) FILTER (WHERE type NOT IN ('FileReceived', 'Quarantined', 'Resolved', 'DeadLettered'))::int", "count(*)::int"),
+        "R13 a row's content in its reason": (
+            "left(coalesce(data->>'Reason', '?'), 200)", "left(coalesce(data->>'Reason', '?') || ' ' || coalesce(data->>'Content', ''), 200)"),
         "R8 a value that is not a number reaches the cast": (
             "CASE WHEN jsonb_typeof(data->'Value') = 'number' THEN (data->'Value')::numeric END AS value", "(data->'Value')::numeric AS value"),
     }),

@@ -66,3 +66,13 @@ it("reads the store's coolers at its own escaped address; a refused read means s
   answer(200, [1, 2]);
   await expect(httpApi.coolers("STORE-001")).rejects.toThrow("not a cooler list");
 });
+
+it("reads the store's data health at its own escaped address; a refused read means signed out; anything else is checked", async () => {
+  const fetch = answer(200, { feeds: [] });
+  expect(await httpApi.health("STORE/1")).toEqual({ feeds: [] });
+  expect(fetch.mock.calls[0]![0]).toBe("/api/stores/STORE%2F1/health");
+  answer(401);
+  expect(await httpApi.health("STORE-001")).toBe("signed-out");
+  answer(200, []);
+  await expect(httpApi.health("STORE-001")).rejects.toThrow("not a health report");
+});
