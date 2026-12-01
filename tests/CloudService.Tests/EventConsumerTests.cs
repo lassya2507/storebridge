@@ -106,6 +106,39 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
             source.Log.Where(e => e.StartsWith("done", StringComparison.Ordinal) || e.StartsWith("rules", StringComparison.Ordinal)));
     }
 
+    /// <summary>
+    /// A batch is marked done before its rules run, so a stop right then lets them finish: the alerts for
+    /// what is stored do not wait for the next start. Rules that hang are cut off, so the stop still ends.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task A_stop_while_the_rules_run_lets_them_finish_and_cuts_off_rules_that_hang()
+    {
+        var source = new FakeSource([Messages.Event("STORE-001", "a", 0)]);
+        var rules = new SlowRules(source);
+        using (var consumer = new EventConsumer(source, new FlakyStore(source, failures: 0), rules, 500, _time, NullLogger.Instance))
+        {
+            await consumer.StartAsync(TestContext.Current.CancellationToken);
+            await Drive(() => rules.Started);
+            var stopping = consumer.StopAsync(Ct);
+            _time.Advance(EventConsumer.RulesOnStop - TimeSpan.FromSeconds(1));
+            Assert.False(rules.Cancelled); // still let to finish
+            rules.Finish();
+            await stopping;
+        }
+        Assert.Equal(["store 0", "done 0", "rules everywhere", "close"], source.Log.Where(e => e is not ("next" or "next (empty)")));
+
+        var hung = new SlowRules(source);
+        using (var consumer = new EventConsumer(new FakeSource([Messages.Event("STORE-001", "b", 1)]), new FlakyStore(source, failures: 0), hung, 500, _time, NullLogger.Instance))
+        {
+            await consumer.StartAsync(Ct);
+            await Drive(() => hung.Started);
+            var stopping = consumer.StopAsync(Ct);
+            _time.Advance(EventConsumer.RulesOnStop);
+            await stopping; // ends, the rules cut off
+        }
+        Assert.True(hung.Cancelled);
+    }
+
     /// <summary>Moves the fake clock a second at a time, so the consumer's pauses pass, until the condition holds.</summary>
     private async Task Drive(Func<bool> done)
     {
@@ -162,6 +195,34 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
             }
             source.Record($"rules {where}");
             return Task.FromResult(0);
+        }
+    }
+
+    /// <summary>Rules that run until the test lets them finish, or their token is cancelled.</summary>
+    private sealed class SlowRules(FakeSource source) : IAlertRules
+    {
+        private readonly TaskCompletionSource _finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile bool _started, _cancelled;
+
+        public bool Started => _started;
+        public bool Cancelled => _cancelled;
+
+        public void Finish() => _finish.TrySetResult();
+
+        public async Task<int> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct)
+        {
+            _started = true;
+            try
+            {
+                await _finish.Task.WaitAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                _cancelled = true;
+                throw;
+            }
+            source.Record($"rules {(stores is null ? "everywhere" : string.Join(",", stores.Order()))}");
+            return 1;
         }
     }
 

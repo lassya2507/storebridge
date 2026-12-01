@@ -410,7 +410,7 @@ public sealed class Outbox : IDisposable
         using var insert = new EventInsert(_connection, tx, Now());
         insert.Add(key, connector, FileReceivedType, source, JsonSerializer.Serialize(new FileReceivedEvent(
             _storeId, source, entry.Outcome.ToString(), read?.Records.Count ?? 0, read?.Quarantined.Count ?? 0,
-            entry.SizeBytes, entry.LastWriteUtc)));
+            entry.SizeBytes, entry.LastWriteUtc, entry.IsFinal ? null : Shorten(entry.Detail))));
     }
 
     private void AddLedgerEntry(SqliteTransaction tx, string connector, LedgerEntry entry)
@@ -538,8 +538,15 @@ public sealed class Outbox : IDisposable
     /// A file the agent recorded: its outcome, and how many lines and quarantined rows this read
     /// stored (0 and 0 for a header-only export). Never its content.
     /// </summary>
+    /// <param name="Detail">For a file not read, why, as the agent logged it (a missing column, the size limit), so the
+    /// alert can say: at most <see cref="DetailLimit"/> characters. Null for a file read.</param>
     private sealed record FileReceivedEvent(
-        string StoreId, string Source, string Outcome, int Lines, int Quarantined, long SizeBytes, DateTime LastWriteUtc);
+        string StoreId, string Source, string Outcome, int Lines, int Quarantined, long SizeBytes, DateTime LastWriteUtc, string? Detail);
+
+    /// <summary>The most characters of a reason a file was not read that go to the cloud.</summary>
+    public const int DetailLimit = 300;
+
+    private static string? Shorten(string? detail) => detail is { Length: > DetailLimit } ? detail[..DetailLimit] : detail;
 }
 
 /// <summary>One file-drop connector's part of the outbox: its ledger entries and its events.</summary>

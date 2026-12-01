@@ -1069,3 +1069,30 @@ one taught three more things:
   showed 7.1.0 fixed it, 7.1.1 fixed a second injection found the same day, and 7.1.2 a regression,
   so 7.1.2, not the first fixed version. A burst of new releases is also what a hijacked package
   looks like, which is why the 7-day rule exists and why the exception needs that evidence.
+
+### The till's own faults, through the real run (Must tier)
+
+- **A file the till leaves cut off mid-row.** The agent waits for a file to stop changing, and a file
+  without a final newline waits longer still (10 s in the real run, 5 minutes by default). Then it
+  stores the complete rows and sets the cut row aside, and when the till finishes the row, it reads
+  the file again: only the new rows are stored, and the cut row is marked resolved. The real run
+  stalls a till mid-row and finishes it later; every row arrives once.
+- **A column renamed by a till update.** The agent refuses the file whole instead of guessing which
+  column holds the price, and says which column is missing. The cloud raises "file not read" with
+  that reason. Once the store's IT maps the new name in configuration and restarts the agent, the
+  agent tries the refused file again by itself (it retries every file it did not read after a
+  restart, because configuration only changes across one), so nothing needs resending.
+- **The test was wrong, not the agent.** The first version of the check had the till resend the
+  file; the agent had already read the refused one after its restart, so the resent copy was
+  rightly a duplicate. The real run showed the better behaviour, and the check now expects it.
+- **The last batch before a stop.** With the till's faults in the day, their alerts were missing
+  from the real run, yet the rules found them when given the very same events. The run stops the
+  cloud as soon as it has stored everything, and the cloud stores a batch, marks it done, then runs
+  the rules: the stop cut the rules short. Nothing was lost (the rules run everywhere at startup),
+  but the alerts waited for the next start while their events already showed. A stop now gives the
+  rules up to 5 s to finish. It hid until now because the day's last batch never held an alert.
+- **Replay the evidence before you guess.** Feeding the agent's own stored events into a test
+  database showed in a minute that the rules were right and the timing was wrong.
+- **A guard no test can tell apart is not paying for itself.** A check on the time zone's name before
+  looking it up survived its planted bug: .NET's lookup already refuses a name that is a path. The
+  check went; the test that sends `../../../etc/passwd` stayed, so CI on Linux proves it too.

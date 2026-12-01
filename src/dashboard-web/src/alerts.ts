@@ -86,7 +86,9 @@ export function describe(a: Alert): Described {
     case "file_not_read": {
       const outcome = text(a.detail, "outcome");
       const [why, check] = NOT_READ[outcome] ?? [`The agent recorded it as ${outcome}.`, "Check the file and the agent's log."];
-      return { title: `${a.assetId} arrived but was not read`, detail: `${why} None of its rows are in the cloud.`, check };
+      const reason = field(a.detail, "reason");
+      const said = typeof reason === "string" && reason !== "" ? ` The agent's reason: ${reason}.` : "";
+      return { title: `${a.assetId} arrived but was not read`, detail: `${why}${said} None of its rows are in the cloud.`, check };
     }
     case "rows_quarantined":
       return {

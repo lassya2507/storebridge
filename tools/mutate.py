@@ -197,6 +197,8 @@ TARGETS = {
         "B27 a retry after a restart announced again": (
             "entry.Sha256 ?? \"\", entry.Outcome.ToString()));",
             "entry.Sha256 ?? \"\", entry.Outcome.ToString(), entry.RecordedAtUtc.ToString(\"O\", CultureInfo.InvariantCulture)));"),
+        "B29 a file not read sends no reason": ("entry.IsFinal ? null : Shorten(entry.Detail)", "null"),
+        "B30 a long reason sent whole": ("detail is { Length: > DetailLimit } ? detail[..DetailLimit] : detail", "detail"),
         "B28 quarantined rows counted as lines": (
             "read?.Records.Count ?? 0, read?.Quarantined.Count ?? 0,", "(read?.Records.Count + read?.Quarantined.Count) ?? 0, read?.Quarantined.Count ?? 0,"),
     }),
@@ -440,6 +442,7 @@ TARGETS = {
         "U3 a text or infinite number shown as a number": (
             "typeof v === \"number\" && Number.isFinite(v) ? String(v)", "v !== undefined && v !== null ? String(v)"),
         "U4 the limit read from the wrong field": ('num(a.detail, "limit_c")', 'num(a.detail, "defrost_max_minutes")'),
+        "U6 the agent's reason a file was not read left out": ('typeof reason === "string" && reason !== ""', 'typeof reason === "number"'),
         "U5 times in the machine's own zone": (
             'new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", hour: "2-digit"', 'new Intl.DateTimeFormat("en-GB", { hour: "2-digit"'),
     }),
@@ -751,17 +754,20 @@ TARGETS = {
         "N2 a failed batch skipped": (
             "await Task.Delay(pause, _time, stoppingToken).ConfigureAwait(false);\n                continue;", "_source.Done(batch);\n                return;"),
         "N3 not closed on stop": ("            _source.Close();\n", ""),
+        "N8 a stop cuts the rules short": ("stoppingToken.Register(() => rules.CancelAfter(RulesOnStop));", "stoppingToken.Register(rules.Cancel);"),
+        "N9 rules that hang hold up a stop": ("stoppingToken.Register(() => rules.CancelAfter(RulesOnStop));", "stoppingToken.Register(() => { });"),
         "N4 a turn may run on the thread that ended a pause": ("                await Task.Yield();\n", ""),
         "N5 the rules not run at startup": ("for (var first = true;", "for (var first = false;"),
         "N6 a failed run forgets what was due": (
-            "        catch (NpgsqlException e) when (!stoppingToken.IsCancellationRequested)\n        {\n            _logger.LogWarning(\"Alert rules",
-            "        catch (NpgsqlException e) when (!stoppingToken.IsCancellationRequested)\n        {\n            _rulesDueEverywhere = false;\n            _rulesDue.Clear();\n            _logger.LogWarning(\"Alert rules"),
+            "        catch (NpgsqlException e) when (!rules.IsCancellationRequested)\n        {\n            _logger.LogWarning(\"Alert rules",
+            "        catch (NpgsqlException e) when (!rules.IsCancellationRequested)\n        {\n            _rulesDueEverywhere = false;\n            _rulesDue.Clear();\n            _logger.LogWarning(\"Alert rules"),
         "N7 a failed rule stops the consumer": (
-            "        catch (NpgsqlException e) when (!stoppingToken.IsCancellationRequested)\n        {\n            _logger.LogWarning(\"Alert rules",
-            "        catch (NpgsqlException e) when (stoppingToken.IsCancellationRequested)\n        {\n            _logger.LogWarning(\"Alert rules"),
+            "        catch (NpgsqlException e) when (!rules.IsCancellationRequested)\n        {\n            _logger.LogWarning(\"Alert rules",
+            "        catch (NpgsqlException e) when (rules.IsCancellationRequested)\n        {\n            _logger.LogWarning(\"Alert rules"),
     }),
     "cloud-rules": ("src/CloudService/Alerts/AlertRules.cs", "AlertRulesTests", {
         "A1 warm means above the limit, not at it": (">= $2 AS warm", "> $2 AS warm"),
+        "A24 the agent's reason a file was not read left out": ("'connector', connector, 'reason', left(data->>'Detail', 200))", "'connector', connector)"),
         "A2 a minute more than N needed": (
             "), interval '0') >= make_interval(mins => $3::int)", "), interval '0') > make_interval(mins => $3::int)"),
         "A3 a cold reading does not start the count again": ("count(*) FILTER (WHERE NOT warm)", "count(*) FILTER (WHERE false)"),

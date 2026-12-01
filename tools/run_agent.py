@@ -16,6 +16,13 @@ cancelled and the till resends an export. Then a fresh API comes back, knowing n
 it issued before. Two till files nobody designed for are in the day: a quote that never closes,
 mid-file, and a line of 3,000,000 characters.
 
+Run 2b is the till's own faults. A till stalls mid-row for longer than the agent waits: the agent
+stores the complete rows and sets the cut row aside, and when the till finishes the row, the agent
+reads it once and marks it resolved. A till update renames a column: the agent refuses the file
+whole and names the column. In run 2c the store's IT has mapped the new name in the agent's
+configuration and restarted it: the agent tries the refused file again, as it does every file it
+did not read after a restart, and stores every row once.
+
 Run 3 takes Kafka away while the agent runs: stopped (its port refuses connections), back, then
 paused (its port still accepts, and nothing answers: a dead Wi-Fi link). While Kafka is paused the
 agent is killed with SIGKILL with a batch on the wire, which Kafka writes once it wakes: in Kafka,
@@ -88,6 +95,12 @@ BAD_QUOTE, LONG_LINE = "pos_bad_quote.csv", "pos_long_line.csv"
                                                                   for n in range(1, 7))]) + "\n")
 long_line = till_row(8, "X" * 3_000_000)
 (feeds / "pos" / LONG_LINE).write_text("\n".join([pos_header, till_row(7), long_line, till_row(9)]) + "\n")
+# Two more, written while the agent runs (run 2b): a file the till leaves cut off mid-row, then
+# finishes; and one whose Price column a till update renamed, read once the column map is fixed.
+HALF_WRITTEN, RENAMED = "pos_half_written.csv", "pos_renamed_column.csv"
+MADE_UP_ALERTS = [("rows_quarantined", BAD_QUOTE), ("rows_quarantined", LONG_LINE), ("rows_quarantined", HALF_WRITTEN),
+                  ("file_not_read", RENAMED)]
+UNTERMINATED = "no newline at the end of the file: the last row may be cut off"  # the agent's reason (FileDropConnector)
 # Counted from the files, not by the agent's parser: newline-terminated lines minus the header.
 expected = {name: (len(list((feeds / folder).glob("*.csv"))),
                    sum(f.read_bytes().count(b"\n") - 1 for f in (feeds / folder).glob("*.csv")))
@@ -143,7 +156,7 @@ READ_CLOUD = ("SELECT json_build_object('keys', (SELECT coalesce(json_agg(key), 
               "'statuses', (SELECT count(*) FROM events WHERE type = 'AgentStatus'), "
               "'repeats', (SELECT count(*) FROM repeats), 'rejected', (SELECT count(*) FROM rejected))")
 READ_ALERTS = ("SELECT coalesce(json_agg(json_build_object('rule', rule, 'asset', asset_id, "
-               "'from', evidence_from, 'at', raised_at)), '[]') FROM alerts")
+               "'from', evidence_from, 'at', raised_at, 'detail', detail)), '[]') FROM alerts")
 # Run 5: the simulator's untouched day, replayed into its own folder, topic, agent state and
 # consumer group. No scheduling API: no shift raises an alert. 2 store hours a 6 s tick: longer than
 # the agent's settle time (1 s) and two of its ticks (2 s each), as the replayer requires.
@@ -413,6 +426,11 @@ class ReplayedAgent(Agent):
     environment = replay_env
 
 
+class RemappedAgent(Agent):
+    """The agent once the store's IT has mapped the till's renamed column (configuration, not code)."""
+    environment = dict(env, EdgeAgent__PosDrop__Columns__UnitPrice="UnitPrice")
+
+
 class ReplayedCloud(Cloud):
     environment = replay_cloud_env
 
@@ -601,6 +619,71 @@ try:
           f"401 x{served2['401']}")
     check("run 2: stops cleanly on SIGTERM, like docker stop", code == 0, f"exit code {code}")
 
+    # --- Run 2b: the till's own faults: a file left cut off mid-row, then a column renamed -----------
+    agent = Agent("2b")
+    # A till that stalls mid-row for longer than the agent waits: three rows and half a fourth, no
+    # newline at the end. After UnterminatedAfterSeconds (10 s here) the agent stores the complete
+    # rows and sets the cut row aside; before that, it reads nothing of it.
+    half = feeds / "pos" / HALF_WRITTEN
+    half_rows = [till_row(n) for n in range(50, 55)]
+    cut = len(half_rows[3]) // 2
+    half.write_text("\n".join([pos_header, *half_rows[:3], half_rows[3][:cut]]))
+    stalled = time.monotonic()
+    first_read = wait_for(lambda: any(f == HALF_WRITTEN for f, _ in ledger(saved(), "POS")), 60, unless=agent.exited)
+    alive(agent)
+    waited = round(time.monotonic() - stalled, 1)
+    cut_events = [(t, p) for t, _, source, _, p in outbox_events().values() if source == HALF_WRITTEN]
+    # The till wakes up, finishes the row, and writes one more.
+    with half.open("a") as f:
+        f.write(half_rows[3][cut:] + "\n" + half_rows[4] + "\n")
+    finished = wait_for(lambda: sum(f == HALF_WRITTEN for f, _ in ledger(saved(), "POS")) >= 2, 60, unless=agent.exited)
+    alive(agent)
+    # A till update renames Price to UnitPrice: the agent refuses the file whole and guesses at nothing.
+    renamed_rows = [till_row(n) for n in range(55, 58)]
+    (feeds / "pos" / RENAMED).write_text("\n".join([pos_header.replace(",Price,", ",UnitPrice,"), *renamed_rows]) + "\n")
+    refused_in = wait_for(lambda: (RENAMED, "Rejected") in ledger(saved(), "POS"), 60, unless=agent.exited)
+    alive(agent)
+    wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)
+    alive(agent)
+    code2b = agent.stop()
+    refusal = next((line for line in agent.lines if RENAMED in line and "Rejected" in line), "")
+    agent = None
+    refused_events = [(t, p) for t, _, source, _, p in outbox_events().values() if source == RENAMED]
+    # The store's IT maps the new name in the agent's configuration and restarts it; nothing is resent.
+    agent = RemappedAgent("2c")
+    read_again = wait_for(lambda: (RENAMED, "Processed") in ledger(saved(), "POS"), 60, unless=agent.exited)
+    alive(agent)
+    wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)  # run 3 starts with nothing waiting
+    alive(agent)
+    code2c = agent.stop()
+    agent = None
+
+    events2 = outbox_events().values()
+    def from_file(name):
+        return [(t, p) for t, _, source, _, p in events2 if source == name]
+    def invoices(rows):
+        return sorted(row.split(",")[0] for row in rows)
+    def stored_invoices(events):
+        return sorted(p["Invoice"] for t, p in events if t == "PosLine")
+    half_events = from_file(HALF_WRITTEN)
+    check("run 2b: a till file left cut off mid-row: read only after the wait, its complete rows stored, the cut row set aside",
+          first_read is not None and waited >= 10 and Counter(t for t, _ in cut_events) == Counter(PosLine=3, Quarantined=1, FileReceived=1)
+          and [p["Reason"] for t, p in cut_events if t == "Quarantined"] == [UNTERMINATED],
+          f"read {waited} s after the till stalled: {dict(Counter(t for t, _ in cut_events))}")
+    check("run 2b: the till finished the row: every row of the file stored once, the cut row marked resolved",
+          finished is not None and stored_invoices(half_events) == invoices(half_rows)
+          and Counter(t for t, _ in half_events) == Counter(PosLine=5, Quarantined=1, Resolved=1, FileReceived=2),
+          f"{dict(Counter(t for t, _ in half_events))}")
+    check("run 2b: a column renamed by a till update: the file refused whole, the column named, no row guessed at",
+          refused_in is not None and [(t, p["Outcome"]) for t, p in refused_events] == [("FileReceived", "Rejected")]
+          and "'Price'" in refusal and code2b == 0,
+          f"{[(t, p['Outcome']) for t, p in refused_events]}; the agent's log: {refusal.split(': ', 1)[-1][:140]!r}")
+    renamed = from_file(RENAMED)
+    check("run 2c: the column mapped in configuration, the agent restarted: the refused file read, every row stored once",
+          read_again is not None and Counter(t for t, _ in renamed) == Counter(PosLine=3, FileReceived=2)
+          and stored_invoices(renamed) == invoices(renamed_rows) and code2c == 0,
+          f"{dict(Counter(t for t, _ in renamed))}, read {read_again} s after the restart")
+
     # --- Run 3: Kafka goes away while the agent runs: refused, back, then quiet --------------------
     api = Api("api-run3")
     agent = Agent("3")
@@ -759,19 +842,24 @@ try:
             return any(a["rule"] == "missing_export" and utc(a["from"]) == utc(i["started_at"]) for a in raised)
         return any(a["rule"] == "cooler_warm" and a["asset"] == i["asset_id"]
                    and utc(i["detectable_at"]) <= utc(a["at"]) <= utc(i["ended_at"]) + timedelta(minutes=120) for a in raised)
-    # Besides those, exactly one alert for each till file with rows set aside: the two made above.
+    # Besides those, exactly one alert for each till file with rows set aside (three made above, the
+    # cut-off one included: rows were set aside when it was read) and one for the file not read.
     others = sorted((a["rule"], a["asset"]) for a in raised if a["rule"] not in ("cooler_warm", "missing_export"))
     # And no more missing exports than the day has: an agent status that moved the store's clock would add some.
     missing = sum(a["rule"] == "missing_export" for a in raised)
-    check("run 4b: the cloud's own rules raised the day's labelled incidents, and one alert per file with quarantined rows",
+    check("run 4b: the cloud's own rules raised the day's labelled incidents, one alert per file with rows set aside, one for the file not read",
           len(truth) == 2 and all(found(i) for i in truth) and missing == sum(i["kind"] == "missing_export" for i in truth)
-          and others == sorted([("rows_quarantined", BAD_QUOTE), ("rows_quarantined", LONG_LINE)]),
+          and others == sorted(MADE_UP_ALERTS),
           f"{sum(map(found, truth))} of {len(truth)} labelled incidents alerted; {len(raised)} alerts in all: "
           + ", ".join(sorted(f"{a['rule']} {a['asset']}" for a in raised)))
+    not_read = next((a["detail"] for a in raised if (a["rule"], a["asset"]) == ("file_not_read", RENAMED)), {})
+    check("run 4b: the cloud's alert for the file not read gives the agent's reason, naming the renamed column",
+          not_read.get("outcome") == "Rejected" and "'Price' (for UnitPrice) is not in the header" in (not_read.get("reason") or ""),
+          f"{not_read.get('outcome')}: {(not_read.get('reason') or '')[:120]!r}")
 
     # --- Run 5: the same day replayed over time, as a store writes it ----------------------------
-    # What run 4 raised for the day, less the alerts for the two files made up above.
-    made_up = {("rows_quarantined", BAD_QUOTE), ("rows_quarantined", LONG_LINE)}
+    # What run 4 raised for the day, less the alerts for the files made up above.
+    made_up = set(MADE_UP_ALERTS)
     def key(a):
         return a["rule"], a["asset"], utc(a["from"]), utc(a["at"])
     day_alerts = sorted(key(a) for a in raised if (a["rule"], a["asset"]) not in made_up)

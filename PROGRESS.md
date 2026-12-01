@@ -2,13 +2,59 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** the Must tier's two chaos cases through the real run (a half-written file, a
-renamed column), then the wrap-up (ADR 016 accepted, the README's demo section).
+**Next step:** the Must tier is done (2026-12-01); review it. Then choose: the break-it panel (it
+needs a way for a page to act on Docker: a decision first), or the Should tier, starting
+with the Azure deployment, which also settles LISTEN on Azure's PostgreSQL (below). Later, if
+wanted: trading hours past midnight (ADR 016, known limits); shorten run 5 (1 min 16 s).
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Tue Dec 1, 2026 (night) — Must tier done: the till's faults through the real run; why a file was not read; a stop finishes the rules
+
+### Built
+
+- Real run 2b and 2c (`tools/run_agent.py`, 43 checks): a till stalls mid-row past the agent's
+  wait, then finishes the row; a till update renames `Price` to `UnitPrice`, the agent refuses the
+  file and names the column, then the column is mapped in configuration and the agent restarted.
+  Run 4b expects their alerts, and the not-read alert's reason.
+- The reason a file was not read goes with its arrival event (`Detail`, at most 300 characters;
+  none for a file read) and into the `file_not_read` alert (200); the page shows it.
+- A stop lets the alert rules finish for what is already stored, for at most 5 s
+  (`EventConsumer.RulesOnStop`, ADR 014).
+- Wrap-up: ADR 016 accepted; the README says what runs, how to run the demo and how it is
+  checked; the demo plan says what is built.
+- Tests: 1 outbox, 1 alert rule, 1 page, 1 consumer (finish on a stop; cut off when hung).
+
+### Measured
+
+- Mutations: B29–B30 (outbox), U6 (page), A24 (rules) in the 00:12–00:48 EST run above, all
+  caught; cloud-consumer (02:50–02:53 EST): 9 of 9, N8 and N9 new.
+- `run_agent.py` (02:38–02:43 EST): 43/43. The cut-off file was read 14.6 s after the till stalled
+  (3 rows stored, 1 set aside), then all 5 rows once and the cut row resolved; the renamed file
+  refused with "column 'Price' (for UnitPrice) is not in the header", then read 4.6 s after the
+  restart, 3 rows once; the cloud raised 6 alerts, among them `file_not_read` with that reason and
+  `rows_quarantined` for the cut-off read. CI on push: see the Actions tab.
+
+### Learned
+
+- The agent tries every file it did not read again after a restart, since configuration only
+  changes across one: once the column map is fixed, nothing needs resending.
+- The rules run after a batch is marked done, so the run's prompt stop cut them short; the day's
+  last batch never held an alert before, which hid it. Replaying the agent's own events into a test
+  database showed in a minute that the rules were right and the timing wrong.
+
+### Broke and fixed
+
+- The first 2c check had the till resend the renamed file; the agent had already read it after the
+  restart, so the copy was rightly a duplicate. The check now expects the better behaviour.
+- The two new alerts were missing from run 4b: the stop cut the rules short. Fixed in the consumer
+  (above), not by waiting longer in the test.
+- N6 and N7 patterns followed the consumer's old error handling; updated.
 
 ---
 

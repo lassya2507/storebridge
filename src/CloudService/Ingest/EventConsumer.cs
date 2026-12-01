@@ -29,6 +29,13 @@ public sealed class EventConsumer : BackgroundService
     private static readonly TimeSpan Wait = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan LongestPause = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// How long a stop waits for the rules of what is already stored, inside Docker's 10 s. A batch is
+    /// marked done before its rules run, so a stop that cut them short would leave its alerts waiting
+    /// for the next start (the real run found it, 2026-12-01).
+    /// </summary>
+    public static readonly TimeSpan RulesOnStop = TimeSpan.FromSeconds(5);
+
     private readonly IMessageSource _source;
     private readonly IEventStore _store;
     private readonly IAlertRules _rules;
@@ -132,9 +139,12 @@ public sealed class EventConsumer : BackgroundService
         {
             return;
         }
+        // Not the stopping token itself: a stop gives the rules RulesOnStop to finish.
+        using var rules = new CancellationTokenSource(Timeout.InfiniteTimeSpan, _time);
+        using var onStop = stoppingToken.Register(() => rules.CancelAfter(RulesOnStop));
         try
         {
-            var raised = await _rules.RaiseAsync(_rulesDueEverywhere ? null : _rulesDue, stoppingToken).ConfigureAwait(false);
+            var raised = await _rules.RaiseAsync(_rulesDueEverywhere ? null : _rulesDue, rules.Token).ConfigureAwait(false);
             _rulesDueEverywhere = false;
             _rulesDue.Clear();
             if (raised > 0)
@@ -142,7 +152,7 @@ public sealed class EventConsumer : BackgroundService
                 _logger.LogInformation("Alerts: {Raised} new", raised);
             }
         }
-        catch (NpgsqlException e) when (!stoppingToken.IsCancellationRequested)
+        catch (NpgsqlException e) when (!rules.IsCancellationRequested)
         {
             _logger.LogWarning("Alert rules not run ({Error}); they run again after the next batch",
                 e is PostgresException p ? p.SqlState : e.GetType().Name);

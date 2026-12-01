@@ -1,3 +1,4 @@
+using System.Text.Json;
 using CloudService.Alerts;
 using CloudService.Ingest;
 using CloudService.Storage;
@@ -42,11 +43,11 @@ public sealed class AlertRulesTests(PostgresFixture postgres)
         $"cooler_{store}_{cooler}.csv",
         $$"""{"IdempotencyKey":"k","StoreId":"{{store}}","AssetId":"{{cooler}}","Metric":"defrost_active","Value":{{value}},"OccurredAtUtc":"{{at:O}}","SourceFile":"c.csv","SourceRow":1}""");
 
-    private KafkaMessage Received(string store, DateTimeOffset slot, int lines = 12, string outcome = "Processed", int quarantined = 0)
+    private KafkaMessage Received(string store, DateTimeOffset slot, int lines = 12, string outcome = "Processed", int quarantined = 0, string? detail = null)
     {
         var file = $"pos_{store}_{slot:yyyyMMdd_HHmm}.csv";
         return Message(store, Outbox.FileReceivedType, "POS", file,
-            $$"""{"StoreId":"{{store}}","Source":"{{file}}","Outcome":"{{outcome}}","Lines":{{lines}},"Quarantined":{{quarantined}},"SizeBytes":900,"LastWriteUtc":"{{slot:O}}"}""");
+            $$"""{"StoreId":"{{store}}","Source":"{{file}}","Outcome":"{{outcome}}","Lines":{{lines}},"Quarantined":{{quarantined}},"SizeBytes":900,"LastWriteUtc":"{{slot:O}}","Detail":{{JsonSerializer.Serialize(detail)}}}""");
     }
 
     private KafkaMessage Sale(string store, DateTimeOffset at) => Message(store, "PosLine", "POS", "pos.csv",
@@ -294,6 +295,20 @@ public sealed class AlertRulesTests(PostgresFixture postgres)
         Assert.All(found, a => Assert.Equal(("STORE-001", AlertRules.FileNotRead, "pos_STORE-001_20261123_1900.csv", "warning"),
             (a.StoreId, a.Rule, a.AssetId, a.Severity)));
         Assert.All(found, a => Assert.Contains($"\"outcome\": \"{outcome}\"", a.Detail, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_file_not_read_alerts_with_the_agents_reason_cut_to_200_characters()
+    {
+        await using var db = await postgres.DatabaseAsync();
+        var reason = "column 'Price' (for UnitPrice) is not in the header. The header has: " + new string('x', 250);
+
+        var alert = Assert.Single(await Find(db, TenMinutes, [
+            .. ExportsExcept("STORE-001", At(19, 0)), Received("STORE-001", At(19, 0), lines: 0, outcome: "Rejected", detail: reason),
+            Reading("STORE-001", "COOLER-01", At(23, 59), "3.0")]));
+
+        using var detail = JsonDocument.Parse(alert.Detail);
+        Assert.Equal(reason[..200], detail.RootElement.GetProperty("reason").GetString());
     }
 
     [Fact]

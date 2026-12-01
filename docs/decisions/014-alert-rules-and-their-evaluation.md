@@ -32,7 +32,10 @@ so an alert within an hour of the first warm reading leaves time to save the foo
 
 1. **Rules run in the cloud service, as SQL over `events`, after each stored batch.** Alerts go
    into an add-only `alerts` table keyed by store, rule, asset and the start of the evidence, so
-   running a rule again changes nothing. The same SQL answers the evaluation.
+   running a rule again changes nothing. The same SQL answers the evaluation. They also run for every
+   store at startup, and a stop lets them finish for what is already stored, for at most 5 s
+   (`EventConsumer.RulesOnStop`): a batch is marked done before its rules run, so a stop that cut
+   them short left its alerts until the next start (found by the real run, 2026-12-01).
 2. **Event time.** A rule judges by the readings' own timestamps, and an alert carries the time of
    the reading that raised it. Time to detect = that time − `detectable_at`. The simulator writes a
    cooler's whole day in one file, so the wall clock would time the file, not the rule.
@@ -47,7 +50,9 @@ so an alert within an hour of the first warm reading leaves time to save the foo
 6. **Files that came but were not stored are alerted too** (added 2026-11-29). Rule B counts any
    received file as arrived, so without these a till update that renamed a column would lose every
    export without a word. **Rule C, file not read (warning):** the agent rejected the file whole (a
-   mapped column missing), or it was too large, refused or empty. **Rule D, rows quarantined
+   mapped column missing), or it was too large, refused or empty; the alert carries the agent's
+   reason (cut to 200 characters; it names the missing column), sent with the file's arrival event
+   since 2026-12-01. **Rule D, rows quarantined
    (info):** a read that set rows aside (ADR 012), with that read's own count from its arrival
    event. No thresholds, so nothing to tune; tested, not scored.
 

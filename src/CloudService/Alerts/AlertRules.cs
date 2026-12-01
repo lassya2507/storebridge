@@ -162,11 +162,12 @@ public sealed class AlertRules(NpgsqlDataSource db, RuleOptions options) : IAler
     /// Rule C: a file the edge agent received but stored none of: rejected whole (a mapped column
     /// missing, as when a till update renames one), too large, refused or empty. Rule B counts such
     /// a file as received, so without this rule its rows would be lost without a word. The alert's
-    /// time is when the agent recorded the file; its asset is the file's name.
+    /// time is when the agent recorded the file; its asset is the file's name; its reason the agent's
+    /// (cut to 200 characters), which names the missing column.
     /// </summary>
     private const string FileNotReadSql = """
         SELECT store_id, 'file_not_read', source, stored_at, stored_at, 'warning',
-               jsonb_build_object('outcome', data->>'Outcome', 'connector', connector)
+               jsonb_build_object('outcome', data->>'Outcome', 'connector', connector, 'reason', left(data->>'Detail', 200))
         FROM events
         WHERE type = 'FileReceived' AND data->>'Outcome' IN ('Rejected', 'TooLarge', 'Refused', 'Empty')
           AND ($1::text[] IS NULL OR store_id = ANY($1))

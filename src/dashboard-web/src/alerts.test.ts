@@ -33,6 +33,18 @@ it.each([
   expect(d.check).toContain(check);
 });
 
+it("gives the agent's own reason a file was not read, as text, so a renamed column is named", () => {
+  const reason = "column 'Price' (for UnitPrice) is not in the header. The header has: Invoice, StockCode, <b>UnitPrice</b>";
+  const d = describe(alert({ rule: "file_not_read", assetId: "pos_x.csv", severity: "warning", detail: { outcome: "Rejected", connector: "POS", reason } }));
+  expect(d.detail).toBe(
+    "The agent rejected the whole file, for example because a column it reads is missing, as after a till update. " +
+      `The agent's reason: ${reason}. None of its rows are in the cloud.`,
+  );
+  // An alert from before the agent said why: as before, with no reason line.
+  const older = describe(alert({ rule: "file_not_read", assetId: "pos_x.csv", severity: "warning", detail: { outcome: "Rejected", connector: "POS", reason: null } }));
+  expect(older.detail).not.toContain("reason");
+});
+
 it("counts the rows set aside and the rows stored separately, as the agent does", () => {
   const d = describe(alert({ rule: "rows_quarantined", assetId: "pos_bad_quote.csv", severity: "info", detail: { quarantined: 2, lines: 120 } }));
   expect(d.title).toBe("2 rows in pos_bad_quote.csv were set aside");

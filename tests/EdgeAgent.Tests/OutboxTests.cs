@@ -105,6 +105,21 @@ public sealed class OutboxTests : IDisposable
         Assert.Equal(3, outbox.LedgerEntries("POS").Count); // the ledger keeps every try
     }
 
+    /// <summary>A file not read tells the cloud why (a renamed column, say), so its alert can; a file read sends counts only.</summary>
+    [Fact]
+    public void A_file_not_read_says_why_and_a_file_read_says_only_its_counts()
+    {
+        var outbox = Open();
+        var reason = "column 'Price' (for UnitPrice) is not in the header. The header has: " + new string('x', 400);
+        outbox.SaveFileRead<PosLine>("POS", Entry(path: "/drop/pos_0800.csv", sha: "bb22") with { Outcome = FileOutcome.Rejected, Detail = reason, Stored = null }, read: null);
+        outbox.SaveFileRead("POS", Entry(), Read(Line("A1")));
+
+        var detail = Events().Where(e => e.Type == Outbox.FileReceivedType)
+            .ToDictionary(e => e.Source, e => JsonDocument.Parse(e.Payload).RootElement.GetProperty("Detail"));
+        Assert.Equal(reason[..Outbox.DetailLimit], detail["pos_0800.csv"].GetString()); // cut, never the whole of a long reason
+        Assert.Equal(JsonValueKind.Null, detail["pos_0730.csv"].ValueKind);
+    }
+
     [Fact]
     public void A_key_already_stored_is_not_stored_again()
     {
