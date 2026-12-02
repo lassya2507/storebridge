@@ -33,6 +33,12 @@ it.each([
   expect(d.check).toContain(check);
 });
 
+it("tells store IT to map a renamed column and restart the agent, which reads the file again by itself: no new export", () => {
+  const d = describe(alert({ rule: "file_not_read", assetId: "pos_x.csv", severity: "warning", detail: { outcome: "Rejected" } }));
+  expect(d.check).toContain("restart the agent: it then reads this file again by itself");
+  expect(d.check).not.toMatch(/then export the file again/);
+});
+
 it("gives the agent's own reason a file was not read, as text, so a renamed column is named", () => {
   const reason = "column 'Price' (for UnitPrice) is not in the header. The header has: Invoice, StockCode, <b>UnitPrice</b>";
   const d = describe(alert({ rule: "file_not_read", assetId: "pos_x.csv", severity: "warning", detail: { outcome: "Rejected", connector: "POS", reason } }));
@@ -52,7 +58,50 @@ it("counts the rows set aside and the rows stored separately, as the agent does"
 });
 
 it("shows a rule it has no words for by its name, rather than hiding it", () => {
-  expect(describe(alert({ rule: "door_open", assetId: "DOOR-2" }))).toEqual({ title: "door_open: DOOR-2", detail: "", check: "" });
+  expect(describe(alert({ rule: "door_open", assetId: "DOOR-2" }))).toEqual({ title: "door_open: DOOR-2", detail: "", check: "", since: "" });
+});
+
+it("says what the events show happened since, and leaves nothing to check once the file has come or been read", () => {
+  const cooled = describe(alert({ since: { what: "cooled", at: "2026-11-23T13:50:00Z", value_c: 4.2 } }));
+  expect(cooled.since).toBe("Back below 5 °C at 13:50 UTC (4.2 °C).");
+  expect(cooled.check).toContain("probe thermometer"); // the food was still warm for that long
+
+  const export_ = { rule: "missing_export", assetId: "pos-export", evidenceFrom: "2026-11-23T19:00:00Z", severity: "warning", detail: { file: "f.csv", grace_minutes: 15 } };
+  const arrived = describe(alert({ ...export_, since: { what: "arrived", at: "2026-11-23T19:41:00Z", outcome: "Processed", rows: 12 } }));
+  expect([arrived.since, arrived.check]).toEqual(["It arrived 23 Nov, 19:41 UTC; its 12 rows are in the cloud.", ""]);
+  const refused = describe(alert({ ...export_, since: { what: "arrived", at: "2026-11-23T19:41:00Z", outcome: "Rejected", rows: 0 } }));
+  expect(refused.since).toBe("It arrived 23 Nov, 19:41 UTC but was not read: see the alert for that file.");
+  expect(refused.check).toContain("till PC is on");
+
+  const notRead = { rule: "file_not_read", assetId: "pos_x.csv", severity: "warning", detail: { outcome: "Rejected", reason: "column 'Price'" } };
+  const read = describe(alert({ ...notRead, since: { what: "read", at: "2026-11-23T10:40:00Z", rows: 5 } }));
+  expect(read).toEqual({
+    title: "pos_x.csv arrived but was not read",
+    detail: "The agent rejected the whole file, for example because a column it reads is missing, as after a till update. The agent's reason: column 'Price'.",
+    check: "",
+    since: "Read 23 Nov, 10:40 UTC: 5 rows stored.",
+  });
+
+  const cut = { rule: "rows_quarantined", assetId: "pos_cut.csv", severity: "info", detail: { quarantined: 1, lines: 3 } };
+  expect(describe(alert({ ...cut, since: { what: "completed", at: "2026-11-23T10:40:00Z", rows: 1 } })).since)
+    .toBe("1 cut-off row completed by a later read and stored 23 Nov, 10:40 UTC.");
+  expect(describe(alert({ ...cut, since: { what: "completed", at: "2026-11-23T10:40:00Z", rows: 2 } })).since)
+    .toBe("2 cut-off rows completed by a later read and stored 23 Nov, 10:40 UTC.");
+});
+
+it.each([undefined, null, "read", [], { what: "arrived" }, { what: "<b>read</b>" }])(
+  "says nothing has happened since when the events show nothing for this alert (%j), and keeps what to check",
+  (since) => {
+    const d = describe(alert({ rule: "file_not_read", assetId: "pos_x.csv", severity: "warning", detail: { outcome: "Rejected" }, since }));
+    expect(d.since).toBe("");
+    expect(d.detail).toContain("None of its rows are in the cloud.");
+    expect(d.check).toContain("column map");
+  },
+);
+
+it("shows ? for what happened since when a field is not what it should be, never a made-up time or count", () => {
+  const d = describe(alert({ rule: "file_not_read", assetId: "pos_x.csv", detail: { outcome: "Rejected" }, since: { what: "read", at: "soon", rows: "5" } }));
+  expect(d.since).toBe("Read ?: ? rows stored.");
 });
 
 it.each([null, [], "text", { limit_c: "5", minutes: null }, { limit_c: Infinity, minutes: NaN }])(

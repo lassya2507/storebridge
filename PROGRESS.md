@@ -2,15 +2,80 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** the Must tier is done (2026-12-01); review it. Then choose: the break-it panel (it
-needs a way for a page to act on Docker: a decision first), or the Should tier, starting
-with the Azure deployment, which also settles LISTEN on Azure's PostgreSQL (below). Later, if
-wanted: trading hours past midnight (ADR 016, known limits); shorten run 5 (1 min 16 s).
+**Next step:** run the demo by hand (README, "Run the demo") and list what looks wrong or unclear:
+that list is the final revision. Then the Azure deployment (Should tier), one slice at a time: the
+agent sending to Event Hubs' Kafka endpoint first, then the cloud service and PostgreSQL, then the
+dashboard over HTTPS; it also settles LISTEN on Azure's PostgreSQL (below). Later, if wanted: the
+break-it panel (a decision first: what may act on Docker), trading hours past midnight (ADR 016,
+known limits), OpenTelemetry tracing, shorten run 5 (1 min 16 s).
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Wed Dec 2, 2026 — what has happened since each alert; the rules' time logged; stored events locked
+
+### Built
+
+- Each alert says what the events show happened since: the cooler back below its limit (when, and
+  the reading), the missing export arrived (and whether it was read), the refused file read, the
+  cut-off rows completed. Read from the events when the alerts are read (`StoreReader`, one
+  `LEFT JOIN LATERAL`), so alerts stay add-only. The page shows it as "Since then:" and re-reads
+  the alerts on every events ring.
+- The refused-file advice now says what is true: map the column and restart the agent; it reads the
+  file again by itself, so the till need not export it again.
+- Each rules run logs how long it took and how many alerts were new, and each new alert on one line
+  (rule, severity, store, asset, evidence from, raised at); a file's name is made printable first. A
+  stop that cuts the rules off says so. Evidence for the 5 s limit (ADR 014).
+- The outbox refuses, in the database, to change a stored event's key or content, or to delete one
+  Kafka has not acknowledged (migration step 3, two triggers; ADR 011). The cloud's reader login is
+  shown to be refused an `UPDATE` too.
+- Removed `src/EdgeAgent/appsettings.Development.json` (it repeated the base settings).
+- Checks: the real run checks every rules run's time and that each alert is logged once (44); the
+  containers check "since" against the cooler's own file and add up the memory peaks (30); the
+  demo in Chrome checks "since" appears live (10).
+- Tests: "since" in the cloud (one test, eight alerts) and on the page (each rule, hostile values,
+  the events ring); the rules' log; the triggers (each of the seven fixed columns, and the delete);
+  the reader's `UPDATE`.
+- Docs: the cross-spawn dates corrected (ADR 016, learning notes); ADRs 011, 014, 016; README:
+  what is not built yet, the memory measured.
+
+### Measured
+
+- `dotnet test` (16:01–16:02 EST): 362/362. Page: 91/91, lint clean, build 301.3 KiB with no source
+  maps, `npm audit` 0. `pytest sim/tests/`: 99/99.
+- Mutations: page-dashboard and outbox (15:28–15:30 EST), all caught; page-alerts, cloud-store-reader,
+  cloud-consumer, cloud-rules (15:31–15:56 EST), 85 caught, N13 did not compile (below);
+  cloud-consumer again (15:57–16:00 EST), 13/13.
+- `run_agent.py` (16:02–16:07 EST): 44/44. 82 rules runs in runs 4, 4b and 5: median 46 ms,
+  longest 495 ms, against the 5 s a stop allows.
+- `docker_check.py` (16:07–16:12 EST): 30/30. COOLER-01's alert (12:49 UTC) says back below 5 °C at
+  14:17 UTC (4.84 °C), the first such reading in its file. Memory peaks: agent 100, Kafka 396,
+  PostgreSQL 141, cloud 79, dashboard 54, scheduling API 40; 810 MiB together. Alerts answer 617 bytes.
+- `demo_check.py` (16:17–16:20 EST): 10/10. "Since then" showed 19.4 s after the cooler alert and
+  54.6 s before the next alert. With the events ring's re-read removed (16:20–16:23 EST), it failed.
+- Sanity scan: 171 tracked files, no two identical (`git ls-files -z | xargs -0 shasum`); every test
+  asserts something.
+
+### Learned
+
+- An alert records what the evidence showed when it was raised. What came after is a question for
+  the events, asked at read time: nothing to update, so nothing to get out of step.
+- A trigger guards the outbox against every code path, ours or a future one. Disk damage goes round
+  it, so the sender's damage test drops it first.
+- A planted bug that does not compile tests nothing: `catch … when (false)` is a compiler error.
+- Every new alert re-reads the whole list, so a browser check for "since" must see it before the
+  next alert, or it proves nothing about the events ring.
+
+### Broke and fixed
+
+- The page test expected two alert reads; an events ring now makes it three.
+- The sender's damage test was refused by the new trigger; it now drops the trigger, as damage would.
+- N13 (`when (false)`) did not compile; now `when (!stoppingToken.IsCancellationRequested)`.
+- Four planted-bug patterns (U4, A10, A22, A23) no longer matched the code; updated.
 
 ---
 
@@ -74,7 +139,8 @@ either (ADR 016, known limits).
 - The agent's status says its time zone; the health answer gives it, whether it keeps the
   dashboard's clock (same rules count as same), and the dashboard's own; the panel warns when not.
 - `cross-spawn` 7.0.6 → 7.1.2 in the lock file (via eslint): GHSA-ghv9-86vm-4v8m, critical,
-  Windows only, published 2026-11-28. Newer than 7 days, under ADR 016's exception for a fix we
+  Windows only; fixed in releases from 2026-11-28, the advisory published 2026-11-30 (NVD) and
+  GitHub-reviewed 2026-12-01 02:58 UTC. Newer than 7 days, under ADR 016's exception for a fix we
   need: the advisory is GitHub-reviewed (CVE-2026-137199), published by the project's maintainer,
   the same npm publisher as 7.0.6; 7.1.1 fixed a second injection, 7.1.2 a regression. The lock's
   hash matches the registry's.

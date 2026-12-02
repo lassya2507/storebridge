@@ -284,9 +284,56 @@ public sealed class OutboxTests : IDisposable
         var outbox = Open();
 
         Assert.Equal("key-old", Assert.Single(outbox.Unsent(10)).Key);
-        Assert.Contains(_logger.Entries, e => e.Contains("upgraded from schema version 1 to 2", StringComparison.Ordinal));
+        Assert.Contains(_logger.Entries, e => e.Contains($"upgraded from schema version 1 to {Outbox.SchemaVersion}", StringComparison.Ordinal));
         outbox.SaveFileRead("POS", Entry(), Read(Line("A1"))); // and it takes new events as before
         Assert.Equal(3, outbox.Pending()); // the old one, A1, and that its file came
+    }
+
+    /// <summary>
+    /// The database itself, not only the agent's code, keeps an event as it was stored: its key and
+    /// content never change, and nothing Kafka has not acknowledged is deleted. Asked by another
+    /// connection, as a bug or a stray script would.
+    /// </summary>
+    [Theory]
+    [InlineData("seq = seq + 100")]
+    [InlineData("key = 'forged'")]
+    [InlineData("connector = 'Cooler'")]
+    [InlineData("type = 'Shift'")]
+    [InlineData("source = 'other.csv'")]
+    [InlineData("payload = '{}'")]
+    [InlineData("stored_at = '2026-01-01T00:00:00Z'")]
+    public void The_database_refuses_to_change_a_stored_events_key_or_content(string change)
+    {
+        Open().SaveFileRead("POS", Entry(), Read(Line("A1")));
+        var before = Events();
+
+        var e = Assert.Throws<SqliteException>(() => Run($"UPDATE events SET {change} WHERE key = 'key-A1'"));
+
+        Assert.Contains("key and content never change once stored", e.Message, StringComparison.Ordinal);
+        Assert.Equal(before, Events());
+    }
+
+    [Fact]
+    public void The_database_refuses_to_delete_an_event_before_Kafka_has_it_and_marking_one_sent_still_works()
+    {
+        var outbox = Open();
+        outbox.SaveFileRead("POS", Entry(), Read(Line("A1"), Line("A2")));
+        outbox.RecordBatch([outbox.Unsent(1)[0].Seq], []); // A1 sent: sent_at is the one column that changes
+
+        var e = Assert.Throws<SqliteException>(() => Run("DELETE FROM events WHERE key = 'key-A2'"));
+        Assert.Contains("never deleted before Kafka has acknowledged it", e.Message, StringComparison.Ordinal);
+
+        Run("DELETE FROM events WHERE key = 'key-A1'"); // sent: may go, once the outbox keeps a retention period
+        Assert.Equal(["key-A2"], Events().Where(r => r.Type == "PosLine").Select(r => r.Key));
+    }
+
+    private void Run(string sql)
+    {
+        using var other = new SqliteConnection($"Data Source={Path.Combine(_state.FullName, Outbox.FileName)};Pooling=False");
+        other.Open();
+        using var command = other.CreateCommand();
+        command.CommandText = sql;
+        command.ExecuteNonQuery();
     }
 
     [Fact]

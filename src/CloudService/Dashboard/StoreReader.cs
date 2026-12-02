@@ -7,8 +7,10 @@ namespace CloudService.Dashboard;
 /// <summary>One alert as the dashboard shows it. Its key is (Rule, AssetId, EvidenceFrom): the page merges by it.</summary>
 /// <param name="RaisedAt">Event time: the reading, or the store's clock, that raised it (ADR 014).</param>
 /// <param name="CreatedAt">Wall clock: when the cloud stored it.</param>
+/// <param name="Since">What the stored events show happened after it (<see cref="StoreReader.AlertsAsync"/>); null when nothing has.</param>
 public sealed record AlertView(
-    string Rule, string AssetId, DateTimeOffset EvidenceFrom, DateTimeOffset RaisedAt, string Severity, JsonElement Detail, DateTimeOffset CreatedAt);
+    string Rule, string AssetId, DateTimeOffset EvidenceFrom, DateTimeOffset RaisedAt, string Severity, JsonElement Detail, DateTimeOffset CreatedAt,
+    JsonElement? Since);
 
 /// <summary>Five minutes of one cooler: its lowest and highest air temperature, and whether a defrost was reported.</summary>
 /// <param name="MinC">Null when the five minutes had no temperature reading, only defrost states.</param>
@@ -90,23 +92,63 @@ public sealed class StoreReader(NpgsqlDataSource reader, decimal coolerLimitC, s
 
     private readonly NpgsqlDataSource _reader = reader ?? throw new ArgumentNullException(nameof(reader));
 
-    /// <summary>The store's newest alerts, by when the cloud stored them, so one that arrives late after an outage is still among them.</summary>
+    /// <summary>
+    /// The store's newest alerts, by when the cloud stored them, so one that arrives late after an
+    /// outage is still among them. An alert is never changed (ADR 014), so what has happened since is
+    /// read from the events each time: a cooler's first reading back below the limit, a missing
+    /// export's file arriving, a file not read being read later (after its column is mapped and the
+    /// agent restarted), rows cut off mid-write completed by a later read. Wall-clock times
+    /// (<c>stored_at</c>) for files, event time for readings, as the alerts themselves.
+    /// </summary>
     public Task<IReadOnlyList<AlertView>> AlertsAsync(string storeId, CancellationToken ct) => InStoreAsync(storeId, async (connection, tx) =>
     {
         await using var command = new NpgsqlCommand("""
-            SELECT rule, asset_id, evidence_from, raised_at, severity, detail::text, created_at
-            FROM alerts
-            ORDER BY created_at DESC, raised_at DESC, rule, asset_id
-            LIMIT $1
+            WITH newest AS (
+                SELECT store_id, rule, asset_id, evidence_from, raised_at, severity, detail, created_at
+                FROM alerts
+                ORDER BY created_at DESC, raised_at DESC, rule, asset_id
+                LIMIT $1
+            )
+            SELECT a.rule, a.asset_id, a.evidence_from, a.raised_at, a.severity, a.detail::text, a.created_at, s.since::text
+            FROM newest a
+            LEFT JOIN LATERAL (SELECT CASE a.rule
+                WHEN 'cooler_warm' THEN (
+                    SELECT jsonb_build_object('what', 'cooled', 'at', e.occurred_at, 'value_c', (e.data->'Value')::numeric)
+                    FROM events e
+                    WHERE e.store_id = a.store_id AND e.type = 'SensorReading' AND e.occurred_at > a.raised_at
+                      AND e.data->>'AssetId' = a.asset_id AND e.data->>'Metric' = 'air_temperature_c'
+                      AND (CASE WHEN jsonb_typeof(e.data->'Value') = 'number' THEN (e.data->'Value')::numeric END) < $2
+                    ORDER BY e.occurred_at LIMIT 1)
+                WHEN 'missing_export' THEN (
+                    SELECT jsonb_build_object('what', 'arrived', 'at', e.stored_at, 'outcome', e.data->>'Outcome', 'rows', e.data->'Lines')
+                    FROM events e
+                    WHERE e.store_id = a.store_id AND e.type = 'FileReceived' AND e.source = a.detail->>'file'
+                    ORDER BY e.stored_at LIMIT 1)
+                WHEN 'file_not_read' THEN (
+                    SELECT jsonb_build_object('what', 'read', 'at', e.stored_at, 'rows', e.data->'Lines')
+                    FROM events e
+                    WHERE e.store_id = a.store_id AND e.type = 'FileReceived' AND e.source = a.asset_id
+                      AND e.data->>'Outcome' = 'Processed' AND e.stored_at > a.evidence_from
+                    ORDER BY e.stored_at LIMIT 1)
+                WHEN 'rows_quarantined' THEN (
+                    SELECT jsonb_build_object('what', 'completed', 'at', max(e.stored_at), 'rows', count(*))
+                    FROM events e
+                    WHERE e.store_id = a.store_id AND e.type = 'Resolved' AND e.source = a.asset_id AND e.stored_at > a.evidence_from
+                    HAVING count(*) > 0)
+                END AS since) s ON true
+            ORDER BY a.created_at DESC, a.raised_at DESC, a.rule, a.asset_id
             """, connection, tx);
         command.Parameters.Add(new NpgsqlParameter { Value = AlertLimit });
+        command.Parameters.Add(new NpgsqlParameter { Value = coolerLimitC });
         await using var row = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
         var alerts = new List<AlertView>();
         while (await row.ReadAsync(ct).ConfigureAwait(false))
         {
             using var detail = JsonDocument.Parse(row.GetString(5));
+            using var since = row.IsDBNull(7) ? null : JsonDocument.Parse(row.GetString(7));
             alerts.Add(new AlertView(row.GetString(0), row.GetString(1), row.GetFieldValue<DateTimeOffset>(2),
-                row.GetFieldValue<DateTimeOffset>(3), row.GetString(4), detail.RootElement.Clone(), row.GetFieldValue<DateTimeOffset>(6)));
+                row.GetFieldValue<DateTimeOffset>(3), row.GetString(4), detail.RootElement.Clone(), row.GetFieldValue<DateTimeOffset>(6),
+                since?.RootElement.Clone()));
         }
         return (IReadOnlyList<AlertView>)alerts;
     }, ct);

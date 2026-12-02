@@ -89,6 +89,15 @@ public sealed class Outbox : IDisposable
         ALTER TABLE events ADD COLUMN dead_reason TEXT;  -- why it will never be sent; null unless dead-lettered
         CREATE INDEX events_unsent ON events (seq) WHERE sent_at IS NULL AND dead_reason IS NULL;
         """,
+        // 3: the database itself keeps what the code already does (2026-12-02): an event's key and
+        // content never change once stored, so the cloud's copy can always be checked against it, and
+        // an event Kafka has not acknowledged is never deleted. Only sent_at and dead_reason change.
+        """
+        CREATE TRIGGER events_fixed BEFORE UPDATE OF seq, key, connector, type, source, payload, stored_at ON events
+        BEGIN SELECT RAISE(ABORT, 'outbox: an event''s key and content never change once stored'); END;
+        CREATE TRIGGER events_kept BEFORE DELETE ON events WHEN OLD.sent_at IS NULL AND OLD.dead_reason IS NULL
+        BEGIN SELECT RAISE(ABORT, 'outbox: an event is never deleted before Kafka has acknowledged it'); END;
+        """,
     ];
 
     private const string UnsentRows = "sent_at IS NULL AND dead_reason IS NULL";

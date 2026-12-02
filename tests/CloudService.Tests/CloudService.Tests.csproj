@@ -28,6 +28,8 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <!-- The edge agent's tests' logger, shared rather than copied: a test reads what was logged. -->
+    <Compile Include="../EdgeAgent.Tests/ListLogger.cs" Link="ListLogger.cs" />
   </ItemGroup>
 
 </Project>

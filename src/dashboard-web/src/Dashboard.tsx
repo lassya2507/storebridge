@@ -22,7 +22,8 @@ export const HEALTH_EVERY_MS = 30_000;
 
 /**
  * One store's alerts, coolers, sales and data health, kept current: each read at once, then again on every ring for its
- * panel ("alerts", "events") and after every (re)connect (ADR 016, decision 4). The alert list is
+ * panel ("alerts", "events"; the alerts on both, as what has happened since an alert comes from the events) and after
+ * every (re)connect (ADR 016, decision 4). The alert list is
  * always the server's newest alerts; the page only remembers which keys it has seen, to mark the
  * ones that arrived while it was open as new.
  */
@@ -96,6 +97,7 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
       changed: (panel) => {
         if (panel === "alerts") readAlerts();
         if (panel === "events") {
+          readAlerts(); // what has happened since an alert is read from the events
           readCoolers();
           readSales();
           readHealth();
@@ -225,6 +227,11 @@ function AlertItem({ alert, isNew }: { alert: Alert; isNew: boolean }) {
       {d.check && (
         <p className="check">
           <strong>What to check:</strong> {d.check}
+        </p>
+      )}
+      {d.since && (
+        <p className="since">
+          <strong>Since then:</strong> {d.since}
         </p>
       )}
       <p className="when">Stored {utcDayTime(alert.createdAt)}</p>

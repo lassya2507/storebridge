@@ -54,12 +54,22 @@ test("a store manager watches the day's alerts arrive", async ({ page }) => {
   const opened = Date.now();
 
   const seen: Record<string, number> = {};
+  const exportAlert = page.locator("li.alert").filter({ hasText: ALERTS[1][1] });
+  let since: { text: string | null; at: number; exportShown: boolean } | null = null;
   for (const [rule, title] of ALERTS) {
     const item = page.locator("li.alert").filter({ hasText: title });
     await expect(item).toBeVisible({ timeout: 8 * 60_000 });
     seen[rule] = Date.now();
     await expect(item.getByText("New", { exact: true })).toBeVisible(); // it arrived while the page was open
+    if (rule === "cooler_warm") {
+      // What has happened since comes from the events, so an events ring re-reads the alerts: the
+      // cooler back below its limit shows before the next alert (whose ring re-reads them too) exists.
+      const line = item.locator("p.since");
+      await expect(line).toContainText(/^Since then: Back below 5 °C at \d\d:\d\d UTC/, { timeout: 60_000 });
+      since = { text: await line.textContent(), at: Date.now(), exportShown: (await exportAlert.count()) > 0 };
+    }
   }
+  const exportSince = await exportAlert.locator("p.since").count(); // the export never came: nothing since
 
   // The cooler chart (item 6b): COOLER-01's sentence shows its warm spell, and its line is drawn.
   const coolerSentence = page.locator("li.cooler").filter({ hasText: /^COOLER-01/ }).locator("p");
@@ -85,7 +95,7 @@ test("a store manager watches the day's alerts arrive", async ({ page }) => {
   const coolers = await page.request.get("/api/stores/STORE-001/coolers");
   const sales = await page.request.get("/api/stores/STORE-001/sales");
   const result = {
-    opened, seen, csp, refused, sockets, polled, other: other.status(), alertsBytes: (await own.body()).length,
+    opened, seen, since, exportSince, csp, refused, sockets, polled, other: other.status(), alertsBytes: (await own.body()).length,
     coolerText, linePoints, coolersBytes: (await coolers.body()).length, healthText,
     salesText, salesBars, salesBytes: (await sales.body()).length,
   };

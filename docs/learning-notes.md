@@ -97,7 +97,8 @@ in production verifies in about 25 milliseconds.
 (`[Range(1, 3600)]`), checked at startup. ≈ a `pydantic-settings` class.
 
 Sources layer, later overriding earlier: `appsettings.json` (defaults, committed, **never
-secrets**) → `appsettings.Development.json` → **environment variables**.
+secrets**) → `appsettings.{Environment}.json` (none here: the template's Development file only
+repeated the defaults, so it went) → **environment variables**.
 
 That third layer is how `-e EdgeAgent__HeartbeatSeconds=2` changed the interval inside a running
 container with no rebuild. The double underscore expresses nesting: section `EdgeAgent`, key
@@ -1063,8 +1064,8 @@ one taught three more things:
 ### An advisory that arrived mid-session (`cross-spawn`)
 
 - **Check an advisory before you upgrade for it.** A critical advisory for `cross-spawn` (a tool
-  eslint uses) arrived mid-session, with four releases in ten hours. Before installing: the
-  advisory is GitHub-reviewed with a CVE, published in the project's own repository by its
+  eslint uses) arrived mid-session, with six releases in nine hours (7.1.0–7.1.2 and
+  6.0.7–6.0.9). Before installing: the advisory is GitHub-reviewed with a CVE, published in the project's own repository by its
   long-time maintainer, the same npm publisher as before; it affects Windows only. The release notes
   showed 7.1.0 fixed it, 7.1.1 fixed a second injection found the same day, and 7.1.2 a regression,
   so 7.1.2, not the first fixed version. A burst of new releases is also what a hijacked package

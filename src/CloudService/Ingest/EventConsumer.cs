@@ -132,24 +132,33 @@ public sealed class EventConsumer : BackgroundService
         }
     }
 
-    /// <summary>Runs the rules where they are due. A failure is logged and tried again after the next batch.</summary>
+    /// <summary>
+    /// Runs the rules where they are due. A failure is logged and tried again after the next batch.
+    /// Each run logs how long it took, the evidence for <see cref="RulesOnStop"/>, and each new alert
+    /// its key: the store, the rule, the asset and when the evidence starts.
+    /// </summary>
     private async Task RaiseAlerts(CancellationToken stoppingToken)
     {
         if (!_rulesDueEverywhere && _rulesDue.Count == 0)
         {
             return;
         }
+        var where = _rulesDueEverywhere ? "every store" : $"{_rulesDue.Count} store(s)";
         // Not the stopping token itself: a stop gives the rules RulesOnStop to finish.
         using var rules = new CancellationTokenSource(Timeout.InfiniteTimeSpan, _time);
         using var onStop = stoppingToken.Register(() => rules.CancelAfter(RulesOnStop));
+        var started = _time.GetTimestamp();
         try
         {
             var raised = await _rules.RaiseAsync(_rulesDueEverywhere ? null : _rulesDue, rules.Token).ConfigureAwait(false);
             _rulesDueEverywhere = false;
             _rulesDue.Clear();
-            if (raised > 0)
+            _logger.LogInformation("Alert rules for {Where}: {Milliseconds:0} ms, {Raised} new",
+                where, _time.GetElapsedTime(started).TotalMilliseconds, raised.Count);
+            foreach (var a in raised)
             {
-                _logger.LogInformation("Alerts: {Raised} new", raised);
+                _logger.LogInformation("Alert raised: {Rule} ({Severity}) at {Store} for {Asset}, evidence from {EvidenceFrom:O}, raised at {RaisedAt:O}",
+                    a.Rule, a.Severity, a.StoreId, Printable(a.AssetId), a.EvidenceFrom, a.RaisedAt);
             }
         }
         catch (NpgsqlException e) when (!rules.IsCancellationRequested)
@@ -157,6 +166,25 @@ public sealed class EventConsumer : BackgroundService
             _logger.LogWarning("Alert rules not run ({Error}); they run again after the next batch",
                 e is PostgresException p ? p.SqlState : e.GetType().Name);
         }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Alert rules for {Where} cut off by the stop after {Milliseconds:0} ms (they may take {Limit} s); they run for every store at the next start",
+                where, _time.GetElapsedTime(started).TotalMilliseconds, RulesOnStop.TotalSeconds);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// An asset's name as one log line: a file's name comes from the store's PC, and a line break in
+    /// it would otherwise start a log line of its own. Control characters become '?', and at most 200 are kept.
+    /// </summary>
+    private static string Printable(string name)
+    {
+        var shown = name.Length > 200 ? name[..200] : name;
+        return string.Create(shown.Length, shown, (span, s) =>
+        {
+            for (var i = 0; i < s.Length; i++) span[i] = char.IsControl(s[i]) ? '?' : s[i];
+        });
     }
 
     /// <summary>1 s after the first failure, doubling to a minute, each between half and all of that at random. Python: <c>random.uniform(d / 2, d)</c>.</summary>

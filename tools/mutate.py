@@ -198,6 +198,12 @@ TARGETS = {
             "entry.Sha256 ?? \"\", entry.Outcome.ToString()));",
             "entry.Sha256 ?? \"\", entry.Outcome.ToString(), entry.RecordedAtUtc.ToString(\"O\", CultureInfo.InvariantCulture)));"),
         "B29 a file not read sends no reason": ("entry.IsFinal ? null : Shorten(entry.Detail)", "null"),
+        # The database keeps an event as stored (schema step 3, 2026-12-02).
+        "B31 a stored event's key may change": ("BEFORE UPDATE OF seq, key, connector,", "BEFORE UPDATE OF seq, connector,"),
+        "B32 a stored event's payload may change": ("source, payload, stored_at ON events", "source, stored_at ON events"),
+        "B33 an event deleted before Kafka has it": (
+            "WHEN OLD.sent_at IS NULL AND OLD.dead_reason IS NULL", "WHEN OLD.sent_at IS NOT NULL"),
+        "B34 a sent event may never be deleted": ("BEFORE DELETE ON events WHEN OLD.sent_at IS NULL AND OLD.dead_reason IS NULL\n", "BEFORE DELETE ON events\n"),
         "B30 a long reason sent whole": ("detail is { Length: > DetailLimit } ? detail[..DetailLimit] : detail", "detail"),
         "B28 quarantined rows counted as lines": (
             "read?.Records.Count ?? 0, read?.Quarantined.Count ?? 0,", "(read?.Records.Count + read?.Quarantined.Count) ?? 0, read?.Quarantined.Count ?? 0,"),
@@ -441,8 +447,17 @@ TARGETS = {
             "JSON.stringify([a.rule, a.assetId, a.evidenceFrom])", "JSON.stringify([a.rule, a.assetId])"),
         "U3 a text or infinite number shown as a number": (
             "typeof v === \"number\" && Number.isFinite(v) ? String(v)", "v !== undefined && v !== null ? String(v)"),
-        "U4 the limit read from the wrong field": ('num(a.detail, "limit_c")', 'num(a.detail, "defrost_max_minutes")'),
+        "U4 the limit read from the wrong field": ('above ${num(a.detail, "limit_c")} °C for', 'above ${num(a.detail, "defrost_max_minutes")} °C for'),
         "U6 the agent's reason a file was not read left out": ('typeof reason === "string" && reason !== ""', 'typeof reason === "number"'),
+        "U7 a cooler said back below its limit with nothing since": ('since: what === "cooled" ?', 'since: true ?'),
+        "U8 an export that came but was not read called read": (
+            'const read = arrived && text(a.since, "outcome") === "Processed";', "const read = arrived;"),
+        "U9 a file not yet read said to be in the cloud": (
+            '${read ? "" : " None of its rows are in the cloud."}', ""),
+        "U10 nothing to check while the file is still unread": ("check: read ? \"\" : check,", "check: \"\","),
+        "U11 completed rows counted from the alert, not the events": ('const rows = num(a.since, "rows");', 'const rows = num(a.detail, "quarantined");'),
+        "U12 the advice asks for the file to be exported again": (
+            '"again by itself, so the till need not export it again.",', '"again by itself; then export the file again.",'),
         "U5 times in the machine's own zone": (
             'new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", hour: "2-digit"', 'new Intl.DateTimeFormat("en-GB", { hour: "2-digit"'),
     }),
@@ -450,6 +465,9 @@ TARGETS = {
         "D2 a ring not re-read": ('if (panel === "alerts") readAlerts();', 'if (panel === "never") readAlerts();'),
         "D3 any panel's ring re-reads the alerts": ('if (panel === "alerts") readAlerts();', "readAlerts();"),
         "D4 no re-read after a reconnect": ("      connected: readAll,", "      connected: () => {},"),
+        "D19 an events ring does not re-read the alerts, so what happened since never shows": (
+            "          readAlerts(); // what has happened since an alert is read from the events\n", ""),
+        "D20 what happened since not shown": ("<strong>Since then:</strong> {d.since}", "{null}"),
         "D11 an events ring does not re-read the coolers": ("          readCoolers();\n          readSales();\n", "          readSales();\n"),
         "D14 no reading on a timer, so a quiet agent never shows": (
             "const timer = setInterval(readHealth, HEALTH_EVERY_MS);", "const timer = setInterval(() => {}, HEALTH_EVERY_MS);"),
@@ -737,6 +755,20 @@ TARGETS = {
         "R20 a price that is not a number reaches the cast": (
             "CASE WHEN jsonb_typeof(data->'Quantity') = 'number' AND jsonb_typeof(data->'UnitPrice') = 'number'", "CASE WHEN true"),
         "R21 bars that are not the exports' half hours": ("public const int SalesBucketMinutes = 30;", "public const int SalesBucketMinutes = 5;"),
+        # What happened since an alert, from the events (2026-12-02).
+        "S1 a cooler back below its limit at any reading": (
+            "THEN (e.data->'Value')::numeric END) < $2", "THEN (e.data->'Value')::numeric END) < $2 + 100"),
+        "S2 a reading before the alert counted": (" AND e.occurred_at > a.raised_at\n", "\n"),
+        "S3 another cooler's reading counted": ("AND e.data->>'AssetId' = a.asset_id AND e.data->>'Metric'", "AND e.data->>'Metric'"),
+        "S4 a defrost state read as a temperature": (
+            "AND e.data->>'AssetId' = a.asset_id AND e.data->>'Metric' = 'air_temperature_c'\n", "AND e.data->>'AssetId' = a.asset_id\n"),
+        "S5 any file counted as the missing export": ("AND e.source = a.detail->>'file'", "AND e.source LIKE 'pos%'"),
+        "S6 a read before the refusal counted": (
+            "AND e.data->>'Outcome' = 'Processed' AND e.stored_at > a.evidence_from", "AND e.data->>'Outcome' = 'Processed'"),
+        "S7 a later refusal counted as read": ("AND e.data->>'Outcome' = 'Processed' AND e.stored_at", "AND e.stored_at"),
+        "S8 another file's completed rows counted": (
+            "AND e.type = 'Resolved' AND e.source = a.asset_id", "AND e.type = 'Resolved'"),
+        "S9 what happened since not sent": ("                since?.RootElement.Clone()));", "                null));"),
         "R22 the currency not given": ("return new SalesView(currency, SalesBucketMinutes, day,", 'return new SalesView("GBP", SalesBucketMinutes, day,'),
         "R23 half hours on UTC's clock, not the store's": (
             "SELECT date_bin(make_interval(mins => $3), at, $1) AS bucket,", "SELECT date_bin(make_interval(mins => $3), at, timestamptz '2000-01-01') AS bucket,"),
@@ -756,6 +788,12 @@ TARGETS = {
         "N3 not closed on stop": ("            _source.Close();\n", ""),
         "N8 a stop cuts the rules short": ("stoppingToken.Register(() => rules.CancelAfter(RulesOnStop));", "stoppingToken.Register(rules.Cancel);"),
         "N9 rules that hang hold up a stop": ("stoppingToken.Register(() => rules.CancelAfter(RulesOnStop));", "stoppingToken.Register(() => { });"),
+        "N10 the rules' time not logged": ("_time.GetElapsedTime(started).TotalMilliseconds, raised.Count);", "0, raised.Count);"),
+        "N11 a new alert not logged": ("            foreach (var a in raised)\n", "            foreach (var a in raised.Take(0))\n"),
+        "N12 a file's line break reaches the log": ("Printable(a.AssetId)", "a.AssetId"),
+        "N13 a stop that cuts the rules off says nothing": (
+            "catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)\n        {\n            _logger.LogWarning(",
+            "catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)\n        {\n            _logger.LogWarning("),
         "N4 a turn may run on the thread that ended a pause": ("                await Task.Yield();\n", ""),
         "N5 the rules not run at startup": ("for (var first = true;", "for (var first = false;"),
         "N6 a failed run forgets what was due": (
@@ -779,7 +817,7 @@ TARGETS = {
         "A7 no sales read as a missing export": ("AND e.type = 'FileReceived' AND e.source = s.file", "AND e.type = 'PosLine' AND e.source = s.file"),
         "A8 the grace ignored": ("WHERE s.slot + make_interval(mins => $5::int) <= s.now", "WHERE s.slot <= s.now"),
         "A9 a 12-hour clock in the file name": ("'YYYYMMDD_HH24MI'", "'YYYYMMDD_HHMI'"),
-        "A10 an alert stored twice": (" ON CONFLICT DO NOTHING RETURNING store_id\", connection, tx);", " RETURNING store_id\", connection, tx);"),
+        "A10 an alert stored twice": (" ON CONFLICT DO NOTHING RETURNING store_id, rule,", " RETURNING store_id, rule,"),
         # The defrosts the controller reports (ADR 015).
         "A11 reported defrosts ignored": ("            WHERE defrosting\n", "            WHERE false\n"),
         "A12 a defrost that never ends excused for ever": (
@@ -798,9 +836,17 @@ TARGETS = {
         "A20 quarantined rows raise nothing": ("(data->'Quarantined')::numeric END) > 0", "(data->'Quarantined')::numeric END) > 1000000"),
         "A21 the file rules never run": ("        yield return (FileNotReadSql, Stores);\n", ""),
         # The notice to the dashboard (ADR 016).
-        "A22 no notice for a new alert": ("        await Changes.NotifyAsync(tx, Changes.Alerts, changed, ct).ConfigureAwait(false);\n", ""),
+        "A22 no notice for a new alert": (
+            "        await Changes.NotifyAsync(tx, Changes.Alerts, raised.Select(a => a.StoreId).ToHashSet(StringComparer.Ordinal), ct).ConfigureAwait(false);\n", ""),
         "A23 a notice for every store checked, new alert or not": (
-            "Changes.NotifyAsync(tx, Changes.Alerts, changed, ct)", "Changes.NotifyAsync(tx, Changes.Alerts, stores ?? changed, ct)"),
+            "Changes.NotifyAsync(tx, Changes.Alerts, raised.Select(a => a.StoreId).ToHashSet(StringComparer.Ordinal), ct)",
+            "Changes.NotifyAsync(tx, Changes.Alerts, stores ?? raised.Select(a => a.StoreId).ToHashSet(StringComparer.Ordinal), ct)"),
+        # What the rules return is what they stored: the consumer logs each (2026-12-02).
+        "A25 the alert read back with its times swapped": (
+            "row.GetFieldValue<DateTimeOffset>(3), row.GetFieldValue<DateTimeOffset>(4), row.GetString(5)",
+            "row.GetFieldValue<DateTimeOffset>(4), row.GetFieldValue<DateTimeOffset>(3), row.GetString(5)"),
+        "A26 the alerts returned are not the ones stored": (
+            "RETURNING store_id, rule, asset_id, evidence_from, raised_at,", "RETURNING store_id, rule, asset_id, raised_at, evidence_from,"),
     }),
     "cloud-kafka": ("src/CloudService/Ingest/KafkaSource.cs", "KafkaSettingsTests", {
         "K1 Kafka's automatic store left on": ("EnableAutoOffsetStore = false,", "EnableAutoOffsetStore = true,"),

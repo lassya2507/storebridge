@@ -253,6 +253,24 @@ check("dashboard: the page on 127.0.0.1:8080 under its Content Security Policy; 
       f"100 KB body {too_big}; coolers {coolers_status}: {buckets} five-minute buckets in {len(coolers_body):,} bytes; health {health_status}: {feeds}, "
       f"{health.get('quarantinedRows')} set aside, in {len(health_body):,} bytes")
 
+# What has happened since each alert, read from the events (ADR 014: an alert never changes), against
+# the cooler's own file read here: its first air reading below the limit after the alert. The 19:00
+# export never came, so its alert has nothing since.
+def utc(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
+warm = next((a for a in alerts if (a["rule"], a["assetId"]) == ("cooler_warm", "COOLER-01")), None)
+missing = next((a for a in alerts if a["rule"] == "missing_export"), None)
+with (day / "sensors/cooler_STORE-001_COOLER-01.csv").open(newline="") as f:
+    cooled = next(((utc(r["timestamp"]), Decimal(r["value"])) for r in csv.DictReader(f)
+                   if warm and r["metric"] == "air_temperature_c" and utc(r["timestamp"]) > utc(warm["raisedAt"]) and Decimal(r["value"]) < 5), None)
+since = (warm or {}).get("since") or {}
+check("dashboard: each alert says what happened since, from the events: the cooler back below 5 °C as its file shows; "
+      "the export that never came, nothing",
+      cooled is not None and since.get("what") == "cooled" and utc(since.get("at", "1970-01-01T00:00:00Z")) == cooled[0]
+      and Decimal(str(since.get("value_c"))) == cooled[1] and missing is not None and missing.get("since") is None,
+      f"COOLER-01 alert at {warm and warm['raisedAt']}: since {since or None}; its file: below 5 °C first at "
+      f"{f'{cooled[0]:%H:%M} UTC ({cooled[1]} °C)' if cooled else 'never'}; 19:00 export since {missing and missing.get('since')}")
+
 
 def till_sales(folder, zone="Europe/London"):
     """Each half hour's sales, cancellations and receipts, worked out here from the till files, not by
@@ -358,10 +376,14 @@ check("dashboard: non-root, read-only image, no capabilities, memory capped at 2
       f"uid {dash_uid}, memory.max {dash_limit}, listener {listener or 'not connected'}")
 memory = {c: sh("docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", f"storebridge-{c}-1").stdout.strip()
           for c in ("edge-agent", "kafka", "postgres", "cloud", "dashboard")}
-peak = {c: int(inside("cat /sys/fs/cgroup/memory.peak", c).stdout.strip() or 0) // 2**20 for c in ("kafka", "postgres", "cloud", "dashboard")}
-print(f"      machine type {inside('uname -m').stdout.strip()}; memory after the day: agent {memory['edge-agent']}, "
+# Each container's own highest use since it started (cgroup v2), and their sum: an upper bound for the
+# stack, as the peaks need not coincide. The whole day at once is the heaviest load the stack sees.
+peak = {c: int(inside("cat /sys/fs/cgroup/memory.peak", c).stdout.strip() or 0) // 2**20
+        for c in ("edge-agent", "scheduling-api", "kafka", "postgres", "cloud", "dashboard")}
+print(f"      machine type {inside('uname -m').stdout.strip()}; memory after the day: agent {memory['edge-agent']} (peak {peak['edge-agent']} MiB), "
       f"Kafka {memory['kafka']} (peak {peak['kafka']} MiB), PostgreSQL {memory['postgres']} (peak {peak['postgres']} MiB), "
-      f"cloud {memory['cloud']} (peak {peak['cloud']} MiB), dashboard {memory['dashboard']} (peak {peak['dashboard']} MiB)")
+      f"cloud {memory['cloud']} (peak {peak['cloud']} MiB), dashboard {memory['dashboard']} (peak {peak['dashboard']} MiB), "
+      f"scheduling API peak {peak['scheduling-api']} MiB; the peaks add up to {sum(peak.values())} MiB")
 
 sh("docker", "compose", "stop", check=True)
 codes = {c: sh("docker", "inspect", "--format", "{{.State.ExitCode}}", f"storebridge-{c}-1").stdout.strip()

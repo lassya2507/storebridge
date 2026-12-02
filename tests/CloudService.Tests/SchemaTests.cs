@@ -80,6 +80,7 @@ public sealed class SchemaTests(PostgresFixture postgres)
         {
             await AssertRefused(db.Ingest, $"UPDATE {table} SET store_id = 'STORE-002'");
             await AssertRefused(db.Ingest, $"DELETE FROM {table}");
+            await AssertRefused(db.Reader, $"UPDATE {table} SET store_id = 'STORE-002'");
             await AssertRefused(db.Reader, $"DELETE FROM {table}");
         }
         await AssertRefused(db.Reader, """

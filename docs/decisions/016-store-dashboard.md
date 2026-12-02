@@ -208,9 +208,15 @@ real clock (`DateTimeOffset.UtcNow` in ASP.NET Core 10.0.15's `HttpConnectionMan
   five-minute blocks; 3 defrosts.", with no policy violation; 40 rings over the one WebSocket; 3.9 s
   evidence to screen. 45 planted bugs (page-latest, page-coolers, page-dashboard, page-api,
   cloud-store, cloud-store-reader, cloud-changes) and cloud-dashboard's 31, all caught.
-- The size of an alerts answer: **529 bytes** for the real day's two alerts (docker_check, 14:43 EST;
-  530 in the demo, its `created_at` one digit longer). At the cap of 200 alerts that is about 53 KB
-  (arithmetic, not measured).
+- The one exception to the 7-day rule so far (2026-12-01): `cross-spawn` 7.0.6 → 7.1.2, used only
+  by eslint while building, for GHSA-ghv9-86vm-4v8m (critical, Windows only), which fails CI's
+  `npm audit --audit-level=low`. 7.1.2 was 3 days old (published 2026-11-29 03:57 UTC). Checked
+  first: a GitHub-reviewed advisory with a CVE, the same npm publisher as 7.0.6, the lock's hash
+  equal to the registry's (`npm view cross-spawn@7.1.2 dist.integrity`). It meets the rule from
+  2026-12-06.
+- The size of an alerts answer: **617 bytes** for the real day's two alerts, what has happened
+  since included (docker_check, 2026-12-02 16:07–16:12 EST; 529 before it); 616 and 617 in two
+  demo runs. At the cap of 200 alerts that is about 62 KB (arithmetic, not measured).
 
 **Known limits:**
 

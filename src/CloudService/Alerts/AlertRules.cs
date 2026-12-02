@@ -45,8 +45,8 @@ public sealed record Alert(
 
 public interface IAlertRules
 {
-    /// <summary>Stores what the rules find for these stores (every store when null). Returns how many alerts are new.</summary>
-    Task<int> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct);
+    /// <summary>Stores what the rules find for these stores (every store when null). Returns the alerts that are new.</summary>
+    Task<IReadOnlyList<Alert>> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct);
 }
 
 /// <summary>
@@ -198,8 +198,7 @@ public sealed class AlertRules(NpgsqlDataSource db, RuleOptions options) : IAler
             await using var reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await reader.ReadAsync(ct).ConfigureAwait(false))
             {
-                alerts.Add(new Alert(reader.GetString(0), reader.GetString(1), reader.GetString(2),
-                    reader.GetFieldValue<DateTimeOffset>(3), reader.GetFieldValue<DateTimeOffset>(4), reader.GetString(5), reader.GetString(6)));
+                alerts.Add(Read(reader));
             }
         }
         return alerts;
@@ -209,28 +208,31 @@ public sealed class AlertRules(NpgsqlDataSource db, RuleOptions options) : IAler
     /// Stores the new alerts and, in the same transaction, sends one notice per store that got one
     /// (<see cref="Changes"/>): the dashboard hears of an alert only once it is committed.
     /// </summary>
-    public async Task<int> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct)
+    public async Task<IReadOnlyList<Alert>> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct)
     {
         await using var connection = await db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
-        var raised = 0;
-        var changed = new HashSet<string>(StringComparer.Ordinal);
+        var raised = new List<Alert>();
         foreach (var (sql, bind) in Rules())
         {
             // RETURNING gives only the rows inserted now, not those already stored.
-            await using var command = new NpgsqlCommand($"INSERT INTO alerts ({Columns}) {sql} ON CONFLICT DO NOTHING RETURNING store_id", connection, tx);
+            await using var command = new NpgsqlCommand(
+                $"INSERT INTO alerts ({Columns}) {sql} ON CONFLICT DO NOTHING RETURNING store_id, rule, asset_id, evidence_from, raised_at, severity, detail::text",
+                connection, tx);
             bind(command, stores);
             await using var inserted = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await inserted.ReadAsync(ct).ConfigureAwait(false))
             {
-                raised++;
-                changed.Add(inserted.GetString(0));
+                raised.Add(Read(inserted));
             }
         }
-        await Changes.NotifyAsync(tx, Changes.Alerts, changed, ct).ConfigureAwait(false);
+        await Changes.NotifyAsync(tx, Changes.Alerts, raised.Select(a => a.StoreId).ToHashSet(StringComparer.Ordinal), ct).ConfigureAwait(false);
         await tx.CommitAsync(ct).ConfigureAwait(false);
         return raised;
     }
+
+    private static Alert Read(NpgsqlDataReader row) => new(row.GetString(0), row.GetString(1), row.GetString(2),
+        row.GetFieldValue<DateTimeOffset>(3), row.GetFieldValue<DateTimeOffset>(4), row.GetString(5), row.GetString(6));
 
     private IEnumerable<(string Sql, Action<NpgsqlCommand, IReadOnlyCollection<string>?> Bind)> Rules()
     {

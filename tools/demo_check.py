@@ -6,7 +6,8 @@ Starts compose.yaml with compose.demo.yaml from empty volumes, the day replayed 
 tick (REPLAY_SPEED, REPLAY_TICK), so the warm cooler comes about a minute and a quarter in. Playwright
 (src/dashboard-web/e2e) signs in as STORE-001 and waits for the day's alerts. Checks: the page runs
 under its Content Security Policy with nothing refused; the rings come over the hub's WebSocket and
-nothing over HTTP polling; each alert appears while the page is open; another store's alerts are
+nothing over HTTP polling; each alert appears while the page is open, and the cooler's says, live,
+that it is back below its limit (the export that never came, nothing since); another store's alerts are
 refused from the signed-in browser; the cooler chart, the sales (the missing export a half hour with
 none) and the data health are drawn; Kafka stopped for real, the panel says the agent has gone quiet.
 Measures the time from the replayer writing the reading that raised the warm-cooler alert (Docker's timestamp on its log line) to the alert on screen (the
@@ -89,6 +90,12 @@ check("demo: in Chrome, signed in as STORE-001, the day's alerts appeared while 
       run.returncode == 0 and set(seen) == {"cooler_warm", "missing_export"},
       ", ".join(f"{rule} {(t - result['opened']) / 1000:.1f} s after the page went live" for rule, t in seen.items())
       if seen else (run.stdout + run.stderr)[-1500:])
+since = result.get("since") or {}
+check("demo: what has happened since an alert, read live from the events: COOLER-01 back below 5 °C before the next alert existed; the export that never came, nothing",
+      (since.get("text") or "").startswith("Since then: Back below 5 °C at") and since.get("exportShown") is False and result.get("exportSince") == 0,
+      f"{since.get('text')!r} {(since['at'] - result['opened']) / 1000:.1f} s after the page went live, the export's alert "
+      f"{'already shown' if since.get('exportShown') else 'not yet shown'}; {result.get('exportSince')} 'since' lines on the export's alert"
+      if since.get("at") else "never shown")
 check("demo: nothing refused under the Content Security Policy (the page's own violation events and Chrome's console)",
       result.get("csp") == [] and result.get("refused") == [],
       f"{len(result.get('csp', []))} violation events, {len(result.get('refused', []))} console messages" if result else "no result")

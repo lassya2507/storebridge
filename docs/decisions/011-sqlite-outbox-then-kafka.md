@@ -22,6 +22,9 @@ development Mac has about 4 GB of memory for everything, Kafka included.
    `INSERT OR IGNORE`: that also skips a row breaking any other rule, which would then vanish.
    The tables are `STRICT` (types enforced) and versioned in `PRAGMA user_version`; an outbox from
    a newer agent is refused. A separate `agent.lock` stops a second agent using the same folder.
+   Since step 3 (2026-12-02) the database also refuses to change a stored event's key or content,
+   or to delete one Kafka has not acknowledged (two triggers): only `sent_at` and `dead_reason`
+   change, so the cloud's copy can always be checked against the store's.
 2. **Durable on commit:** WAL (write-ahead log) mode with `synchronous=FULL`, which SQLite documents
    as durable "in WAL mode", while `NORMAL` "might roll back following a power loss". The bundled
    SQLite (3.53.4) already defaults to FULL (`DEFAULT_WAL_SYNCHRONOUS=2`); the agent sets it anyway,

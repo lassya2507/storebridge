@@ -13,9 +13,11 @@ Connects messy in-store systems (checkout exports, scheduling APIs, sensors, web
 
 The decisions behind each part are in [docs/decisions](docs/decisions); what was built when, and what was measured, is in [PROGRESS.md](PROGRESS.md).
 
+Not built yet: the "break it" panel, interactive API docs, an evals page, the Azure deployment, sign-in with roles, and the Store Ops Agent ([docs/demo-plan.md](docs/demo-plan.md)).
+
 ## Run the demo
 
-Needs Docker (about 4 GB of memory for it) and Python 3.14. The simulated day is replayed at 120× from 07:00, so it takes about 9 minutes.
+Needs Docker and Python 3.14. The six containers' memory peaks add up to 810 MiB (`tools/docker_check.py`, on a Mac giving Docker about 4 GB). The simulated day is replayed at 120× from 07:00, so it takes about 9 minutes.
 
 1. Make the simulated store-day (standard library only): `python3 -m sim.run --seed 1 --date 2026-11-23 --stores 1`
 2. `cp .env.example .env`, then fill in its five secrets as it describes.

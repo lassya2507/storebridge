@@ -931,6 +931,15 @@ try:
           f"{last5.get('Dead')} given up; the alerts above match run 4's, which had none")
     check("run 5: agent and cloud stop cleanly on SIGTERM; no errors logged",
           code5 == (0, 0) and not any("fail: " in l for l in lines5), f"exit codes {code5}")
+    # Every rules run logs how long it took (EventConsumer): the evidence for the 5 s a stop gives them.
+    # Run 4b's first judged the whole day at once; run 5's, a day arriving over time. Run 5 stops on
+    # SIGTERM, so each alert it raised has its own log line (run 4 was killed, its last lines lost).
+    took = sorted(int(m) for l in lines4 + lines5 for m in re.findall(r"Alert rules for [^:]+: (\d+) ms", l))
+    logged5 = sum("Alert raised: " in l for l in lines5)
+    check("cloud: every rules run logged how long it took, each inside the 5 s a stop allows; each alert of run 5 logged once",
+          bool(took) and took[-1] < 5000 and logged5 == len(replayed_alerts),
+          f"{len(took)} runs in runs 4, 4b and 5: median {took[len(took) // 2] if took else '?'} ms, longest {took[-1] if took else '?'} ms; "
+          f"run 5: {logged5} alerts logged, {len(replayed_alerts)} stored")
 
     logs = lines1 + lines2 + lines3 + lines4 + lines5
     check("logs never contain a staff ID, the secret or a database password",

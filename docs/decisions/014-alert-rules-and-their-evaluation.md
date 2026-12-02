@@ -35,7 +35,12 @@ so an alert within an hour of the first warm reading leaves time to save the foo
    running a rule again changes nothing. The same SQL answers the evaluation. They also run for every
    store at startup, and a stop lets them finish for what is already stored, for at most 5 s
    (`EventConsumer.RulesOnStop`): a batch is marked done before its rules run, so a stop that cut
-   them short left its alerts until the next start (found by the real run, 2026-12-01).
+   them short left its alerts until the next start (found by the real run, 2026-12-01). Each run
+   logs how long it took and each new alert its key, so every alert has a log line behind it and
+   the 5 s has a measurement behind it. What happened after an alert (a cooler back below the
+   limit, a missing export arriving, a refused file read once its column is mapped, a cut-off row
+   completed) is read from the events whenever the alerts are read, never written into the alert
+   (2026-12-02): a page that kept saying "none of its rows are in the cloud" after the fix was wrong.
 2. **Event time.** A rule judges by the readings' own timestamps, and an alert carries the time of
    the reading that raised it. Time to detect = that time − `detectable_at`. The simulator writes a
    cooler's whole day in one file, so the wall clock would time the file, not the rule.

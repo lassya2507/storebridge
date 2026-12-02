@@ -126,7 +126,8 @@ public sealed class OutboxSenderTests : IDisposable
         {
             db.Open();
             using var damage = db.CreateCommand();
-            damage.CommandText = "UPDATE events SET payload = '{\"Invoice\": \"A1\"' WHERE key = 'key-A1'"; // cut short
+            // Damage on the disk never asks the outbox's triggers (schema step 3), so this goes around them too.
+            damage.CommandText = "DROP TRIGGER events_fixed; UPDATE events SET payload = '{\"Invoice\": \"A1\"' WHERE key = 'key-A1'"; // cut short
             damage.ExecuteNonQuery();
         }
         using var sender = Sender();

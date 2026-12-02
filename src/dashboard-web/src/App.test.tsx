@@ -115,15 +115,21 @@ it("shows hostile text from an event as text: no element is ever made from it", 
   expect(container.querySelector("li")!.className).toBe("alert severity-other"); // an unknown severity never reaches the class
 });
 
-it("re-reads on a ring for its panel only, and marks what arrived since it opened as new until seen", async () => {
-  const api = fakeApi({}, [[cooler], [missing, cooler]]);
+it("re-reads on an alerts or events ring, shows what happened since, and marks what arrived since it opened as new until seen", async () => {
+  const cooled = { ...cooler, since: { what: "cooled", at: "2026-11-23T13:50:00Z", value_c: 4.2 } };
+  const api = fakeApi({}, [[cooler], [cooled], [missing, cooled]]);
   const hub = fakeHub();
   render(<App api={api} connect={hub.connect} />);
   await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes");
   expect(screen.queryByText("New")).toBeNull(); // there when the page opened: not new
+  expect(screen.queryByText("Since then:")).toBeNull();
 
-  hub.ring("events"); // another panel's change: nothing to read here
+  hub.ring("door"); // a panel this page does not know: nothing to read
   expect(api.alerts).toHaveBeenCalledTimes(1);
+  hub.ring("events"); // what has happened since an alert comes from the events
+  expect(await screen.findByText("Back below 5 °C at 13:50 UTC (4.2 °C).")).toBeTruthy();
+  expect(screen.getByText("Since then:")).toBeTruthy();
+  expect(screen.queryByText("New")).toBeNull(); // the same alert, with more said: not new
   hub.ring("alerts");
   await screen.findByText("The till's 19:00 export did not arrive");
 
@@ -227,7 +233,7 @@ it("draws each cooler with its sentence, and re-reads the coolers on an events r
   hub.ring("alerts");
   hub.ring("events");
   await vi.waitFor(() => expect(coolers).toHaveBeenCalledTimes(2));
-  expect(api.alerts).toHaveBeenCalledTimes(2);
+  expect(api.alerts).toHaveBeenCalledTimes(3); // the alerts on both rings: what happened since comes from the events
   hub.connected(); // after a reconnect, both
   await vi.waitFor(() => expect(coolers).toHaveBeenCalledTimes(3));
 });

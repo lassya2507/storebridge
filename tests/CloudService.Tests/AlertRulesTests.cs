@@ -385,16 +385,16 @@ public sealed class AlertRulesTests(PostgresFixture postgres)
         var rules = new AlertRules(db.Ingest, TenMinutes);
         await using var notices = await HeardNotices.ListenAsync(db.Reader, Ct);
 
-        Assert.Equal(3, await rules.RaiseAsync(null, Ct));
+        Assert.Equal(3, (await rules.RaiseAsync(null, Ct)).Count);
         Assert.Equal(["alerts STORE-001", "alerts STORE-002"], (await notices.TakeAsync(Ct)).Order());
 
-        Assert.Equal(0, await rules.RaiseAsync(null, Ct));
-        Assert.Equal(0, await rules.RaiseAsync(["STORE-001", "STORE-003"], Ct)); // as after a batch: checked, nothing new
+        Assert.Empty(await rules.RaiseAsync(null, Ct));
+        Assert.Empty(await rules.RaiseAsync(["STORE-001", "STORE-003"], Ct)); // as after a batch: checked, nothing new
         Assert.Empty(await notices.TakeAsync(Ct)); // already stored: nothing changed, nothing to re-read
     }
 
     [Fact]
-    public async Task Raising_again_stores_nothing_new_and_the_reader_sees_only_its_store()
+    public async Task Raising_again_stores_nothing_new_returns_what_it_stored_and_the_reader_sees_only_its_store()
     {
         await using var db = await postgres.DatabaseAsync();
         await new EventStore(db.Ingest).StoreAsync([
@@ -402,9 +402,13 @@ public sealed class AlertRulesTests(PostgresFixture postgres)
             .. Readings("STORE-002", "COOLER-01", At(5, 0), Repeat("8.0", 15))], Ct);
         var rules = new AlertRules(db.Ingest, TenMinutes);
 
-        Assert.Equal(2, await rules.RaiseAsync(null, Ct));
-        Assert.Equal(0, await rules.RaiseAsync(null, Ct));
-        Assert.Equal(0, await rules.RaiseAsync(["STORE-001"], Ct));
+        // What comes back is what was stored, column for column: the consumer logs each one (ADR 014).
+        var raised = await rules.RaiseAsync(null, Ct);
+        Assert.Equal((await rules.FindAsync(null, Ct)).OrderBy(a => a.StoreId), raised.OrderBy(a => a.StoreId));
+        Assert.Equal(("STORE-002", "cooler_warm", "COOLER-01", At(5, 0), At(5, 10), "critical"),
+            raised.Where(a => a.StoreId == "STORE-002").Select(a => (a.StoreId, a.Rule, a.AssetId, a.EvidenceFrom, a.RaisedAt, a.Severity)).Single());
+        Assert.Empty(await rules.RaiseAsync(null, Ct));
+        Assert.Empty(await rules.RaiseAsync(["STORE-001"], Ct));
 
         await using var connection = await db.Reader.OpenConnectionAsync(Ct);
         await using var tx = await connection.BeginTransactionAsync(Ct);

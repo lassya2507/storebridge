@@ -10,13 +10,15 @@ export interface Alert {
   severity: string;
   detail: unknown; // JSON from the database: untrusted, every field checked before use
   createdAt: string; // ISO time: when the cloud stored it
+  since?: unknown; // what the events show happened after it, or null: untrusted, every field checked before use
 }
 
-/** What the page shows for one alert. Every string is shown as text, never as markup. */
+/** What the page shows for one alert. Every string is shown as text, never as markup; an empty one is not shown. */
 export interface Described {
   title: string;
   detail: string;
   check: string;
+  since: string; // what has happened since, from the events (the alert itself never changes)
 }
 
 /** An alert's identity, as the database's key: the same alert read twice has the same key. */
@@ -57,15 +59,22 @@ function text(detail: unknown, name: string): string {
 const NOT_READ: Record<string, [why: string, check: string]> = {
   Rejected: [
     "The agent rejected the whole file, for example because a column it reads is missing, as after a till update.",
-    "Compare the file's column names with the agent's column map, then export the file again.",
+    "Ask store IT to add the new column name to the agent's column map and restart the agent: it then reads this file " +
+      "again by itself, so the till need not export it again.",
   ],
   TooLarge: ["It is over the agent's size limit, so it was not opened.", "Check why the export is so large; the limit is a setting per store."],
   Refused: ["It is a link, or a file the agent may not open, so it was not opened.", "Check it is a plain file in the folder the agent reads."],
   Empty: ["It is empty (zero bytes).", "Check that the till's export ran to the end."],
 };
 
-/** An alert in plain words with what to check. A rule this page does not know is shown by name. */
+/**
+ * An alert in plain words with what to check, and what has happened since (the server reads it from the
+ * events: ADR 014 keeps alerts unchanged). Once a file has come or been read, nothing is left to check.
+ * A rule this page does not know is shown by name.
+ */
 export function describe(a: Alert): Described {
+  const what = text(a.since, "what");
+  const at = text(a.since, "at");
   switch (a.rule) {
     case "cooler_warm":
       return {
@@ -74,30 +83,47 @@ export function describe(a: Alert): Described {
         check:
           "Check the door is shut and the unit is running. Check the food with a probe thermometer and follow the " +
           "store's food-safety procedure. Call refrigeration service if it does not come back down.",
+        since: what === "cooled" ? `Back below ${num(a.detail, "limit_c")} °C at ${utcTime(at)} UTC (${num(a.since, "value_c")} °C).` : "",
       };
-    case "missing_export":
+    case "missing_export": {
+      const arrived = what === "arrived";
+      const read = arrived && text(a.since, "outcome") === "Processed";
       return {
         title: `The till's ${utcTime(a.evidenceFrom)} export did not arrive`,
         detail: `${text(a.detail, "file")} was due at ${utcTime(a.evidenceFrom)} UTC; ${num(a.detail, "grace_minutes")} minutes' grace have passed.`,
-        check:
-          "Check the till PC is on, that its export ran, and that it can reach the folder the agent reads. That half " +
-          "hour's sales are not in the cloud until the file arrives.",
+        check: read
+          ? ""
+          : "Check the till PC is on, that its export ran, and that it can reach the folder the agent reads. That half " +
+            "hour's sales are not in the cloud until the file arrives.",
+        since: read
+          ? `It arrived ${utcDayTime(at)}; its ${num(a.since, "rows")} rows are in the cloud.`
+          : arrived ? `It arrived ${utcDayTime(at)} but was not read: see the alert for that file.` : "",
       };
+    }
     case "file_not_read": {
       const outcome = text(a.detail, "outcome");
       const [why, check] = NOT_READ[outcome] ?? [`The agent recorded it as ${outcome}.`, "Check the file and the agent's log."];
       const reason = field(a.detail, "reason");
       const said = typeof reason === "string" && reason !== "" ? ` The agent's reason: ${reason}.` : "";
-      return { title: `${a.assetId} arrived but was not read`, detail: `${why}${said} None of its rows are in the cloud.`, check };
+      const read = what === "read";
+      return {
+        title: `${a.assetId} arrived but was not read`,
+        detail: `${why}${said}${read ? "" : " None of its rows are in the cloud."}`,
+        check: read ? "" : check,
+        since: read ? `Read ${utcDayTime(at)}: ${num(a.since, "rows")} rows stored.` : "",
+      };
     }
-    case "rows_quarantined":
+    case "rows_quarantined": {
+      const rows = num(a.since, "rows");
       return {
         title: `${num(a.detail, "quarantined")} rows in ${a.assetId} were set aside`,
         detail: `${num(a.detail, "lines")} rows were stored. The rows set aside are kept with the reason, not lost.`,
         check: "Look at why the rows were set aside, then fix the till's export if they keep coming.",
+        since: what === "completed" ? `${rows} cut-off ${rows === "1" ? "row" : "rows"} completed by a later read and stored ${utcDayTime(at)}.` : "",
       };
+    }
     default:
-      return { title: `${a.rule}: ${a.assetId}`, detail: "", check: "" };
+      return { title: `${a.rule}: ${a.assetId}`, detail: "", check: "", since: "" };
   }
 }
 

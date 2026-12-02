@@ -45,7 +45,7 @@ public sealed partial class DashboardTests
         var rules = new AlertRules(_db.Ingest, new RuleOptions { CoolerMinutes = 45 });
 
         await StoreFileNotReadAsync("STORE-002"); // its event rings the events panel (the coolers read events)
-        Assert.Equal(1, await rules.RaiseAsync(null, Ct)); // as the consumer does, logged in as ingest
+        Assert.Single(await rules.RaiseAsync(null, Ct)); // as the consumer does, logged in as ingest
 
         Assert.Equal(Changes.Events, await NextAsync(pageB));
         Assert.Equal(Changes.Alerts, await NextAsync(pageB));
@@ -57,7 +57,7 @@ public sealed partial class DashboardTests
         await QuietAsync(pageA);
 
         await StoreFileNotReadAsync("STORE-001");
-        Assert.Equal(1, await rules.RaiseAsync(null, Ct));
+        Assert.Single(await rules.RaiseAsync(null, Ct));
         Assert.Equal(Changes.Events, await NextAsync(pageA));
         Assert.Equal(Changes.Alerts, await NextAsync(pageA));
         await QuietAsync(pageB);

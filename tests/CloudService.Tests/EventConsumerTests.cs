@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using CloudService.Alerts;
 using CloudService.Ingest;
 using CloudService.Storage;
+using EdgeAgent.Tests;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using Npgsql;
@@ -128,7 +129,8 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
         Assert.Equal(["store 0", "done 0", "rules everywhere", "close"], source.Log.Where(e => e is not ("next" or "next (empty)")));
 
         var hung = new SlowRules(source);
-        using (var consumer = new EventConsumer(new FakeSource([Messages.Event("STORE-001", "b", 1)]), new FlakyStore(source, failures: 0), hung, 500, _time, NullLogger.Instance))
+        var log = new ListLogger<EventConsumer>();
+        using (var consumer = new EventConsumer(new FakeSource([Messages.Event("STORE-001", "b", 1)]), new FlakyStore(source, failures: 0), hung, 500, _time, log))
         {
             await consumer.StartAsync(Ct);
             await Drive(() => hung.Started);
@@ -137,6 +139,46 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
             await stopping; // ends, the rules cut off
         }
         Assert.True(hung.Cancelled);
+        Assert.Contains(log.Entries, e => e.StartsWith("Alert rules for every store cut off by the stop after", StringComparison.Ordinal)
+            && e.EndsWith("ms (they may take 5 s); they run for every store at the next start", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Every rules run logs how long it took, the evidence for <see cref="EventConsumer.RulesOnStop"/>,
+    /// and each new alert its key, on one line even when a file's name from the store holds a line break.
+    /// </summary>
+    [Fact(Timeout = 60_000)]
+    public async Task Each_rules_run_logs_how_long_it_took_and_each_new_alert_on_one_line()
+    {
+        var source = new FakeSource([Messages.Event("STORE-001", "a", 0)], [Messages.Event("STORE-001", "b", 1)]);
+        var at = new DateTimeOffset(2026, 11, 23, 10, 20, 0, TimeSpan.Zero);
+        var rules = new TimedRules(_time, TimeSpan.FromMilliseconds(1234),
+            new Alert("STORE-001", "file_not_read", "pos.csv\ninfo: forged line", at, at, "warning", "{}"));
+        var log = new ListLogger<EventConsumer>();
+        using var consumer = new EventConsumer(source, new FlakyStore(source, failures: 0), rules, 500, _time, log);
+
+        await consumer.StartAsync(TestContext.Current.CancellationToken);
+        for (var i = 0; i < 2000 && rules.Runs < 2; i++) await Task.Delay(2, Ct); // the clock moves only inside the rules
+        await consumer.StopAsync(Ct);
+
+        Assert.Equal([
+            "Alert rules for every store: 1234 ms, 1 new",
+            "Alert raised: file_not_read (warning) at STORE-001 for pos.csv?info: forged line, evidence from 2026-11-23T10:20:00.0000000+00:00, raised at 2026-11-23T10:20:00.0000000+00:00",
+            "Alert rules for 1 store(s): 1234 ms, 0 new"], log.Entries.Where(e => e.StartsWith("Alert", StringComparison.Ordinal)));
+    }
+
+    /// <summary>Rules that take <paramref name="takes"/> on the test's clock and raise <paramref name="first"/> on their first run only.</summary>
+    private sealed class TimedRules(FakeTimeProvider time, TimeSpan takes, Alert first) : IAlertRules
+    {
+        private int _runs;
+
+        public int Runs => Volatile.Read(ref _runs);
+
+        public Task<IReadOnlyList<Alert>> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct)
+        {
+            time.Advance(takes);
+            return Task.FromResult<IReadOnlyList<Alert>>(Interlocked.Increment(ref _runs) == 1 ? [first] : []);
+        }
     }
 
     /// <summary>Moves the fake clock a second at a time, so the consumer's pauses pass, until the condition holds.</summary>
@@ -185,7 +227,7 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
     {
         private int _left = failures;
 
-        public Task<int> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct)
+        public Task<IReadOnlyList<Alert>> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct)
         {
             var where = stores is null ? "everywhere" : string.Join(",", stores.Order());
             if (_left-- > 0)
@@ -194,7 +236,7 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
                 throw new NpgsqlException("connection lost");
             }
             source.Record($"rules {where}");
-            return Task.FromResult(0);
+            return Task.FromResult<IReadOnlyList<Alert>>([]);
         }
     }
 
@@ -209,7 +251,7 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
 
         public void Finish() => _finish.TrySetResult();
 
-        public async Task<int> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct)
+        public async Task<IReadOnlyList<Alert>> RaiseAsync(IReadOnlyCollection<string>? stores, CancellationToken ct)
         {
             _started = true;
             try
@@ -222,7 +264,7 @@ public sealed class EventConsumerTests(PostgresFixture postgres)
                 throw;
             }
             source.Record($"rules {(stores is null ? "everywhere" : string.Join(",", stores.Order()))}");
-            return 1;
+            return [];
         }
     }
 
