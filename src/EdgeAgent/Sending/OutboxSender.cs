@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using EdgeAgent.Storage;
@@ -9,7 +10,8 @@ namespace EdgeAgent.Sending;
 public interface IEventPublisher : IDisposable
 {
     /// <summary>Completes once the broker has acknowledged the message; throws <see cref="PublishException"/> if it did not.</summary>
-    Task PublishAsync(string key, byte[] value);
+    /// <param name="traceParent">The span sending it, sent as the message's <c>traceparent</c> header (ADR 020); null sends no header.</param>
+    Task PublishAsync(string key, byte[] value, string? traceParent = null);
 }
 
 /// <summary>The broker did not acknowledge a message. The event stays unsent and is tried again.</summary>
@@ -185,6 +187,69 @@ public sealed class OutboxSender : BackgroundService
     private async Task<(List<long> Sent, List<DeadLetter> Dead, int Failed, string? Error)> SendAsync(
         IReadOnlyList<OutboxEvent> batch, CancellationToken stoppingToken)
     {
+        var spans = SendSpans(batch);
+        try
+        {
+            var result = await SendAsync(batch, spans, stoppingToken).ConfigureAwait(false);
+            Describe(spans, batch, result.Sent, result.Dead, result.Error);
+            return result;
+        }
+        finally
+        {
+            foreach (var span in spans.Values)
+            {
+                span.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// One span for each file's trace in the batch, a child of the read that stored its events
+    /// (ADR 020): this hop, from the outbox to Kafka's acknowledgement. A file whose events fill more
+    /// than one batch gets one per batch. Started with an explicit parent, then the current span is
+    /// put back, so nothing else is counted as part of a send.
+    /// </summary>
+    private static Dictionary<string, Activity> SendSpans(IReadOnlyList<OutboxEvent> batch)
+    {
+        var spans = new Dictionary<string, Activity>(StringComparer.Ordinal);
+        var current = Activity.Current;
+        foreach (var e in batch)
+        {
+            if (e.Trace is { } trace && !spans.ContainsKey(trace) && Tracing.TryParse(trace, out var read)
+                && Tracing.Source.StartActivity("send to Kafka", ActivityKind.Producer, read) is { } span)
+            {
+                spans[trace] = span.SetTag("messaging.system", "kafka").SetTag("storebridge.connector", e.Connector)
+                    .SetTag("storebridge.file", e.Source);
+            }
+        }
+        Activity.Current = current;
+        return spans;
+    }
+
+    /// <summary>What each send span says: its events, how many Kafka acknowledged; anything less is an error.</summary>
+    private static void Describe(Dictionary<string, Activity> spans, IReadOnlyList<OutboxEvent> batch, List<long> sent, List<DeadLetter> dead, string? error)
+    {
+        if (spans.Count == 0)
+        {
+            return;
+        }
+        var acknowledged = sent.ToHashSet();
+        var deadSeq = dead.Select(d => d.Event.Seq).ToHashSet();
+        foreach (var group in batch.Where(e => e.Trace is not null && spans.ContainsKey(e.Trace)).GroupBy(e => e.Trace!))
+        {
+            var (events, ok, gaveUp) = (group.Count(), group.Count(e => acknowledged.Contains(e.Seq)), group.Count(e => deadSeq.Contains(e.Seq)));
+            var span = spans[group.Key].SetTag("storebridge.events", events).SetTag("storebridge.acknowledged", ok)
+                .SetTag("storebridge.dead_lettered", gaveUp);
+            if (ok < events)
+            {
+                span.SetStatus(ActivityStatusCode.Error, gaveUp > 0 ? $"{gaveUp} dead-lettered" : $"not acknowledged: {error ?? "stopping"}");
+            }
+        }
+    }
+
+    private async Task<(List<long> Sent, List<DeadLetter> Dead, int Failed, string? Error)> SendAsync(
+        IReadOnlyList<OutboxEvent> batch, Dictionary<string, Activity> spans, CancellationToken stoppingToken)
+    {
         var dead = new List<DeadLetter>();
         var sends = new List<(OutboxEvent Event, Task<Exception?> Outcome)>(batch.Count);
         foreach (var e in batch)
@@ -204,7 +269,9 @@ public sealed class OutboxSender : BackgroundService
                 dead.Add(new DeadLetter(e, $"{message.Length:N0} bytes, over the {MaxMessageBytes:N0}-byte limit of one message", message.Length));
                 continue;
             }
-            sends.Add((e, Outcome(() => _publisher.PublishAsync(_storeId, message))));
+            // The send span's context travels with the message; without one, the read's, so the cloud still joins the file's trace.
+            var traceParent = e.Trace is { } t && spans.TryGetValue(t, out var span) ? span.Id : e.Trace;
+            sends.Add((e, Outcome(() => _publisher.PublishAsync(_storeId, message, traceParent))));
         }
 
         // Python equivalent: asyncio.gather(*sends). No send throws: each outcome is null or the error.

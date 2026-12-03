@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text.Json;
@@ -103,6 +104,7 @@ public sealed class SchedulingConnector : IConnector
 
             IReadOnlyList<JsonElement> items;
             string? next;
+            var asked = DateTimeOffset.UtcNow;
             try
             {
                 (items, next) = await GetPageAsync(client, since, cursor, cancellationToken).ConfigureAwait(false);
@@ -119,8 +121,16 @@ public sealed class SchedulingConnector : IConnector
             }
 
             var page = Map(items, firstRow: stored + quarantined + skipped + 1, ref last);
-            // The page's shifts and the state they move the sync to, in one transaction.
-            Save(Advance(_state, page, last?.At), new SourceRead<Shift>(Source, page.Shifts, page.Quarantined, ResolvedCutOffRow: null));
+            // A trace per page that brought something (ADR 020), from when it was asked for; a quiet
+            // poll makes none. Its shifts are saved inside it, so each keeps its context.
+            using (var span = page.Shifts.Count + page.Quarantined.Count == 0 ? null
+                : Tracing.Source.StartActivity("read API page", ActivityKind.Client, parentContext: default, startTime: asked))
+            {
+                span?.SetTag("storebridge.connector", Name).SetTag("storebridge.records", page.Shifts.Count)
+                    .SetTag("storebridge.quarantined", page.Quarantined.Count);
+                // The page's shifts and the state they move the sync to, in one transaction.
+                Save(Advance(_state, page, last?.At), new SourceRead<Shift>(Source, page.Shifts, page.Quarantined, ResolvedCutOffRow: null));
+            }
             (stored, quarantined, skipped) = (stored + page.Shifts.Count, quarantined + page.Quarantined.Count, skipped + page.Skipped);
             cursor = next;
         }

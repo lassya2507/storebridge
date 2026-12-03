@@ -18,6 +18,11 @@ internal static class OutboxDb
         "SELECT key, connector, type, source, payload FROM events ORDER BY seq",
         r => new EventRow(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4)));
 
+    /// <summary>Each event's type, key and stored trace (ADR 020), in arrival order.</summary>
+    public static List<(string Type, string Key, string? Trace)> Traces(string stateFolder) => Query(stateFolder,
+        "SELECT type, key, trace FROM events ORDER BY seq",
+        r => (r.GetString(0), r.GetString(1), r.IsDBNull(2) ? null : r.GetString(2)));
+
     /// <summary>Every ledger entry, oldest first.</summary>
     public static List<LedgerRow> Ledger(string stateFolder) => Query(stateFolder,
         "SELECT connector, path, outcome FROM files ORDER BY seq",

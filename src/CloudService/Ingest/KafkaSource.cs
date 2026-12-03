@@ -52,6 +52,12 @@ public static class KafkaSettings
             AutoOffsetReset = AutoOffsetReset.Earliest,
             LogConnectionClose = false,
             SecurityProtocol = o.AllowPlaintext ? SecurityProtocol.Plaintext : SecurityProtocol.SaslSsl,
+            // What Event Hubs' Kafka endpoint needs (Microsoft Learn, "Apache Kafka client configurations
+            // for Azure Event Hubs"), harmless elsewhere (ADR 019): Azure closes a connection idle for
+            // 240 s, so keep-alives on and metadata refreshed sooner; a dead member noticed in 30 s, not 45.
+            SocketKeepaliveEnable = true,
+            MetadataMaxAgeMs = 180_000,
+            SessionTimeoutMs = 30_000,
         };
         if (!o.AllowPlaintext)
         {
@@ -88,7 +94,8 @@ public sealed class KafkaMessageSource : IMessageSource
         {
             for (var r = _consumer.Consume(wait); r is { IsPartitionEOF: false }; r = _consumer.Consume(TimeSpan.Zero))
             {
-                batch.Add(new KafkaMessage(r.Topic, r.Partition.Value, r.Offset.Value, r.Message.Key, r.Message.Value));
+                var traceParent = r.Message.Headers?.TryGetLastBytes(Tracing.Header, out var header) == true ? Tracing.TraceParent(header) : null;
+                batch.Add(new KafkaMessage(r.Topic, r.Partition.Value, r.Offset.Value, r.Message.Key, r.Message.Value, traceParent));
                 if (batch.Count == max || ct.IsCancellationRequested)
                 {
                     break;

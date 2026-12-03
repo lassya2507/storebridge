@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using EdgeAgent.Csv;
@@ -75,6 +76,11 @@ public sealed class FileDropConnector<T> : IConnector
                 continue;
             }
 
+            // A trace starts here, one per file read (ADR 020): its events are saved inside this span,
+            // so each keeps the span's context and the cloud's spans join the file's trace.
+            using var span = Tracing.Source.StartActivity("read file");
+            span?.SetTag("storebridge.connector", Name).SetTag("storebridge.file", Path.GetFileName(file.Path));
+
             // A switch expression: Python's `match file.readiness:` returning a value. Each arm gives
             // the ledger entry, and the read when the file was read; null when it could not be read.
             (LedgerEntry Entry, SourceRead<T>? Read)? done = file.Readiness switch
@@ -88,18 +94,40 @@ public sealed class FileDropConnector<T> : IConnector
             };
             if (done is null)
             {
+                span?.SetTag("storebridge.outcome", "not read yet");
                 continue; // could not read it this pass; the next pass tries again
             }
 
             // One transaction; the file counts as done only once it has committed.
             var (entry, read) = done.Value;
-            _store.Save(entry, read);
+            try
+            {
+                _store.Save(entry, read);
+            }
+            catch (Exception e)
+            {
+                span?.SetStatus(ActivityStatusCode.Error, $"not saved ({e.GetType().Name})");
+                throw;
+            }
             _ledger.Add(entry);
             recorded.Add(entry);
             Log(entry, read);
+            Describe(span, entry, read);
         }
 
         return recorded;
+    }
+
+    /// <summary>What the read span says: the outcome and counts, as the log does; a file not read is an error.</summary>
+    private static void Describe(Activity? span, LedgerEntry entry, SourceRead<T>? read)
+    {
+        span?.SetTag("storebridge.outcome", entry.Outcome.ToString())
+            .SetTag("storebridge.records", read?.Records.Count ?? 0)
+            .SetTag("storebridge.quarantined", read?.Quarantined.Count ?? 0);
+        if (entry.Outcome is not (FileOutcome.Processed or FileOutcome.Duplicate))
+        {
+            span?.SetStatus(ActivityStatusCode.Error, entry.Detail);
+        }
     }
 
     /// <summary>Counts only: row contents stay out of the logs; they are in the outbox's quarantine events.</summary>

@@ -15,6 +15,10 @@ builder.Services.AddSingleton(TimeProvider.System);
 // before the host starts: a wrong one crashes at boot with a clear message, not at 03:00 in a store.
 builder.Services.AddEdgeAgent(builder.Configuration);
 
+// One trace per file, from reading it to the cloud's alert (ADR 020); sent to Azure Monitor only
+// when APPLICATIONINSIGHTS_CONNECTION_STRING is set.
+builder.Services.AddTracing(builder.Configuration);
+
 builder.Services.AddHostedService<Worker>();
 
 var host = builder.Build();

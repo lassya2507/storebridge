@@ -15,6 +15,10 @@
     <PackageReference Include="Microsoft.Extensions.Http.Resilience" Version="11.0.1" />
     <!-- Supplies .ValidateDataAnnotations(), so [Range] on EdgeAgentOptions is enforced at startup. -->
     <PackageReference Include="Microsoft.Extensions.Options.DataAnnotations" Version="10.0.15" />
+    <!-- Tracing (ADR 020): OpenTelemetry's hosting, and Microsoft's exporter to Azure Monitor, used
+         only when APPLICATIONINSIGHTS_CONNECTION_STRING is set. -->
+    <PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.21.0" />
+    <PackageReference Include="Azure.Monitor.OpenTelemetry.Exporter" Version="1.10.0" />
   </ItemGroup>
 
 </Project>

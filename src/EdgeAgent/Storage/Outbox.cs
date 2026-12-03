@@ -10,7 +10,8 @@ namespace EdgeAgent.Storage;
 /// <summary>An event as stored, read back for sending.</summary>
 /// <param name="Seq">Arrival order, across every connector.</param>
 /// <param name="StoredAt">UTC, ISO 8601, as stored.</param>
-public sealed record OutboxEvent(long Seq, string Key, string Connector, string Type, string Source, string Payload, string StoredAt);
+/// <param name="Trace">The span that read it, as a W3C <c>traceparent</c> (ADR 020); null if none was recording.</param>
+public sealed record OutboxEvent(long Seq, string Key, string Connector, string Type, string Source, string Payload, string StoredAt, string? Trace = null);
 
 /// <summary>An event the agent will never send, and why. <paramref name="Bytes"/> is the size of its message.</summary>
 public sealed record DeadLetter(OutboxEvent Event, string Reason, int Bytes);
@@ -97,6 +98,13 @@ public sealed class Outbox : IDisposable
         BEGIN SELECT RAISE(ABORT, 'outbox: an event''s key and content never change once stored'); END;
         CREATE TRIGGER events_kept BEFORE DELETE ON events WHEN OLD.sent_at IS NULL AND OLD.dead_reason IS NULL
         BEGIN SELECT RAISE(ABORT, 'outbox: an event is never deleted before Kafka has acknowledged it'); END;
+        """,
+        // 4: each event's place in its trace (ADR 020): the span that read it, kept like its content.
+        """
+        ALTER TABLE events ADD COLUMN trace TEXT;  -- W3C traceparent of the read; null if none was recording
+        DROP TRIGGER events_fixed;
+        CREATE TRIGGER events_fixed BEFORE UPDATE OF seq, key, connector, type, source, payload, stored_at, trace ON events
+        BEGIN SELECT RAISE(ABORT, 'outbox: an event''s key and content never change once stored'); END;
         """,
     ];
 
@@ -252,7 +260,7 @@ public sealed class Outbox : IDisposable
         lock (_gate)
         {
             using var select = Command($"""
-                SELECT seq, key, connector, type, source, payload, stored_at FROM events
+                SELECT seq, key, connector, type, source, payload, stored_at, trace FROM events
                 WHERE {UnsentRows} ORDER BY seq LIMIT $limit
                 """);
             select.Parameters.AddWithValue("$limit", limit);
@@ -261,7 +269,7 @@ public sealed class Outbox : IDisposable
             while (reader.Read())
             {
                 events.Add(new OutboxEvent(reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
-                    reader.GetString(4), reader.GetString(5), reader.GetString(6)));
+                    reader.GetString(4), reader.GetString(5), reader.GetString(6), reader.IsDBNull(7) ? null : reader.GetString(7)));
             }
             return events;
         }
@@ -497,7 +505,8 @@ public sealed class Outbox : IDisposable
     /// <summary>
     /// Inserts events within one transaction, one prepared statement for all of them. Only a repeated
     /// key is skipped: INSERT OR IGNORE would also skip a row that broke any other rule of the table,
-    /// and that row would vanish without a trace.
+    /// and that row would vanish without a trace. Each event keeps the span current when it is saved:
+    /// the read of its file or page (ADR 020).
     /// </summary>
     private sealed class EventInsert : IDisposable
     {
@@ -509,12 +518,13 @@ public sealed class Outbox : IDisposable
             _command = connection.CreateCommand();
             _command.Transaction = tx;
             _command.CommandText = """
-                INSERT INTO events (key, connector, type, source, payload, stored_at)
-                VALUES ($key, $connector, $type, $source, $payload, $stored_at)
+                INSERT INTO events (key, connector, type, source, payload, stored_at, trace)
+                VALUES ($key, $connector, $type, $source, $payload, $stored_at, $trace)
                 ON CONFLICT (key) DO NOTHING
                 """;
             (_key, _connector, _type, _source, _payload) = (Text("$key"), Text("$connector"), Text("$type"), Text("$source"), Text("$payload"));
             _command.Parameters.AddWithValue("$stored_at", storedAt);
+            _command.Parameters.AddWithValue("$trace", (object?)Tracing.CurrentTraceParent ?? DBNull.Value);
         }
 
         public void Add(string key, string connector, string type, string source, string payload)

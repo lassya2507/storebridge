@@ -22,6 +22,12 @@ internal sealed class FakePublishers
     /// <summary>Every message acknowledged, in the order sent.</summary>
     public ConcurrentQueue<(string Key, JsonElement Message)> Acknowledged { get; } = new();
 
+    /// <summary>Each acknowledged message's <c>traceparent</c> header, by the event key in its envelope (ADR 020).</summary>
+    public ConcurrentDictionary<string, string?> TraceParents { get; } = new();
+
+    /// <summary>The span current when each message was published, by event key: a send belongs to no one file's span.</summary>
+    public ConcurrentDictionary<string, string?> CurrentSpans { get; } = new();
+
     public int Made { get; private set; }
 
     public int Sends => Volatile.Read(ref _sends);
@@ -34,13 +40,16 @@ internal sealed class FakePublishers
 
     private sealed class Publisher(FakePublishers all) : IEventPublisher
     {
-        public async Task PublishAsync(string key, byte[] value)
+        public async Task PublishAsync(string key, byte[] value, string? traceParent = null)
         {
             if (all.Answer(Interlocked.Increment(ref all._sends)) is { } answer)
             {
                 await answer;
             }
-            all.Acknowledged.Enqueue((key, JsonDocument.Parse(value).RootElement.Clone()));
+            var message = JsonDocument.Parse(value).RootElement.Clone();
+            all.TraceParents[message.GetProperty("Key").GetString()!] = traceParent;
+            all.CurrentSpans[message.GetProperty("Key").GetString()!] = System.Diagnostics.Activity.Current?.Id;
+            all.Acknowledged.Enqueue((key, message));
         }
 
         public void Dispose()

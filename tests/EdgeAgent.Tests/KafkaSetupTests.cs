@@ -81,4 +81,20 @@ public sealed class KafkaSetupTests : IDisposable
         Assert.Equal(SecurityProtocol.Plaintext, local.SecurityProtocol);
         Assert.Null(local.SaslPassword);
     }
+
+    /// <summary>Microsoft's values for Event Hubs' Kafka endpoint, on every broker (ADR 019).</summary>
+    [Fact]
+    public void The_producer_keeps_its_connection_alive_and_gives_the_broker_its_ack_timeout()
+    {
+        var p = KafkaSetup.ProducerSettings(new KafkaOptions
+        {
+            BootstrapServers = "example.servicebus.windows.net:9093", SaslUsername = "$ConnectionString", SaslPassword = "test-only-not-a-secret",
+            AckTimeoutSeconds = 60,
+        }, "STORE-001");
+
+        Assert.True(p.SocketKeepaliveEnable);  // Azure closes a connection idle for 240 s
+        Assert.Equal(180_000, p.MetadataMaxAgeMs); // must be under 240 s
+        // One wait, told to both ends: the client gives up when the broker would. Event Hubs needs over 20 s.
+        Assert.Equal((60_000, 60_000), (p.MessageTimeoutMs, p.RequestTimeoutMs));
+    }
 }

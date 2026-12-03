@@ -302,6 +302,7 @@ public sealed class OutboxTests : IDisposable
     [InlineData("source = 'other.csv'")]
     [InlineData("payload = '{}'")]
     [InlineData("stored_at = '2026-01-01T00:00:00Z'")]
+    [InlineData("trace = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01'")]
     public void The_database_refuses_to_change_a_stored_events_key_or_content(string change)
     {
         Open().SaveFileRead("POS", Entry(), Read(Line("A1")));

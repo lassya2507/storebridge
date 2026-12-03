@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using CloudService.Alerts;
 using CloudService.Storage;
 using Npgsql;
@@ -98,15 +99,56 @@ public sealed class EventConsumer : BackgroundService
         }
     }
 
+    /// <summary>
+    /// One span for each file's trace in the batch, a child of the agent's send span named in the
+    /// messages' header (ADR 020): this hop, from Kafka to PostgreSQL's commit, every try included.
+    /// Each message then carries its span's context, which the store keeps with the event. A message
+    /// read again after a crash gets a new span in the same trace; the event keeps its first.
+    /// </summary>
+    private static (IReadOnlyList<KafkaMessage> Traced, Dictionary<string, Activity> Spans) StoreSpans(IReadOnlyList<KafkaMessage> batch)
+    {
+        var spans = new Dictionary<string, Activity>(StringComparer.Ordinal);
+        var current = Activity.Current;
+        foreach (var group in batch.Where(m => m.TraceParent is not null).GroupBy(m => m.TraceParent!))
+        {
+            if (Tracing.TryParse(group.Key, out var sent)
+                && Tracing.Source.StartActivity("store events", ActivityKind.Consumer, sent) is { } span)
+            {
+                spans[group.Key] = span.SetTag("messaging.system", "kafka").SetTag("storebridge.messages", group.Count());
+            }
+        }
+        Activity.Current = current;
+        IReadOnlyList<KafkaMessage> traced = spans.Count == 0 ? batch
+            : [.. batch.Select(m => m.TraceParent is { } t && spans.TryGetValue(t, out var s) ? m with { TraceParent = Tracing.Format(s.Context) } : m)];
+        return (traced, spans);
+    }
+
     /// <summary>The same batch, until PostgreSQL has it; nothing is marked done before that.</summary>
     private async Task StoreUntilDone(IReadOnlyList<KafkaMessage> batch, CancellationToken stoppingToken)
+    {
+        var (traced, spans) = StoreSpans(batch);
+        try
+        {
+            await StoreUntilDone(batch, traced, spans, stoppingToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            foreach (var span in spans.Values)
+            {
+                span.Dispose();
+            }
+        }
+    }
+
+    private async Task StoreUntilDone(IReadOnlyList<KafkaMessage> batch, IReadOnlyList<KafkaMessage> traced, Dictionary<string, Activity> spans,
+        CancellationToken stoppingToken)
     {
         for (var failures = 0; ; )
         {
             BatchOutcome outcome;
             try
             {
-                outcome = await _store.StoreAsync(batch, stoppingToken).ConfigureAwait(false);
+                outcome = await _store.StoreAsync(traced, stoppingToken).ConfigureAwait(false);
             }
             catch (NpgsqlException e) when (!stoppingToken.IsCancellationRequested)
             {
@@ -118,6 +160,13 @@ public sealed class EventConsumer : BackgroundService
             }
 
             _source.Done(batch);
+            foreach (var span in spans.Values)
+            {
+                // The batch's outcome: which of these messages it was is in the tables, not counted per trace.
+                span.SetTag("storebridge.batch.stored", outcome.Stored).SetTag("storebridge.batch.repeats", outcome.Repeats)
+                    .SetTag("storebridge.batch.read_again", outcome.ReRead).SetTag("storebridge.batch.rejected", outcome.Rejected)
+                    .SetTag("storebridge.failed_tries", failures);
+            }
             if (failures > 0)
             {
                 _logger.LogInformation("PostgreSQL: storing again after {Failures} failed tries", failures);
@@ -148,6 +197,7 @@ public sealed class EventConsumer : BackgroundService
         using var rules = new CancellationTokenSource(Timeout.InfiniteTimeSpan, _time);
         using var onStop = stoppingToken.Register(() => rules.CancelAfter(RulesOnStop));
         var started = _time.GetTimestamp();
+        var startedUtc = DateTimeOffset.UtcNow;
         try
         {
             var raised = await _rules.RaiseAsync(_rulesDueEverywhere ? null : _rulesDue, rules.Token).ConfigureAwait(false);
@@ -159,6 +209,7 @@ public sealed class EventConsumer : BackgroundService
             {
                 _logger.LogInformation("Alert raised: {Rule} ({Severity}) at {Store} for {Asset}, evidence from {EvidenceFrom:O}, raised at {RaisedAt:O}",
                     a.Rule, a.Severity, a.StoreId, Printable(a.AssetId), a.EvidenceFrom, a.RaisedAt);
+                AlertSpan(a, startedUtc);
             }
         }
         catch (NpgsqlException e) when (!rules.IsCancellationRequested)
@@ -172,6 +223,18 @@ public sealed class EventConsumer : BackgroundService
                 where, _time.GetElapsedTime(started).TotalMilliseconds, RulesOnStop.TotalSeconds);
             throw;
         }
+    }
+
+    /// <summary>
+    /// The last hop of a file's trace (ADR 020): the rules run that raised the alert, a child of the
+    /// span that stored its evidence. An alert whose evidence has no trace starts one of its own.
+    /// </summary>
+    private static void AlertSpan(Alert alert, DateTimeOffset started)
+    {
+        Tracing.TryParse(alert.Trace, out var evidence);
+        using var span = Tracing.Source.StartActivity("raise alert", ActivityKind.Internal, evidence, startTime: started);
+        span?.SetTag("storebridge.rule", alert.Rule).SetTag("storebridge.severity", alert.Severity)
+            .SetTag("storebridge.store", alert.StoreId).SetTag("storebridge.asset", Printable(alert.AssetId));
     }
 
     /// <summary>

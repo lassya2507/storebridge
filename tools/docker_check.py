@@ -209,6 +209,8 @@ check("cloud: every message stored once in PostgreSQL (events + repeats + reject
       f"{len(held['keys']):,} events, {held['repeats']} repeats, {held['rejected']} rejected for {len(messages):,} messages, "
       f"{round(stored_at - started) if stored_at else '-'} s after start")
 migrated = sh("docker", "inspect", "--format", "{{.State.ExitCode}}", "storebridge-cloud-migrate-1").stdout.strip()
+# The schema's version is its newest numbered file (ADR 013), so a new file needs no change here.
+schema_version = max(int(f.name[:3]) for f in (root / "src/CloudService/Storage/Schema").glob("[0-9][0-9][0-9]_*.sql"))
 # Who each container is logged in as, told apart by its address on the Compose network.
 logins = {c: sql("SELECT coalesce(string_agg(DISTINCT usename, ','), '') FROM pg_stat_activity "
                  f"WHERE datname = 'storebridge' AND client_addr = '{ip(c)}'") for c in ("cloud", "dashboard")}
@@ -216,11 +218,11 @@ cloud_env = sh("docker", "inspect", "--format", "{{json .Config.Env}}", "storebr
 dashboard_env = sh("docker", "inspect", "--format", "{{json .Config.Env}}", "storebridge-dashboard-1").stdout
 check("cloud: schema set by the one-shot migrate container (exit 0); the service logs in as storebridge_ingest only, "
       "the dashboard as storebridge_reader only; neither has the admin password, the dashboard not the ingest one",
-      migrated == "0" and "Schema at version 2" in sh("docker", "logs", "storebridge-cloud-migrate-1").stdout
+      migrated == "0" and f"Schema at version {schema_version};" in sh("docker", "logs", "storebridge-cloud-migrate-1").stdout
       and logins == {"cloud": "storebridge_ingest", "dashboard": "storebridge_reader"}
       and "ConnectionStrings__Admin" not in cloud_env + dashboard_env
       and env["POSTGRES_PASSWORD"] not in cloud_env + dashboard_env and env["CLOUD_INGEST_PASSWORD"] not in dashboard_env,
-      f"migrate exit code {migrated}; logged in: cloud {logins['cloud'] or 'nobody'}, dashboard {logins['dashboard'] or 'nobody'}")
+      f"migrate exit code {migrated}, schema at version {schema_version}; logged in: cloud {logins['cloud'] or 'nobody'}, dashboard {logins['dashboard'] or 'nobody'}")
 
 # The dashboard, as a browser on this machine reaches it, once the rules have raised the day's alerts.
 wait_for(lambda: int(sql("SELECT count(*) FROM alerts") or 0) >= 2, 60)

@@ -4,7 +4,9 @@ using System.Text.Json;
 namespace CloudService.Ingest;
 
 /// <summary>One message as read from Kafka: where it was, and its bytes exactly as received.</summary>
-public sealed record KafkaMessage(string Topic, int Partition, long Offset, byte[]? Key, byte[]? Value);
+/// <param name="TraceParent">Its trace (ADR 020): from its <c>traceparent</c> header, checked; then, once the consumer has
+/// started the span that stores it, that span's. Null outside any trace.</param>
+public sealed record KafkaMessage(string Topic, int Partition, long Offset, byte[]? Key, byte[]? Value, string? TraceParent = null);
 
 /// <summary>An edge agent's envelope (ADR 011, decision 4), checked. <see cref="Data"/> is the event's own JSON.</summary>
 public sealed record Envelope(

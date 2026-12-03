@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text;
 using Confluent.Kafka;
 using EdgeAgent.Storage;
 using Microsoft.Extensions.Options;
@@ -32,7 +33,10 @@ public sealed class KafkaOptions
     [Range(1, 10_000)]
     public int BatchSize { get; set; } = 500;
 
-    /// <summary>How long Kafka has to acknowledge a message before its batch counts as failed and is tried again.</summary>
+    /// <summary>
+    /// How long Kafka has to acknowledge a message before its batch counts as failed and is tried again;
+    /// the broker is told the same. Event Hubs needs more than 20 s; Microsoft recommends 60.
+    /// </summary>
     [Range(1, 3600)]
     public int AckTimeoutSeconds { get; set; } = 30;
 
@@ -83,15 +87,29 @@ public static class KafkaSetup
             EnableIdempotence = true,  // a retry inside the client never writes a message twice, and order holds
             Acks = Acks.All,           // acknowledged once every in-sync copy has it
             MessageTimeoutMs = o.AckTimeoutSeconds * 1000,
+            RequestTimeoutMs = o.AckTimeoutSeconds * 1000, // how long the broker may take to acknowledge: the same wait
             MessageMaxBytes = OutboxSender.MaxMessageBytes,
             LogConnectionClose = false, // a broker closing an idle connection is not news
             SecurityProtocol = o.AllowPlaintext ? SecurityProtocol.Plaintext : SecurityProtocol.SaslSsl,
         };
+        ForEventHubs(settings);
         if (!o.AllowPlaintext)
         {
             (settings.SaslMechanism, settings.SaslUsername, settings.SaslPassword) = (SaslMechanism.Plain, o.SaslUsername, o.SaslPassword);
         }
         return settings;
+    }
+
+    /// <summary>
+    /// What Event Hubs' Kafka endpoint needs of a librdkafka client (Microsoft Learn, "Apache Kafka client
+    /// configurations for Azure Event Hubs"): Azure closes a connection idle for 240 s, so keep-alives on
+    /// and metadata refreshed sooner. Harmless against any other broker, so set for all (ADR 019).
+    /// </summary>
+    public static void ForEventHubs(ClientConfig settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        settings.SocketKeepaliveEnable = true;
+        settings.MetadataMaxAgeMs = 180_000;
     }
 }
 
@@ -113,11 +131,13 @@ public sealed class KafkaPublisher : IEventPublisher
             .Build();
     }
 
-    public async Task PublishAsync(string key, byte[] value)
+    public async Task PublishAsync(string key, byte[] value, string? traceParent = null)
     {
+        // The W3C name, so any OpenTelemetry consumer would join the trace too (ADR 020).
+        var headers = traceParent is null ? null : new Headers { { "traceparent", Encoding.ASCII.GetBytes(traceParent) } };
         try
         {
-            await _producer.ProduceAsync(_topic, new Message<string, byte[]> { Key = key, Value = value }).ConfigureAwait(false);
+            await _producer.ProduceAsync(_topic, new Message<string, byte[]> { Key = key, Value = value, Headers = headers }).ConfigureAwait(false);
         }
         catch (KafkaException e)
         {

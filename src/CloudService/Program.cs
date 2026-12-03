@@ -49,4 +49,7 @@ if (args is ["serve", .. var serveArgs])
 var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddCloudService(builder.Configuration);
+// Each file's trace continued from the agent's, to the alert (ADR 020); sent to Azure Monitor only
+// when APPLICATIONINSIGHTS_CONNECTION_STRING is set.
+builder.Services.AddTracing(builder.Configuration);
 await builder.Build().RunAsync();

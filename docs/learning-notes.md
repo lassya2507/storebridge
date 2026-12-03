@@ -1097,3 +1097,63 @@ one taught three more things:
 - **A guard no test can tell apart is not paying for itself.** A check on the time zone's name before
   looking it up survived its planted bug: .NET's lookup already refuses a name that is a path. The
   check went; the test that sends `../../../etc/passwd` stayed, so CI on Linux proves it too.
+
+### Azure Event Hubs: Kafka without a Kafka broker (ADR 019)
+
+- **The pieces.** A *namespace* is the server Azure runs for you, billed by the hour whether used or
+  not. Inside it, an *event hub* is a Kafka topic, split into *partitions*. A *shared access policy*
+  is a named key with rights (Send, Listen, Manage). A *resource group* is a folder for everything:
+  delete it, and everything inside goes with it.
+- **Same code, other settings.** Event Hubs has a Kafka endpoint (Standard tier and up, port 9093).
+  A Kafka client reaches it over TLS (`SASL_SSL`) with the username `$ConnectionString`, literally,
+  and a policy's connection string as the password. In Python's `confluent_kafka` it is the same
+  four settings: `security.protocol`, `sasl.mechanism`, `sasl.username`, `sasl.password`.
+- **A template, not clicks.** Bicep describes the end state; `az deployment sub what-if` shows what
+  would change before `create` does it. Running it again changes nothing that already matches, so a
+  half-failed run is fixed by running it again. A deployment's outputs stay in its history, so keys
+  are never outputs: `az` writes them straight into a git-ignored file.
+- **A budget only emails.** It never stops spending, and its cost data lags by hours. Deleting the
+  resource group is what stops the bill.
+- **"Speaks Kafka" is not "is Kafka".** Kafka 4.4's own console consumer reads nothing from Event
+  Hubs, which closes the connection it fetches on; .NET's client (librdkafka) works. Event Hubs keeps
+  a consumer group's committed offsets but does not list the group, so Kafka's tools say it does not
+  exist. Both were found by running the real thing, not by reading about it.
+- **When you cannot look at the state, test the behaviour.** The offsets cannot be read, so the real
+  run restarts the cloud with the same group: given nothing to read, its offsets were kept. A group
+  never used was given all 12,217 messages in under 20 s, so 20 s of silence means something.
+- **A check must be able to fail.** The first version of that check watched the cloud's row count,
+  but a message read again writes nothing: the count could never rise. It now watches for the line
+  the cloud logs for every batch it is given, which a group never used logged within seconds.
+
+### Tracing: one trace per file, from the store to the alert (ADR 020)
+
+- **The words.** A *trace* is one piece of work across processes; a *span* is one step of it, with a
+  name, a start, a duration and a parent. *OpenTelemetry* is the open standard for making them; a
+  backend (here Application Insights) stores and draws them. The W3C `traceparent` value carries a
+  trace between processes: `00-<32 hex trace ID>-<16 hex span ID>-<flags>`.
+- **In .NET a span is an `Activity`.** `ActivitySource.StartActivity("read file")` starts one, and
+  returns null when nothing listens, so the code says `span?.SetTag(...)`. Python's equivalent is
+  `with tracer.start_as_current_span("read file") as span:`. `Activity.Current` is the span in
+  effect, carried along `await`s like Python's `contextvars`.
+- **Put the trace in the data.** The outbox row keeps the read's span; the Kafka message carries the
+  send's span in a header; the cloud's rows keep the span that stored them. So a batch sent after a
+  restart, or read again after a crash, still lands in its file's trace. A trace kept only in memory
+  would end at the first restart.
+- **A header from outside is input like any other.** The cloud accepts only a well-formed
+  `traceparent`, writes back what it parsed rather than what it received, and the database refuses
+  anything else.
+- **Defaults to check.** The Azure exporter keeps 5 traces a second by default and drops the rest;
+  it also sends metrics and Microsoft's usage statistics unless told not to. Every one of those was
+  read from the package's own documentation and switched off or up on purpose.
+- **What .NET writes is not what you assumed.** The agent stores flags `03`, not `01`: .NET sets the
+  W3C level-2 "random trace ID" bit as well as "sampled". The cloud already accepted it; the real
+  run's first check did not, and failed on all 12,261 events until its pattern took any flags.
+- **What only the real run can show.** Unit tests use a fake Kafka, so the real header is written and
+  read only in the real run. Two planted bugs there (a header sent as `trace-parent`, looked up as
+  `traceParent`: Kafka's header names are case-sensitive) were each caught by it.
+- **Where the spans are in Azure.** Rows in Log Analytics tables: the agent's spans and the alerts'
+  in `AppDependencies`, the cloud's store spans (a consumer's) in `AppRequests`. `OperationId` is the
+  trace ID, `Id` the span, `ParentId` its parent's span (a root's is its own trace ID). Query them in
+  KQL (Kusto Query Language), e.g. `union AppDependencies, AppRequests | where OperationId == '<trace
+  ID>'`, from the portal's Logs page or with `az rest` against `api.loganalytics.io`. Spans arrive
+  minutes after they are made, so a check waits for them.

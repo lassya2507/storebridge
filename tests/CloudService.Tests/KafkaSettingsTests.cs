@@ -21,6 +21,17 @@ public sealed class KafkaSettingsTests
         Assert.Equal("storebridge-cloud", c.GroupId);
     }
 
+    /// <summary>Microsoft's values for Event Hubs' Kafka endpoint, on every broker (ADR 019).</summary>
+    [Fact]
+    public void The_consumer_keeps_its_connection_alive_as_Event_Hubs_needs()
+    {
+        var c = KafkaSettings.Consumer(new KafkaOptions { BootstrapServers = "ns.servicebus.windows.net:9093", SaslUsername = "$ConnectionString", SaslPassword = "secret" });
+
+        Assert.True(c.SocketKeepaliveEnable);  // Azure closes a connection idle for 240 s
+        Assert.Equal(180_000, c.MetadataMaxAgeMs); // must be under 240 s
+        Assert.Equal(30_000, c.SessionTimeoutMs);  // Microsoft's value; librdkafka's default is 45 s
+    }
+
     [Fact]
     public void Plain_Kafka_only_when_allowed_otherwise_TLS_with_a_password()
     {

@@ -43,6 +43,23 @@ topic and a fresh consumer stores it in the emptied cloud, as it arrives. The cl
 row once and raise exactly the alerts run 4 raised for the day that arrived at once, each while the
 replay is still running: a reading that overtook an export would raise a missing-export alert the
 day never had.
+
+Each read of a file starts a trace (ADR 020): every event it stored keeps it in the outbox, in the
+message's header and in the cloud's events table, and each alert keeps the trace of the event that
+raised it. A local run makes the same spans and sends none anywhere.
+
+With `--event-hubs .env.azure` the agent and the cloud service go to Azure Event Hubs' Kafka endpoint
+instead (ADR 019): TLS, each with its own key from that git-ignored file (made by `az`, never printed).
+Every run but run 3 is the same; run 3 needs a broker it can stop and pause, so it runs only locally.
+Kafka's own tools reach Event Hubs from a throwaway container, the cloud's read-only key piped in;
+they read offsets there, but Kafka 4.4's Java consumer cannot fetch (Event Hubs closes its
+connection to the partition's broker), so what crossed is read back from the cloud's store instead:
+each offset Event Hubs holds stored once, each event equal to the outbox's. Event Hubs keeps the
+cloud's committed offsets but does not list its group, so run 4c shows them: the cloud, restarted
+with the same group, must be given nothing to read. Both event hubs must be new (never written to),
+as a local run's fresh broker is. The agent and the cloud also send their spans to Application
+Insights (the file's APPLICATIONINSIGHTS_CONNECTION_STRING), and the run ends by finding a till
+file's trace there, from its read to its alert, through `az rest` as the signed-in account.
 """
 import hashlib
 import json
@@ -63,7 +80,18 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-root = Path(sys.argv[1])
+root, options = Path(sys.argv[1]), sys.argv[2:]
+if options and (options[0] != "--event-hubs" or len(options) != 2):
+    sys.exit("usage: run_agent.py <repo root> [--event-hubs <the file az wrote the keys to, e.g. .env.azure>]")
+
+
+def keys_file(path):
+    """KEY=VALUE lines; a value may hold '=' and ';', as a connection string does."""
+    pairs = (line.split("=", 1) for line in Path(path).read_text().splitlines() if "=" in line and not line.startswith("#"))
+    return {k.strip(): v.strip() for k, v in pairs}
+
+
+azure = keys_file(options[1]) if options else None  # Event Hubs: EVENTHUBS_NAMESPACE, _AGENT_CONNECTION, _CLOUD_CONNECTION
 out = root / "src/EdgeAgent/bin/Debug/net10.0"
 cloud_out = root / "src/CloudService/bin/Debug/net10.0"
 state = root / "data/agent-state"
@@ -116,6 +144,26 @@ kafka_image = re.search(r"apache/kafka:\S+@sha256:[0-9a-f]{64}", compose).group(
 postgres_image = re.search(r"postgres:\S+@sha256:[0-9a-f]{64}", compose).group(0)
 # Made up per run; never written to disk.
 secret, admin_password, ingest_password, reader_password = (secrets.token_urlsafe(32) for _ in range(4))
+TRACES = "APPLICATIONINSIGHTS_CONNECTION_STRING"  # where the agent and the cloud send their spans (ADR 020)
+os.environ.pop(TRACES, None)  # a local run sends no span anywhere, whatever the shell has set
+if azure is not None:
+    missing = {"EVENTHUBS_NAMESPACE", "EVENTHUBS_AGENT_CONNECTION", "EVENTHUBS_CLOUD_CONNECTION", TRACES} - azure.keys()
+    if missing:
+        sys.exit(f"{options[1]} lacks {', '.join(sorted(missing))}: write it again with the az commands in ADRs 019 and 020")
+    EVENT_HUBS = f"{azure['EVENTHUBS_NAMESPACE']}.servicebus.windows.net:9093"
+tracing = {TRACES: azure[TRACES]} if azure else {}
+
+
+def broker_settings(service, key):
+    """How a service (EdgeAgent or CloudService) reaches Kafka: the run's broker in plain text, or Event Hubs over TLS with its own key."""
+    if azure is None:
+        return {f"{service}__Kafka__BootstrapServers": f"127.0.0.1:{kafka_port}", f"{service}__Kafka__AllowPlaintext": "true"}
+    return {f"{service}__Kafka__BootstrapServers": EVENT_HUBS, f"{service}__Kafka__SaslUsername": "$ConnectionString",
+            f"{service}__Kafka__SaslPassword": azure[key],
+            # Microsoft's value for Event Hubs (ADR 019); the agent tells the broker the same.
+            **({"EdgeAgent__Kafka__AckTimeoutSeconds": "60"} if service == "EdgeAgent" else {})}
+
+
 env = dict(os.environ,
            EdgeAgent__HeartbeatSeconds="2",
            EdgeAgent__StateFolder=str(state),
@@ -133,8 +181,7 @@ env = dict(os.environ,
            EdgeAgent__Scheduling__PollEverySeconds="2",
            EdgeAgent__Scheduling__PageSize="5",
            EdgeAgent__Kafka__Enabled="true",
-           EdgeAgent__Kafka__BootstrapServers=f"127.0.0.1:{kafka_port}",
-           EdgeAgent__Kafka__AllowPlaintext="true",
+           **broker_settings("EdgeAgent", "EVENTHUBS_AGENT_CONNECTION"), **tracing,
            # The agent's status (ADR 018) off in runs 1-4: their pause checks count exactly what Kafka
            # wrote. Run 5 reports every 2 s, and its alerts must still equal run 4's.
            EdgeAgent__Kafka__StatusEverySeconds="0")
@@ -148,15 +195,16 @@ def connection(user, password):
 
 cloud_env = dict(os.environ,
                  ConnectionStrings__Ingest=connection("storebridge_ingest", ingest_password),
-                 CloudService__Kafka__BootstrapServers=f"127.0.0.1:{kafka_port}",
-                 CloudService__Kafka__AllowPlaintext="true")
+                 **broker_settings("CloudService", "EVENTHUBS_CLOUD_CONNECTION"), **tracing)
 # What the cloud holds, as one JSON value: the events' keys (the agent's statuses apart: they are not
 # outbox events), how many statuses, repeats and rejects. The admin is not filtered by RLS.
 READ_CLOUD = ("SELECT json_build_object('keys', (SELECT coalesce(json_agg(key), '[]') FROM events WHERE type <> 'AgentStatus'), "
               "'statuses', (SELECT count(*) FROM events WHERE type = 'AgentStatus'), "
               "'repeats', (SELECT count(*) FROM repeats), 'rejected', (SELECT count(*) FROM rejected))")
 READ_ALERTS = ("SELECT coalesce(json_agg(json_build_object('rule', rule, 'asset', asset_id, "
-               "'from', evidence_from, 'at', raised_at, 'detail', detail)), '[]') FROM alerts")
+               "'from', evidence_from, 'at', raised_at, 'detail', detail, 'trace', trace)), '[]') FROM alerts")
+# Each event's trace as the cloud stored it: the span that stored it, in the trace of the file it came from (ADR 020).
+READ_TRACES = "SELECT coalesce(json_object_agg(key, trace), '{}') FROM events WHERE type <> 'AgentStatus'"
 # Run 5: the simulator's untouched day, replayed into its own folder, topic, agent state and
 # consumer group. No scheduling API: no shift raises an alert. 2 store hours a 6 s tick: longer than
 # the agent's settle time (1 s) and two of its ticks (2 s each), as the replayer requires.
@@ -215,9 +263,31 @@ def saved(db_path=outbox):
 
 
 def kafka_tool(tool, *args):
-    """One of Kafka's own command-line tools, run inside the broker's container on its inside listener."""
-    return subprocess.run(["docker", "exec", KAFKA, f"/opt/kafka/bin/{tool}", "--bootstrap-server", "localhost:19093", *args],
-                          capture_output=True, text=True)
+    """One of Kafka's own command-line tools: inside the run's broker, on its inside listener; or for Event
+    Hubs, in a throwaway container of the same image, the cloud's read-only key piped in (on no command line)."""
+    if azure is None:
+        return subprocess.run(["docker", "exec", KAFKA, f"/opt/kafka/bin/{tool}", "--bootstrap-server", "localhost:19093", *args],
+                              capture_output=True, text=True)
+    client = ("security.protocol=SASL_SSL\nsasl.mechanism=PLAIN\nsasl.jaas.config=org.apache.kafka.common.security.plain."
+              f'PlainLoginModule required username="$ConnectionString" password="{azure["EVENTHUBS_CLOUD_CONNECTION"]}";\n')
+    return subprocess.run(["docker", "run", "--rm", "-i", kafka_image, "sh", "-c",
+                           'cat > /tmp/client.properties && exec "$@" --command-config /tmp/client.properties', "sh",
+                           f"/opt/kafka/bin/{tool}", "--bootstrap-server", EVENT_HUBS, *args],
+                          input=client, capture_output=True, text=True)
+
+
+def start_broker():
+    """The run's own broker; or Event Hubs, whose two event hubs must be new, as a fresh broker's topics are."""
+    if azure is None:
+        start_kafka()
+        return
+    print(f"Broker: Event Hubs, {EVENT_HUBS} (run 3 runs only against a local broker)")
+    for name in ("store-events", REPLAY_TOPIC):
+        r = kafka_tool("kafka-get-offsets.sh", "--topic", name)
+        if r.returncode:
+            sys.exit(f"Event Hubs did not answer for {name}:\n{r.stdout[-1000:]}{r.stderr[-1500:]}")
+        if any(int(line.rsplit(":", 1)[1]) for line in r.stdout.split()):
+            sys.exit(f"{name} has been written to before: delete both event hubs and deploy again (ADR 019)")
 
 
 def start_kafka():
@@ -279,6 +349,45 @@ def sql(query):
                           capture_output=True, text=True).stdout.strip()
 
 
+def app_insights(query):
+    """Rows of one query of Application Insights' workspace (Log Analytics), asked as the signed-in Azure CLI
+    account through `az rest`; None if az failed. The workspace is the one ADR 020's template made."""
+    if not WORKSPACE:
+        found = subprocess.run(["az", "monitor", "log-analytics", "workspace", "show", "--resource-group", "rg-storebridge",
+                                "--workspace-name", f"log-{azure['EVENTHUBS_NAMESPACE']}", "--query", "customerId", "-o", "tsv"],
+                               capture_output=True, text=True)
+        if found.returncode or not found.stdout.strip():
+            return None
+        WORKSPACE.append(found.stdout.strip())
+    asked = subprocess.run(["az", "rest", "--method", "post", "--url", f"https://api.loganalytics.io/v1/workspaces/{WORKSPACE[0]}/query",
+                            "--resource", "https://api.loganalytics.io", "--headers", "Content-Type=application/json",
+                            "--body", json.dumps({"query": query})], capture_output=True, text=True)
+    if asked.returncode:
+        return None
+    table = json.loads(asked.stdout)["tables"][0]
+    names = [c["name"] for c in table["columns"]]
+    return [dict(zip(names, row)) for row in table["rows"]]
+
+
+WORKSPACE = []  # its ID, once asked
+# A span of the agent's is a dependency there, the cloud's store span (a consumer's) a request.
+TRACE_SPANS = ("union AppDependencies, AppRequests | where TimeGenerated > ago(1d) and OperationId == '{}' "
+               "| project Name, AppRoleName, AppRoleInstance, Id, ParentId, Success")
+CHAIN = ("read file", "send to Kafka", "store events", "raise alert")
+
+
+def whole_chain(spans):
+    """The spans of CHAIN, each with its parent among the spans before it; None while a link is missing."""
+    chain, parents = [], None
+    for name in CHAIN:
+        found = [s for s in spans if s["Name"] == name and (parents is None or s["ParentId"] in parents)]
+        if not found:
+            return None
+        chain.append(found)
+        parents = {s["Id"] for s in found}
+    return chain
+
+
 def in_cloud():
     """What the cloud stored, and how many messages that accounts for (every one lands in exactly one table)."""
     held = json.loads(sql(READ_CLOUD))
@@ -310,17 +419,22 @@ def link():
 
 def topic():
     """Every message in the topic, oldest first, as (message key, envelope)."""
-    r = kafka_tool("kafka-console-consumer.sh", "--topic", "store-events", "--from-beginning", "--timeout-ms", "10000",
-                   "--formatter-property", "print.key=true")
+    r = kafka_tool("kafka-console-consumer.sh", "--topic", "store-events", "--from-beginning",
+                   "--timeout-ms", "10000" if azure is None else "30000", "--formatter-property", "print.key=true")
     return [(key, json.loads(value)) for key, value in (line.split("\t", 1) for line in r.stdout.splitlines() if "\t" in line)]
 
 
-def offsets():
-    """How many messages the topic holds: its partitions' end offsets ("store-events:0:4050"), added up."""
+def end_offsets():
+    """Each partition's end offset ("store-events:0:4050"): how many messages it has had."""
     r = kafka_tool("kafka-get-offsets.sh", "--topic", "store-events")
     if r.returncode:
         raise RuntimeError(f"kafka-get-offsets failed:\n{r.stderr}")
-    return sum(int(line.rsplit(":", 1)[1]) for line in r.stdout.split())
+    return {int(p): int(n) for p, n in (line.split(":")[1:] for line in r.stdout.split())}
+
+
+def offsets():
+    """How many messages the topic holds, over every partition."""
+    return sum(end_offsets().values())
 
 
 def written_after(before):
@@ -345,6 +459,59 @@ def outbox_events():
     with closing(sqlite3.connect(f"{outbox.as_uri()}?mode=ro", uri=True, timeout=10)) as db:
         return {key: (t, c, s, at, json.loads(p)) for key, t, c, s, at, p
                 in db.execute("SELECT key, type, connector, source, stored_at, payload FROM events")}
+
+
+def outbox_traces():
+    """Each event's trace as the outbox stored it, by key: (type, connector, source, W3C traceparent or None)."""
+    with closing(sqlite3.connect(f"{outbox.as_uri()}?mode=ro", uri=True, timeout=10)) as db:
+        return {key: (t, c, s, trace) for key, t, c, s, trace in db.execute("SELECT key, type, connector, source, trace FROM events")}
+
+
+# The agent stores its span's flags as .NET writes them: 03, sampled and (W3C level 2) a random trace ID.
+TRACE_PARENT = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}")
+
+
+def trace_id(trace):
+    """The trace a traceparent belongs to; None if it is not one."""
+    m = TRACE_PARENT.fullmatch(trace or "")
+    return m and m.group(1)
+
+
+def span_id(trace):
+    m = TRACE_PARENT.fullmatch(trace or "")
+    return m and m.group(2)
+
+
+def made_up_files_arrived(kept, where):
+    """The two till files nobody designed for, as a reader holding one envelope per key (`kept`) has them."""
+    from_bad_quote = Counter(e["Type"] for e in kept.values() if e["Source"] == BAD_QUOTE)
+    check("an unclosed quote cost its own row, not the rows after it",  # and the file said it came (ADR 014)
+          from_bad_quote == Counter(PosLine=5, Quarantined=1, FileReceived=1), f"{dict(from_bad_quote)} from {BAD_QUOTE}")
+    parts = sorted((e["Data"] for e in kept.values() if e["Source"] == LONG_LINE and e["Type"] == "Quarantined"),
+                   key=lambda data: data["Part"])
+    joined = "".join(part["Content"] for part in parts)
+    check(f"a line of {len(long_line):,} characters reached {where} whole, in parts",
+          len(parts) > 1 and [p["Part"] for p in parts] == list(range(1, len(parts) + 1))
+          and all(p["Parts"] == len(parts) for p in parts) and joined == long_line
+          and hashlib.sha256(joined.encode()).hexdigest() == parts[0]["ContentSha256"],
+          f"{len(parts)} parts, {len(joined):,} characters joined, SHA-256 checked")
+
+
+# Against Event Hubs the cloud's store is the read-back (Kafka 4.4's Java consumer cannot fetch there,
+# ADR 019): every message lands in exactly one table, with the partition and offset it came from.
+READ_OFFSETS = ("SELECT coalesce(json_agg(json_build_array(kafka_partition, kafka_offset)), '[]') FROM ("
+                + " UNION ALL ".join(f"SELECT kafka_partition, kafka_offset FROM {t} WHERE kafka_topic = 'store-events'"
+                                     for t in ("events", "repeats", "rejected")) + ") m")
+READ_ENVELOPES = ("SELECT coalesce(json_agg(json_build_object('Key', key, 'Type', type, 'Connector', connector, 'Source', source, "
+                  "'StoredAt', stored_at, 'Data', data)), '[]') FROM events WHERE type <> 'AgentStatus'")
+
+
+def same_event(envelope, outbox_event):
+    """The cloud's copy of an event against the outbox's: equal, but for time to the microsecond PostgreSQL keeps."""
+    kind, connector, source, stored_at, data = outbox_event
+    apart = abs(datetime.fromisoformat(envelope["StoredAt"]) - datetime.fromisoformat(stored_at))  # .NET writes 7 digits
+    return ((envelope["Type"], envelope["Connector"], envelope["Source"], envelope["Data"]) == (kind, connector, source, data)
+            and apart <= timedelta(microseconds=1))
 
 
 def listening():
@@ -498,7 +665,7 @@ def all_read(s):
 
 agent = cloud = api = quiet = crashed = replayer = None
 try:
-    start_kafka()
+    start_broker()
     start_postgres()
     # --- Run 1: killed hard part-way through the day, then started again ------------------------
     api = Api("api-run1")
@@ -685,115 +852,116 @@ try:
           f"{dict(Counter(t for t, _ in renamed))}, read {read_again} s after the restart")
 
     # --- Run 3: Kafka goes away while the agent runs: refused, back, then quiet --------------------
-    api = Api("api-run3")
-    agent = Agent("3")
-    # Something sent first, so the producer has a live connection when Kafka goes.
-    read = export("pos_kafka_up.csv", 10)
-    up = wait_for(lambda: read() and saved().pending == 0, 60, unless=agent.exited)
-    alive(agent)
+    if azure is not None:
+        # Event Hubs cannot be stopped or paused from here: run 3 runs only against a local broker.
+        lines3 = []
+    else:
+        api = Api("api-run3")
+        agent = Agent("3")
+        # Something sent first, so the producer has a live connection when Kafka goes.
+        read = export("pos_kafka_up.csv", 10)
+        up = wait_for(lambda: read() and saved().pending == 0, 60, unless=agent.exited)
+        alive(agent)
 
-    broker("stop")
-    refused = link()
-    read_refused = wait_for(export("pos_kafka_refused.csv", 20), 60, unless=agent.exited)
-    alive(agent)
-    waiting_refused = saved().pending
-    warned = wait_for(lambda: agent.logged("not acknowledged"), 60, unless=agent.exited)  # after its 30 s ack timeout
-    alive(agent)
-    broker("start")
-    back = wait_for(broker_ready, 120)
-    recovered = wait_for(lambda: saved().pending == 0 and agent.logged("Kafka: sending again after"), 90, unless=agent.exited)
-    alive(agent)
+        broker("stop")
+        refused = link()
+        read_refused = wait_for(export("pos_kafka_refused.csv", 20), 60, unless=agent.exited)
+        alive(agent)
+        waiting_refused = saved().pending
+        warned = wait_for(lambda: agent.logged("not acknowledged"), 60, unless=agent.exited)  # after its 30 s ack timeout
+        alive(agent)
+        broker("start")
+        back = wait_for(broker_ready, 120)
+        recovered = wait_for(lambda: saved().pending == 0 and agent.logged("Kafka: sending again after"), 90, unless=agent.exited)
+        alive(agent)
 
-    # Paused, Kafka takes the next batch into its socket and never answers. The agent dies with it on
-    # the wire; Kafka writes it once it wakes, and the agent never heard.
-    before = offsets()
-    broker("pause")
-    quiet_link = link()
-    PAUSED_KILL, PAUSED_STOP = "pos_kafka_paused_kill.csv", "pos_kafka_paused_stop.csv"
-    read_paused = wait_for(export(PAUSED_KILL, 30), 60, unless=agent.exited)
-    alive(agent)
-    time.sleep(2)  # the sender looks every second; this puts the batch well on the wire
-    unsent_at_kill = saved().pending
-    killed3_code = agent.kill()
-    lines3 = list(agent.lines)
-    broker("unpause")
-    written_kill = written_after(before)
-    after_kill3 = saved()
+        # Paused, Kafka takes the next batch into its socket and never answers. The agent dies with it on
+        # the wire; Kafka writes it once it wakes, and the agent never heard.
+        before = offsets()
+        broker("pause")
+        quiet_link = link()
+        PAUSED_KILL, PAUSED_STOP = "pos_kafka_paused_kill.csv", "pos_kafka_paused_stop.csv"
+        read_paused = wait_for(export(PAUSED_KILL, 30), 60, unless=agent.exited)
+        alive(agent)
+        time.sleep(2)  # the sender looks every second; this puts the batch well on the wire
+        unsent_at_kill = saved().pending
+        killed3_code = agent.kill()
+        lines3 = list(agent.lines)
+        broker("unpause")
+        written_kill = written_after(before)
+        after_kill3 = saved()
 
-    agent = Agent("3b")
-    resent = wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)
-    alive(agent)
-    before = offsets()
-    broker("pause")
-    wait_for(export(PAUSED_STOP, 40), 60, unless=agent.exited)
-    alive(agent)
-    time.sleep(2)
-    unsent_at_stop = saved().pending
-    t = time.monotonic()
-    stop_code = agent.stop()
-    stop_seconds = round(time.monotonic() - t, 1)
-    lines3 += agent.lines
-    broker("unpause")
-    written_stop = written_after(before)
+        agent = Agent("3b")
+        resent = wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)
+        alive(agent)
+        before = offsets()
+        broker("pause")
+        wait_for(export(PAUSED_STOP, 40), 60, unless=agent.exited)
+        alive(agent)
+        time.sleep(2)
+        unsent_at_stop = saved().pending
+        t = time.monotonic()
+        stop_code = agent.stop()
+        stop_seconds = round(time.monotonic() - t, 1)
+        lines3 += agent.lines
+        broker("unpause")
+        written_stop = written_after(before)
 
-    agent = Agent("3c")
-    drained = wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)
-    alive(agent)
-    code = agent.stop()
-    lines3 += agent.lines
-    errors, failed = errors_and_failed_polls(lines3)
-    agent = None
-    api.stop()
-    api = None
+        agent = Agent("3c")
+        drained = wait_for(lambda: saved().pending == 0, 60, unless=agent.exited)
+        alive(agent)
+        code = agent.stop()
+        lines3 += agent.lines
+        errors, failed = errors_and_failed_polls(lines3)
+        agent = None
+        api.stop()
+        api = None
 
-    check("run 3: Kafka stopped: its port refused, the till was still read, its events waited",
-          up is not None and refused == "refused" and read_refused is not None and waiting_refused >= 10,
-          f"an export sent {up} s after start; then port {refused}, the next export read {read_refused} s after, "
-          f"{waiting_refused} events waiting")
-    check("run 3: the agent warned, then sent by itself once Kafka was back",
-          warned is not None and back is not None and recovered is not None,
-          f"warned {warned} s after; Kafka back {back} s after its start; all sent {recovered} s later, no restart")
-    check("run 3: killed mid-send, Kafka paused: the batch on the wire reached Kafka, never marked sent",
-          killed3_code == -signal.SIGKILL and quiet_link == "accepted" and read_paused is not None
-          and 0 < written_kill <= unsent_at_kill == after_kill3.pending,
-          f"port {quiet_link}; SIGKILL with {unsent_at_kill} events unacknowledged; Kafka wrote {written_kill} once it woke")
-    check("run 3b: restarted, it sent again what Kafka never acknowledged", resent is not None, f"{resent} s after start")
-    stopping = f"stopping; {unsent_at_stop} events waiting"
-    check("run 3b: SIGTERM with Kafka paused and a batch in flight: exit 0 within Docker's 10 s",
-          stop_code == 0 and stop_seconds < 10 and any(stopping in l for l in lines3),
-          f"exit code {stop_code} after {stop_seconds} s, logged '{stopping}'; Kafka wrote {written_stop} of them once it woke")
-    check("run 3c: everything sent; Kafka's outages were warnings, never errors", drained is not None and code == 0
-          and errors == failed == 0, f"nothing waiting {drained} s after start; exit code {code}; {errors} errors")
+        check("run 3: Kafka stopped: its port refused, the till was still read, its events waited",
+              up is not None and refused == "refused" and read_refused is not None and waiting_refused >= 10,
+              f"an export sent {up} s after start; then port {refused}, the next export read {read_refused} s after, "
+              f"{waiting_refused} events waiting")
+        check("run 3: the agent warned, then sent by itself once Kafka was back",
+              warned is not None and back is not None and recovered is not None,
+              f"warned {warned} s after; Kafka back {back} s after its start; all sent {recovered} s later, no restart")
+        check("run 3: killed mid-send, Kafka paused: the batch on the wire reached Kafka, never marked sent",
+              killed3_code == -signal.SIGKILL and quiet_link == "accepted" and read_paused is not None
+              and 0 < written_kill <= unsent_at_kill == after_kill3.pending,
+              f"port {quiet_link}; SIGKILL with {unsent_at_kill} events unacknowledged; Kafka wrote {written_kill} once it woke")
+        check("run 3b: restarted, it sent again what Kafka never acknowledged", resent is not None, f"{resent} s after start")
+        stopping = f"stopping; {unsent_at_stop} events waiting"
+        check("run 3b: SIGTERM with Kafka paused and a batch in flight: exit 0 within Docker's 10 s",
+              stop_code == 0 and stop_seconds < 10 and any(stopping in l for l in lines3),
+              f"exit code {stop_code} after {stop_seconds} s, logged '{stopping}'; Kafka wrote {written_stop} of them once it woke")
+        check("run 3c: everything sent; Kafka's outages were warnings, never errors", drained is not None and code == 0
+              and errors == failed == 0, f"nothing waiting {drained} s after start; exit code {code}; {errors} errors")
 
     # --- What reached Kafka, read back from the topic --------------------------------------------
-    everything = topic()  # every message: the events, and the agent's statuses (ADR 018)
-    statuses = [e for _, e in everything if e["Type"] == STATUS]
-    messages = [(k, e) for k, e in everything if e["Type"] != STATUS]
     after_all, events = saved(), outbox_events()
-    kept = {}  # what a consumer keeping one message per key ends with
-    for _, envelope in messages:
-        kept.setdefault(envelope["Key"], envelope)
-    repeats = Counter(e["Source"] for _, e in messages) - Counter(e["Source"] for e in kept.values())
-    check("every event reached Kafka, keyed by its store; none waiting, none dead",
-          kept.keys() == events.keys() and after_all.pending == 0 and after_all.dead == 0
-          and all(key == "STORE-001" for key, _ in messages),
-          f"{len(messages):,} messages for {len(events):,} events")
-    check("a consumer keeping one per key has exactly the outbox's events; each repeat is a copy",
-          all((e["Type"], e["Connector"], e["Source"], e["StoredAt"], e["Data"]) == events.get(k) for k, e in kept.items())
-          and all(e == kept[e["Key"]] for _, e in messages)
-          and repeats[PAUSED_KILL] == written_kill and repeats[PAUSED_STOP] == written_stop,
-          f"{len(messages) - len(kept)} repeats, by file: {dict(repeats)}")
-    from_bad_quote = Counter(e["Type"] for e in kept.values() if e["Source"] == BAD_QUOTE)
-    check("an unclosed quote cost its own row, not the rows after it",  # and the file said it came (ADR 014)
-          from_bad_quote == Counter(PosLine=5, Quarantined=1, FileReceived=1), f"{dict(from_bad_quote)} from {BAD_QUOTE}")
-    parts = sorted((e["Data"] for e in kept.values() if e["Source"] == LONG_LINE and e["Type"] == "Quarantined"),
-                   key=lambda data: data["Part"])
-    joined = "".join(part["Content"] for part in parts)
-    check(f"a line of {len(long_line):,} characters reached Kafka whole, in parts",
-          len(parts) > 1 and [p["Part"] for p in parts] == list(range(1, len(parts) + 1))
-          and all(p["Parts"] == len(parts) for p in parts) and joined == long_line
-          and hashlib.sha256(joined.encode()).hexdigest() == parts[0]["ContentSha256"],
-          f"{len(parts)} parts, {len(joined):,} characters joined, SHA-256 checked")
+    if azure is None:
+        everything = topic()  # every message: the events, and the agent's statuses (ADR 018)
+        statuses = [e for _, e in everything if e["Type"] == STATUS]
+        messages = [(k, e) for k, e in everything if e["Type"] != STATUS]
+        kept = {}  # what a consumer keeping one message per key ends with
+        for _, envelope in messages:
+            kept.setdefault(envelope["Key"], envelope)
+        repeats = Counter(e["Source"] for _, e in messages) - Counter(e["Source"] for e in kept.values())
+        check("every event reached Kafka, keyed by its store; none waiting, none dead",
+              kept.keys() == events.keys() and after_all.pending == 0 and after_all.dead == 0
+              and all(key == "STORE-001" for key, _ in messages),
+              f"{len(messages):,} messages for {len(events):,} events")
+        check("a consumer keeping one per key has exactly the outbox's events; each repeat is a copy",
+              all((e["Type"], e["Connector"], e["Source"], e["StoredAt"], e["Data"]) == events.get(k) for k, e in kept.items())
+              and all(e == kept[e["Key"]] for _, e in messages)
+              and repeats[PAUSED_KILL] == written_kill and repeats[PAUSED_STOP] == written_stop,
+              f"{len(messages) - len(kept)} repeats, by file: {dict(repeats)}")
+        made_up_files_arrived(kept, "Kafka")
+        total, statuses_sent, repeats_sent = len(everything), len(statuses), len(messages) - len(kept)
+    else:
+        # Event Hubs' end offsets say how many messages it holds; what they were is read back from the
+        # cloud after run 4. No statuses in runs 1-4, so every message past one per event is a repeat.
+        total = offsets()
+        statuses_sent, repeats_sent = 0, total - len(events)
 
     # --- Run 4: the cloud service reads the topic, is killed mid-batch, and restarts -------------
     cloud = Cloud("4")
@@ -802,9 +970,11 @@ try:
     alive(cloud)
     cloud_killed = cloud.kill()
     lines4 = list(cloud.lines)
-    (_, held_at_kill), committed_at_kill = in_cloud(), committed()
+    # Event Hubs keeps a group's committed offsets but does not list Kafka's groups (ADR 019), so Kafka's
+    # tools cannot read them there: run 4b's re-read and run 4c's restart show them instead.
+    (_, held_at_kill), committed_at_kill = in_cloud(), committed() if azure is None else None
     cloud = Cloud("4b")
-    caught_up = wait_for(lambda: in_cloud()[1] >= len(everything), 60, unless=cloud.exited)
+    caught_up = wait_for(lambda: in_cloud()[1] >= total, 60, unless=cloud.exited)
     alive(cloud)
     t = time.monotonic()
     cloud_code = cloud.stop()
@@ -812,23 +982,62 @@ try:
     lines4b = list(cloud.lines)
     lines4 += lines4b
     cloud = None
-    (held, accounted), committed_end, end = in_cloud(), committed(), offsets()
+    (held, accounted), end = in_cloud(), offsets()
     # Each batch logs "Stored N events; R repeats, A read again, J rejected".
     read_again = sum(int(n) for l in lines4b for n in re.findall(r"(\d+) read again", l))
+    if azure is None:
+        committed_end = committed()
+    else:
+        # Run 4c: restarted with the same group, it must be given nothing to read. A message read again writes
+        # nothing, so the tables cannot show it; its batch's log line can (only a batch with messages logs one).
+        # A fresh group read all 12,217 messages from Event Hubs in under 20 s (2026-12-03), so 20 s would show it.
+        cloud = Cloud("4c")
+        assigned = wait_for(lambda: cloud.logged("Kafka: reading partitions"), 60, unless=cloud.exited)
+        alive(cloud)
+        reread = wait_for(lambda: cloud.logged("Stored "), 20, unless=cloud.exited)
+        alive(cloud)
+        code4c = cloud.stop()
+        lines4 += cloud.lines
+        cloud = None
     cloud_errors = sum("fail: " in l for l in lines4)
-    check("run 4: the cloud service, killed mid-batch, had stored more than Kafka had committed",
-          cloud_killed == -signal.SIGKILL and held_at_kill > committed_at_kill,
-          f"SIGKILL with {held_at_kill:,} messages stored and {committed_at_kill:,} committed")
+    if azure is None:
+        check("run 4: the cloud service, killed mid-batch, had stored more than Kafka had committed",
+              cloud_killed == -signal.SIGKILL and held_at_kill > committed_at_kill,
+              f"SIGKILL with {held_at_kill:,} messages stored and {committed_at_kill:,} committed")
+    else:
+        check("run 4: the cloud service, killed mid-batch, had stored messages it had not committed",
+              cloud_killed == -signal.SIGKILL and 0 < read_again <= held_at_kill,
+              f"SIGKILL with {held_at_kill:,} messages stored; run 4b read {read_again:,} of them again")
     check("run 4b: restarted, it read those again and stored nothing twice: the outbox's events, "
           "the topic's repeats, none rejected",
-          caught_up is not None and sorted(held["keys"]) == sorted(events) and held["repeats"] == len(messages) - len(kept)
-          and held["rejected"] == 0 and held["statuses"] == len(statuses) and accounted == len(everything)
-          and read_again == held_at_kill - committed_at_kill,
+          caught_up is not None and sorted(held["keys"]) == sorted(events) and held["repeats"] == repeats_sent
+          and held["rejected"] == 0 and held["statuses"] == statuses_sent and accounted == total
+          and (azure is not None or read_again == held_at_kill - committed_at_kill),
           f"{len(held['keys']):,} events, {held['statuses']} agent statuses, {held['repeats']} repeats, {held['rejected']} rejected "
-          f"for {len(everything):,} messages; {read_again:,} read again; caught up {caught_up} s after the restart")
-    check("run 4b: SIGTERM: exit 0 within 10 s, its offsets committed to the topic's end; no errors logged",
-          cloud_code == 0 and cloud_stop_seconds < 10 and committed_end == end and cloud_errors == 0,
-          f"exit code {cloud_code} after {cloud_stop_seconds} s; {committed_end:,} of {end:,} committed; {cloud_errors} errors")
+          f"for {total:,} messages; {read_again:,} read again; caught up {caught_up} s after the restart")
+    if azure is None:
+        check("run 4b: SIGTERM: exit 0 within 10 s, its offsets committed to the topic's end; no errors logged",
+              cloud_code == 0 and cloud_stop_seconds < 10 and committed_end == end and cloud_errors == 0,
+              f"exit code {cloud_code} after {cloud_stop_seconds} s; {committed_end:,} of {end:,} committed; {cloud_errors} errors")
+    else:
+        check("run 4b: SIGTERM: exit 0 within 10 s; run 4c: restarted with the same group, it read nothing again; no errors logged",
+              cloud_code == 0 and cloud_stop_seconds < 10 and assigned is not None and reread is None and code4c == 0
+              and cloud_errors == 0, f"exit code {cloud_code} after {cloud_stop_seconds} s; run 4c given its partitions "
+              f"{assigned} s after start, then nothing read in 20 s; {cloud_errors} errors")
+    if azure is not None:
+        # --- What crossed Event Hubs, read back from the cloud's store --------------------------------
+        ends, seen = end_offsets(), Counter(map(tuple, json.loads(sql(READ_OFFSETS))))
+        check("Event Hubs: every message it holds was read and stored once, each offset of each partition in one table; "
+              "none waiting or dead at the store",
+              seen.keys() == {(p, o) for p, n in ends.items() for o in range(n)} and set(seen.values()) == {1}
+              and after_all.pending == 0 and after_all.dead == 0,
+              f"{sum(ends.values()):,} messages, by partition {ends}; each stored {set(seen.values())} time(s)")
+        kept = {e["Key"]: e for e in json.loads(sql(READ_ENVELOPES))}
+        differ = [k for k, e in kept.items() if k not in events or not same_event(e, events[k])]
+        check("Event Hubs: the cloud holds exactly the outbox's events, content for content",
+              kept.keys() == events.keys() and not differ, f"{len(kept):,} events in the cloud, {len(events):,} in the outbox; "
+              f"{len(differ)} differ")
+        made_up_files_arrived(kept, "Event Hubs and the cloud")
 
     # The service's own alerts, raised after each batch it stored: the day's two labelled incidents
     # must be among them. Seed 1 is a tuning seed, so this checks the path, not the score (ADR 014).
@@ -857,6 +1066,39 @@ try:
           not_read.get("outcome") == "Rejected" and "'Price' (for UnitPrice) is not in the header" in (not_read.get("reason") or ""),
           f"{not_read.get('outcome')}: {(not_read.get('reason') or '')[:120]!r}")
 
+    # --- Traces (ADR 020): one per read, from the file to the cloud's tables and the alerts ------
+    traced = outbox_traces()
+    reads = Counter(trace_id(tp) for t, _, _, tp in traced.values() if t == "FileReceived")  # one event per file read
+    file_traces = {trace_id(tp) for _, c, _, tp in traced.values() if c in FEEDS}
+    page_traces = {trace_id(tp) for _, c, _, tp in traced.values() if c == "Scheduling"}
+    untraced = Counter(t for t, _, _, tp in traced.values() if trace_id(tp) is None)
+    check("traces: every event the agent stored keeps the trace of the read that stored it: one trace per file read, "
+          "the API's pages of shifts in traces of their own",
+          traced and not untraced and set(reads.values()) == {1} and file_traces == set(reads)
+          and page_traces and not page_traces & file_traces,
+          f"{len(traced):,} events, {sum(untraced.values())} without a trace {dict(untraced) or ''}; "
+          f"{len(reads)} file reads, {len(file_traces)} file traces; {len(page_traces)} traces of shift pages")
+    stored_traces = json.loads(sql(READ_TRACES))
+    moved = [k for k, tp in stored_traces.items() if k not in traced or trace_id(tp) is None
+             or trace_id(tp) != trace_id(traced[k][3]) or span_id(tp) == span_id(traced[k][3])]
+    check("traces: each event in the cloud is in its file's trace, under the cloud's span that stored it",
+          stored_traces.keys() == traced.keys() and not moved,
+          f"{len(stored_traces):,} events in the cloud, {len(moved)} outside their read's trace; "
+          f"{len({span_id(tp) for tp in stored_traces.values()}):,} store spans in {len({trace_id(tp) for tp in stored_traces.values()}):,} traces")
+    def evidence(a):
+        """The cloud's traces of the events that can have raised an alert, by its rule (AlertRules.cs)."""
+        if a["rule"] in ("rows_quarantined", "file_not_read"):  # the file's arrival event
+            return {stored_traces.get(k) for k, (t, _, s, _) in traced.items() if t == "FileReceived" and s == a["asset"]}
+        if a["rule"] == "cooler_warm":  # the reading that had been warm long enough
+            return {stored_traces.get(k) for k, (t, _, _, _, d) in events.items()
+                    if t == "SensorReading" and d["AssetId"] == a["asset"] and utc(d["OccurredAtUtc"]) == utc(a["at"])}
+        return set(stored_traces.values())  # missing_export: the first event past the slot and its grace
+    wrong = [f"{a['rule']} {a['asset']}" for a in raised if a["trace"] is None or a["trace"] not in evidence(a)]
+    check("traces: each alert is in the trace of the event that raised it: a file's alert in that file's read, "
+          "a cooler's in the reading that crossed the limit",
+          raised and not wrong, f"{len(raised)} alerts, {len(wrong)} not: {', '.join(wrong) or 'none'}")
+    till_trace = next((a["trace"] for a in raised if (a["rule"], a["asset"]) == ("rows_quarantined", BAD_QUOTE)), None)
+
     # --- Run 5: the same day replayed over time, as a store writes it ----------------------------
     # What run 4 raised for the day, less the alerts for the files made up above.
     made_up = set(MADE_UP_ALERTS)
@@ -867,9 +1109,10 @@ try:
                 for folder in ("pos", "sensors")}
     day_exports = len(list((DAY_FEEDS / "STORE-001/pos").glob("*.csv")))
     sql("TRUNCATE events, repeats, rejected, alerts")
-    made = kafka_tool("kafka-topics.sh", "--create", "--topic", REPLAY_TOPIC, "--partitions", "3", "--replication-factor", "1")
-    if made.returncode:
-        sys.exit(f"could not make the replay's topic:\n{made.stdout}{made.stderr}")
+    if azure is None:  # Event Hubs' are made by the template; Kafka's tools cannot make them there
+        made = kafka_tool("kafka-topics.sh", "--create", "--topic", REPLAY_TOPIC, "--partitions", "3", "--replication-factor", "1")
+        if made.returncode:
+            sys.exit(f"could not make the replay's topic:\n{made.stdout}{made.stderr}")
 
     replayer = Replayer()
     wait_for(lambda: replayer.lines or replayer.proc.poll() is not None, 30)  # the drop folders and the night are written
@@ -942,9 +1185,27 @@ try:
           f"run 5: {logged5} alerts logged, {len(replayed_alerts)} stored")
 
     logs = lines1 + lines2 + lines3 + lines4 + lines5
-    check("logs never contain a staff ID, the secret or a database password",
-          not any("EMP-" in l or any(s in l for s in (secret, admin_password, ingest_password, reader_password)) for l in logs),
-          f"{len(logs)} log lines")
+    hub_keys = [dict(part.split("=", 1) for part in azure[name].split(";") if "=" in part)[part_name]
+                for name, part_name in (("EVENTHUBS_AGENT_CONNECTION", "SharedAccessKey"), ("EVENTHUBS_CLOUD_CONNECTION", "SharedAccessKey"),
+                                        (TRACES, "InstrumentationKey"))] if azure else []
+    check("logs never contain a staff ID, the secret, a database password" + (", an Event Hubs key or Application Insights' key" if azure else ""),
+          not any("EMP-" in l or any(s in l for s in (secret, admin_password, ingest_password, reader_password, *hub_keys))
+                  for l in logs), f"{len(logs)} log lines")
+    if azure is not None:
+        # --- Azure Monitor: the till file's trace, from its read to its alert (ADR 020) --------------
+        # Application Insights shows spans minutes after they are sent; each process sent its last at its stop.
+        seen, t = [], time.monotonic()
+        def chained():
+            seen[:] = app_insights(TRACE_SPANS.format(trace_id(till_trace))) or []
+            return whole_chain(seen) is not None
+        waited = wait_for(chained, 900, step=30) if trace_id(till_trace) else None
+        chain = whole_chain(seen) or []
+        roles = {(s["AppRoleName"], s["AppRoleInstance"]) for s in seen}
+        check("Azure Monitor: the till file's trace, from reading the file to raising its alert, each span the child of the one before; "
+              "the store and the service named, never this computer",
+              waited is not None and len(chain[0]) == 1 and roles <= {("storebridge-edge-agent", "STORE-001"), ("storebridge-cloud", "consumer")},
+              f"{BAD_QUOTE}: trace {trace_id(till_trace)}, " + " → ".join(f"{n} ×{len(c)}" for n, c in zip(CHAIN, chain))
+              + f"; {len(seen)} spans, roles {sorted(roles)}; found {round(time.monotonic() - t)} s after the run")
     print(f"API answers: run 1 {dict(sorted(served1.items()))}; run 2 {dict(sorted(served2.items()))}")
 except AgentDied as died:
     # One FAIL with the cause, rather than a FAIL for every check that needed a running agent.

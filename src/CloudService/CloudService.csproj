@@ -8,6 +8,10 @@
     <PackageReference Include="Confluent.Kafka" Version="2.16.0" />
     <!-- PostgreSQL's .NET driver. Python equivalent: psycopg. -->
     <PackageReference Include="Npgsql" Version="11.0.0" />
+    <!-- Tracing (ADR 020): OpenTelemetry's hosting, and Microsoft's exporter to Azure Monitor, used
+         only when APPLICATIONINSIGHTS_CONNECTION_STRING is set. -->
+    <PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.21.0" />
+    <PackageReference Include="Azure.Monitor.OpenTelemetry.Exporter" Version="1.10.0" />
   </ItemGroup>
 
   <ItemGroup>

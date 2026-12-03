@@ -3,12 +3,14 @@
 Usage (from the repo root):  python3 -I tools/mutate.py "$PWD" [target ...]
 Targets: scanner, ledger, connector, csv, outbox, sender, kafka-setup, options, worker, sensor-parser,
 timestamps, shift-mapper, tokens, scheduling, scheduling-setup, scheduling-api (default: all of these);
-real-run-sender, real-run-publisher, real-run-consumer, real-run-replay (through tools/run_agent.py, about
-5 minutes a bug), demo-policy (through tools/demo_check.py in Chrome, about 3 minutes): only when named.
+real-run-sender, real-run-publisher, real-run-consumer, real-run-replay, real-run-trace-publisher,
+real-run-trace-consumer (through tools/run_agent.py, about 5 minutes a bug), demo-policy (through
+tools/demo_check.py in Chrome, about 3 minutes): only when named.
 Dashboard page (npm): page-alerts, page-dashboard, page-signin, page-api, page-live, page-build, page-check.
 Simulator: sim-generator, replay. Cloud service (needs Docker): cloud-envelope, cloud-store, cloud-schema, cloud-schema-alerts,
 cloud-schema-code, cloud-consumer, cloud-rules, cloud-kafka, cloud-setup, cloud-dashboard, cloud-store-reader,
-cloud-changes, cloud-listener, cloud-hub.
+cloud-changes, cloud-listener, cloud-hub. Tracing (ADR 020): trace-outbox, trace-connector, trace-scheduling,
+trace-sender (agent); trace-cloud-header, trace-cloud-consumer, trace-cloud-store, trace-cloud-rules, trace-cloud-schema.
 Each mutation is applied to the original source, the tests for that class are run, and the
 original file is always restored, even if the script is interrupted. A pattern that no longer
 matches stops the run: update it rather than let a mutation go untested.
@@ -260,6 +262,15 @@ TARGETS = {
             "public void Dispose() => _producer.Dispose();",
             "public void Dispose()\n    {\n        _producer.Flush(TimeSpan.FromSeconds(30));\n        _producer.Dispose();\n    }"),
     }),
+    # Only the real run sends real messages with headers (ADR 020): the trace's header, written and read.
+    "real-run-trace-publisher": ("src/EdgeAgent/Sending/KafkaSetup.cs", REAL_RUN, {
+        "RT1 the trace header sent under another name than the cloud reads": (
+            'new Headers { { "traceparent", Encoding', 'new Headers { { "trace-parent", Encoding'),
+    }),
+    "real-run-trace-consumer": ("src/CloudService/Ingest/KafkaSource.cs", REAL_RUN, {
+        "RT2 the trace header looked up as traceParent: Kafka's header names are case-sensitive": (
+            "TryGetLastBytes(Tracing.Header, out var header)", 'TryGetLastBytes("traceParent", out var header)'),
+    }),
     "real-run-replay": ("sim/replay.py", REAL_RUN, {
         "P1 readings not held back a tick, through run 5": (
             "readings_until = min([previous or clock, *(e.slot for e in due)])", "readings_until = clock"),
@@ -277,6 +288,11 @@ TARGETS = {
             ".Validate(o => o.AllowPlaintext || (o.SaslUsername.Length > 0 && o.SaslPassword.Length > 0),", ".Validate(o => true,"),
         "Q5 the sender registered though Kafka is off": ('if (!section.GetValue("Enabled", false))', "if (section.Key.Length < 0)"),
         "Q6 the client's message size limit left unset": ("            MessageMaxBytes = OutboxSender.MaxMessageBytes,\n", ""),
+        "Q7 keep-alives left off": ("settings.SocketKeepaliveEnable = true;", "settings.SocketKeepaliveEnable = false;"),
+        "Q8 metadata kept past Azure's 240 s idle limit": ("settings.MetadataMaxAgeMs = 180_000;", "settings.MetadataMaxAgeMs = 900_000;"),
+        "Q9 the broker not told the ack timeout": (
+            "            RequestTimeoutMs = o.AckTimeoutSeconds * 1000, // how long the broker may take to acknowledge: the same wait\n", ""),
+        "Q10 Event Hubs' settings never applied": ("        ForEventHubs(settings);\n", ""),
     }),
     "options": ("src/EdgeAgent/FileDrop/FileDropSetup.cs", "FileDropSetupTests", {
         "O4 a switched-off feed is still registered": (
@@ -853,6 +869,73 @@ TARGETS = {
         "K2 a new group starts at the newest message": ("AutoOffsetReset = AutoOffsetReset.Earliest,", "AutoOffsetReset = AutoOffsetReset.Latest,"),
         "K3 plain Kafka always": (
             "SecurityProtocol = o.AllowPlaintext ? SecurityProtocol.Plaintext : SecurityProtocol.SaslSsl,", "SecurityProtocol = SecurityProtocol.Plaintext,"),
+        "K4 keep-alives left off": ("SocketKeepaliveEnable = true,", "SocketKeepaliveEnable = false,"),
+        "K5 metadata kept past Azure's 240 s idle limit": ("MetadataMaxAgeMs = 180_000,", "MetadataMaxAgeMs = 900_000,"),
+        "K6 librdkafka's 45 s session timeout": ("SessionTimeoutMs = 30_000,", "SessionTimeoutMs = 45_000,"),
+    }),
+    # Tracing (ADR 020): each file's trace from its read to its alert.
+    "trace-outbox": ("src/EdgeAgent/Storage/Outbox.cs", "TracingTests OutboxTests", {
+        "TR1 events saved without their read's trace": (
+            '_command.Parameters.AddWithValue("$trace", (object?)Tracing.CurrentTraceParent ?? DBNull.Value);',
+            '_command.Parameters.AddWithValue("$trace", DBNull.Value);'),
+        "TR2 a stored event's trace may be changed": ("stored_at, trace ON events", "stored_at ON events"),
+        "TR3 events read back for sending without their trace": ("reader.IsDBNull(7) ? null : reader.GetString(7)", "null"),
+    }),
+    "trace-connector": ("src/EdgeAgent/FileDrop/FileDropConnector.cs", "TracingTests", {
+        "TR4 no span around a file's read": (
+            'using var span = Tracing.Source.StartActivity("read file");', "using var span = (Activity?)null;"),
+        "TR5 a file refused whole is not an error": (
+            "if (entry.Outcome is not (FileOutcome.Processed or FileOutcome.Duplicate))", "if (entry.Outcome is FileOutcome.TooLarge)"),
+        "TR6 the span ends before the file's events are saved": (
+            "                _store.Save(entry, read);\n", "                span?.Stop();\n                _store.Save(entry, read);\n"),
+    }),
+    "trace-scheduling": ("src/EdgeAgent/Scheduling/SchedulingConnector.cs", "TracingTests", {
+        "TR7 a page's shifts saved outside its span": (
+            "                // The page's shifts and the state they move the sync to, in one transaction.\n",
+            "                span?.Stop();\n"),
+    }),
+    "trace-sender": ("src/EdgeAgent/Sending/OutboxSender.cs", "TracingTests", {
+        "TR8 no traceparent header": (
+            "var traceParent = e.Trace is { } t && spans.TryGetValue(t, out var span) ? span.Id : e.Trace;", "string? traceParent = null;"),
+        "TR9 the header names the read, not the send": (
+            "var traceParent = e.Trace is { } t && spans.TryGetValue(t, out var span) ? span.Id : e.Trace;", "var traceParent = e.Trace;"),
+        "TR10 each send a new trace": (
+            'StartActivity("send to Kafka", ActivityKind.Producer, read)', 'StartActivity("send to Kafka", ActivityKind.Producer, default(ActivityContext))'),
+        "TR11 a batch Kafka did not acknowledge is not an error": ("if (ok < events)", "if (ok < 0)"),
+        "TR12 the last send span left current for the whole batch": ("        Activity.Current = current;\n        return spans;", "        return spans;"),
+    }),
+    "trace-cloud-header": ("src/CloudService/Tracing.cs", "TraceTests", {
+        "TR13 any traceparent version accepted": (" || header[0] != (byte)'0' || header[1] != (byte)'0'", ""),
+        "TR14 the header kept as sent, not as parsed": ("        return Format(context);\n    }", "        return Encoding.ASCII.GetString(header);\n    }"),
+    }),
+    "trace-cloud-consumer": ("src/CloudService/Ingest/EventConsumer.cs", "TraceTests", {
+        "TR15 events kept under the agent's span, not the store's": (
+            "m with { TraceParent = Tracing.Format(s.Context) } : m", "m : m"),
+        "TR16 each store span a new trace": (
+            'StartActivity("store events", ActivityKind.Consumer, sent)', 'StartActivity("store events", ActivityKind.Consumer, default(ActivityContext))'),
+        "TR17 the alert's span a new trace": (
+            'StartActivity("raise alert", ActivityKind.Internal, evidence, startTime: started)',
+            'StartActivity("raise alert", ActivityKind.Internal, default(ActivityContext), startTime: started)'),
+        "TR18 the last store span left current for the whole batch": (
+            "        Activity.Current = current;\n        IReadOnlyList<KafkaMessage> traced", "        IReadOnlyList<KafkaMessage> traced"),
+    }),
+    "trace-cloud-store": ("src/CloudService/Storage/EventStore.cs", "TraceTests", {
+        "TR19 the event's trace not stored": ("m.Topic, m.Partition, m.Offset, m.TraceParent)", "m.Topic, m.Partition, m.Offset, null)"),
+    }),
+    "trace-cloud-rules": ("src/CloudService/Alerts/AlertRules.cs", "TraceTests", {
+        "TR20 a cooler alert under the last warm reading's trace, not the one that raised it": (
+            "(array_agg(r.trace ORDER BY r.at))[1]", "(array_agg(r.trace ORDER BY r.at DESC))[1]"),
+        "TR21 a missing export under the latest event's trace, not the first late one": (
+            "ORDER BY e.occurred_at, e.key LIMIT 1", "ORDER BY e.occurred_at DESC, e.key LIMIT 1"),
+        "TR22 the alert returned without its trace": ("severity, detail::text, trace", "severity, detail::text, NULL"),
+    }),
+    "trace-cloud-schema": ("src/CloudService/Storage/Schema/003_traces.sql", "TraceTests", {
+        "TR23 any text stored as an event's trace": (
+            "ALTER TABLE events ADD COLUMN trace text CHECK (trace ~ '^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$');",
+            "ALTER TABLE events ADD COLUMN trace text;"),
+        "TR24 any text stored as an alert's trace": (
+            "ALTER TABLE alerts ADD COLUMN trace text CHECK (trace ~ '^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$');",
+            "ALTER TABLE alerts ADD COLUMN trace text;"),
     }),
     "cloud-setup": ("src/CloudService/CloudSetup.cs", "KafkaSettingsTests", {
         "U1 TLS credentials not required": (

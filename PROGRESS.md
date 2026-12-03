@@ -2,17 +2,88 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** run the demo by hand (README, "Run the demo") and list what looks wrong or unclear:
-that list is the final revision. Then the Azure deployment (Should tier), one slice at a time: the
-agent sending to Event Hubs' Kafka endpoint first, then the cloud service and PostgreSQL, then the
-dashboard over HTTPS; it also settles LISTEN on Azure's PostgreSQL (below). Later, if wanted: the
-break-it panel (a decision first: what may act on Docker), trading hours past midnight (ADR 016,
-known limits), OpenTelemetry tracing, shorten run 5 (1 min 16 s).
+**Next step:** review this session's commit (made overnight with the user's go-ahead; edit what
+reads wrong). Then Azure slice 2: the cloud service and PostgreSQL in Azure, prices checked and an ADR
+for the choice before anything is made; the dashboard over HTTPS after that, which also settles
+LISTEN on Azure's PostgreSQL (below). Fill in what slice 1 cost, from Cost Management, and whether the
+next create recovers the soft-deleted workspace (ADR 020). The list of what looks wrong or unclear
+in the demo is still the final revision. Later, if wanted: the break-it panel (a decision first:
+what may act on Docker), trading hours past midnight (ADR 016, known limits), shorten run 5.
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Thu Dec 3, 2026 (overnight) — Azure slice 1: Event Hubs' Kafka endpoint; one trace per file, from the store to the alert
+
+### Built
+
+- **Azure from a template** (ADR 019): `infra/main.bicep` makes the resource group `rg-storebridge`;
+  `infra/storebridge.bicep` makes Event Hubs Standard in North Central US (one throughput unit,
+  auto-inflate off), the event hubs `store-events` and `store-events-replay`, a send-only key for the
+  agent and a read-only key for the cloud, and Application Insights on a Log Analytics workspace
+  (0.1 GB a day cap; ADR 020). `az` writes the keys into `.env.azure` (git-ignored, owner-only). A
+  $10-a-month budget alert emails if a delete is forgotten.
+- **Both services reach Event Hubs by settings alone:** TLS with a password (`$ConnectionString`),
+  Microsoft's keep-alive, metadata and session settings, and the agent's ack timeout told to the
+  broker (60 s for Event Hubs).
+- **The real run against Event Hubs** (`--event-hubs .env.azure`): every run but run 3. What crossed is
+  read back from the cloud's store, and run 4c restarts the cloud with the same group to show its
+  offsets were kept.
+- **Tracing** (ADR 020): one OpenTelemetry trace per file read and per page of shifts: `read file`,
+  `read API page`, `send to Kafka` (agent); `store events`, `raise alert` (cloud). The trace travels
+  in the data: the outbox's `events.trace` (migration 4), a `traceparent` header on each message, the
+  cloud's `events.trace` and `alerts.trace` (schema 003, with CHECK constraints). The cloud accepts
+  only a well-formed header. Spans leave a process only when `APPLICATIONINSIGHTS_CONNECTION_STRING`
+  is set: every trace, and nothing but spans.
+- Checks: the real run checks that every event in the outbox and the cloud, and every alert, is in its
+  file's trace (47 locally); against Event Hubs it also finds a till file's whole trace in Application
+  Insights (42). Planted bugs: TR1–TR24 in unit tests, RT1–RT2 (the real Kafka header) through the
+  real run. Tests: `TracingTests` (agent), `TraceTests` (cloud).
+- Docs: ADRs 019 and 020, learning notes, README, CLAUDE.md.
+
+### Measured
+
+- `run_agent.py --event-hubs` before tracing (01:36–01:41 EST): 38/38; locally (01:00–01:05 EST):
+  44/44; `docker_check.py` (01:41–01:45 EST): 30/30, Kafka's peak 475 MiB. Deploy 4 min 57 s.
+- `dotnet test` with tracing (02:07–02:08 EST): 385/385. Trace mutations: 24/24 caught (02:10–02:11
+  EST); RT1 and RT2 caught by the real run (02:29–02:39 EST).
+- `run_agent.py` (02:24–02:28 EST): 47/47; `--event-hubs` on new event hubs (02:40–02:47 EST): 42/42.
+  The till file's trace in Azure: read 3.5 ms → send 1,713.5 ms → store 325.3 ms → alert 230.6 ms.
+  394 spans, about 309 KB in the workspace; a span arrived a median of 88 s after it started (most
+  within 155 s). Details in ADR 020.
+- `docker_check.py` with tracing (03:09–03:13 EST): 30/30. Memory peaks: agent 102, Kafka 398,
+  PostgreSQL 181, cloud 75, dashboard 55, scheduling API 28; 839 MiB together (887 MiB in the run
+  before, which failed only on the schema version below).
+- The resource group deleted at 03:00 EST; `az group exists --name rg-storebridge` said false. The
+  workspace is soft-deleted for 14 days.
+
+### Learned
+
+- "Speaks Kafka" is not "is Kafka": Event Hubs closes Kafka's Java consumer and does not list
+  consumer groups; both found by running it.
+- When a state cannot be read, test the behaviour it causes (run 4c), and check the check can fail.
+- Carry a trace in the data, not in memory: it survives restarts and crosses any broker.
+- .NET writes the trace flags as `03` (sampled, and a random trace ID), not `01`.
+- A fake Kafka never touches the real header; only the real run can catch a header bug.
+- Application Insights blanks the sender's IP but keeps the city it maps to.
+
+### Broke and fixed
+
+- The real run's first trace check failed on all 12,261 events: it expected flags `01`. It now
+  accepts any flags, as the cloud already did.
+- The exporter's statistics option is internal (compile error); the documented variable is used.
+- Two test expectations were wrong (a retry acknowledges 1, a batch stored 5); the code was right.
+- `az monitor log-analytics query` installed a preview extension by itself; removed, `az rest` used.
+- The first run 4c watched row counts, which cannot rise on a re-read; it watches the batch log line.
+- **The Mac had a kernel panic at 02:57 EST** (watchdog timeout, "LOW swap space"): at that moment
+  the browser held about 13 GB, Docker's VM 3.8 GB and the editor 3.6 GB, on 8 GB of RAM. Nothing was
+  lost but scratch files. The container check ran after it, with the browser's tabs closed.
+- The container check expected "Schema at version 2"; schema 003 made it 3. It now reads the version
+  from the newest schema file, so a new file needs no change there.
 
 ---
 

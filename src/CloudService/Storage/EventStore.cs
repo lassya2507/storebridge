@@ -130,13 +130,13 @@ public sealed class EventStore(NpgsqlDataSource db) : IEventStore
         {
             _insertEvent = new NpgsqlCommand("""
                 INSERT INTO events (store_id, key, type, connector, source, stored_at, occurred_at, data,
-                                    message_sha256, kafka_topic, kafka_partition, kafka_offset)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                                    message_sha256, kafka_topic, kafka_partition, kafka_offset, trace)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                 ON CONFLICT (store_id, key) DO NOTHING
                 """, c);
             Add(_insertEvent, NpgsqlDbType.Text, NpgsqlDbType.Text, NpgsqlDbType.Text, NpgsqlDbType.Text, NpgsqlDbType.Text,
                 NpgsqlDbType.TimestampTz, NpgsqlDbType.TimestampTz, NpgsqlDbType.Jsonb, NpgsqlDbType.Bytea,
-                NpgsqlDbType.Text, NpgsqlDbType.Integer, NpgsqlDbType.Bigint);
+                NpgsqlDbType.Text, NpgsqlDbType.Integer, NpgsqlDbType.Bigint, NpgsqlDbType.Text);
 
             _findEvent = new NpgsqlCommand(
                 "SELECT message_sha256, kafka_topic, kafka_partition, kafka_offset FROM events WHERE store_id = $1 AND key = $2", c);
@@ -157,11 +157,11 @@ public sealed class EventStore(NpgsqlDataSource db) : IEventStore
                 NpgsqlDbType.Text, NpgsqlDbType.Bytea, NpgsqlDbType.Bytea);
         }
 
-        /// <summary>True if the event is new; false if one with its store and key is already stored.</summary>
+        /// <summary>True if the event is new; false if one with its store and key is already stored. It keeps the span that stored it (ADR 020).</summary>
         public async Task<bool> InsertEvent(KafkaMessage m, Envelope e, byte[] sha, CancellationToken ct) =>
             await Run(_insertEvent, ct, e.StoreId, e.Key, e.Type, e.Connector, e.Source,
                 e.StoredAt.ToUniversalTime(), (object?)e.OccurredAt?.ToUniversalTime(), e.Data, sha,
-                m.Topic, m.Partition, m.Offset).ConfigureAwait(false) == 1;
+                m.Topic, m.Partition, m.Offset, m.TraceParent).ConfigureAwait(false) == 1;
 
         public async Task<(byte[] Sha256, string Topic, int Partition, long Offset)> FindEvent(string storeId, string key, CancellationToken ct)
         {
