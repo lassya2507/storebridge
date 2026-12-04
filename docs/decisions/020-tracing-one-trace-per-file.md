@@ -79,7 +79,8 @@ with the time at each depot. The `traceparent` is the tracking number; each scan
 
 **Prices** (Azure Retail Prices API, North Central US, checked 2026-12-03): Log Analytics ingestion
 $2.76 per GB after the first 5 GB a month, which are free; retention past the included days $0.12 per
-GB a month. What tonight's spans cost: [fill in, from Cost Management].
+GB a month. What the spans cost: nothing billed (Cost Management, the same two reads as ADR 019:
+no Log Analytics or Application Insights meter); about 309 KB is well inside the free 5 GB.
 
 **Measured** (2026-12-03, from a laptop in the eastern US):
 

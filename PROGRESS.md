@@ -2,18 +2,56 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** review this session's commit (made overnight with the user's go-ahead; edit what
-reads wrong). Then Azure slice 2: the cloud service and PostgreSQL in Azure, prices checked and an ADR
-for the choice before anything is made; the dashboard over HTTPS after that, which also settles
-LISTEN on Azure's PostgreSQL (below). Fill in what slice 1 cost, from Cost Management, and whether the
-next create recovers the soft-deleted workspace (ADR 020). The list of what looks wrong or unclear
-in the demo is still the final revision. Later, if wanted: the break-it panel (a decision first:
-what may act on Docker), trading hours past midnight (ADR 016, known limits), shorten run 5.
+**Next step:** no new features for now (decided Dec 3): polish and explain what exists. Make the repo public safely:
+it is private on GitHub although this file and CLAUDE.md call it public; scan the whole history for
+private names first, and drop "webhooks" from the GitHub description (never built). Then the
+one-page security sheet for a store's IT (`docs/security.md`), the README's front page (a diagram,
+a screenshot), and one Azure dry run of slice 1 with screenshots, which also settles whether the
+soft-deleted workspace blocks the next create (ADR 020). Azure slice 2, the Store Ops Agent and a
+webhook connector come later.
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Thu Dec 3, 2026 (night) — new alerts pop up; the tab's title counts them; a sanity check
+
+### Built
+
+- **Pop-ups for new alerts** (ADR 016, decision 11): an alert that arrives while the page is open
+  shows in a corner (newest first, at most three, the rest counted) until dismissed or marked seen;
+  the tab's title reads `(2) STORE-001 · StoreBridge`. One set of unseen keys drives both the pop-ups
+  and the "New" marks. The corner is a polite live region.
+- **Tests:** two page tests (pop up only what arrives, dismiss one and the others stay, at most
+  three, event text as text, the title counted and restored on sign-out) and two for the logic.
+  `demo_check.py` gains an eleventh check: in Chrome, each alert popped up and the title said `(2)`.
+- **Sanity check:** CI green on the last three pushes; `npm audit` 0; no TODOs in code. Found: the
+  GitHub repo is private; the README and the repo's description named webhooks, never built (README
+  fixed); Dependabot alerts are off (CI's `npm audit` and `dotnet list package --vulnerable` still
+  run). ADR 019 and 020's costs filled in from Cost Management: $0.06 in all for the Azure sessions.
+
+### Measured
+
+- `npm test` 95/95, `npm run lint` clean, `npm run build` (no source maps), `npm audit` 0 (23:11 EST).
+- `python3 -I tools/mutate.py "$PWD" page-alerts page-dashboard` (23:08–23:11 EST): 41 bugs, 41
+  caught; 11 of them new (U13–U17, D21–D26: a pop-up for what was there at opening, more than three,
+  the oldest first, the title without its count or not restored, no live region, a pop-up's text as
+  HTML, dismissing one dismissing all). D8 was rewritten for the shared severity class.
+
+### Learned
+
+- An alarm that closes itself can close unread: the pop-ups wait to be dismissed.
+- A live region must exist before what it announces is added.
+
+### Broke and fixed
+
+- Two page tests found the export's title twice once it also popped up; they now wait for the
+  list's heading by role.
+- Not run tonight, on purpose: the container check, the demo in Chrome and the real run (Docker),
+  with swap at 7.2 of 8 GB after the morning's kernel panic. CI runs all three on the push.
 
 ---
 

@@ -143,3 +143,20 @@ export function arrive(got: readonly Alert[], known: ReadonlySet<string> | null,
   }
   return { known: nextKnown, fresh: nextFresh };
 }
+
+/** At most this many pop-ups at once; the rest are counted. */
+export const POP_UPS = 3;
+
+/**
+ * The new alerts to pop up: those in `fresh` (arrived while the page was open, not yet seen), in the
+ * server's order (newest first), at most `max`; `more` counts the new ones not popped up.
+ */
+export function popUps(got: readonly Alert[], fresh: ReadonlySet<string>, max = POP_UPS) {
+  const all = got.filter((a) => fresh.has(keyOf(a)));
+  return { shown: all.slice(0, max), more: Math.max(0, all.length - max) };
+}
+
+/** The tab's title: the count of new alerts first, so it shows on a tab in the background. */
+export function pageTitle(store: string, fresh: number): string {
+  return fresh > 0 ? `(${fresh}) ${store} · StoreBridge` : `${store} · StoreBridge`;
+}

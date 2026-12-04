@@ -474,6 +474,11 @@ TARGETS = {
         "U11 completed rows counted from the alert, not the events": ('const rows = num(a.since, "rows");', 'const rows = num(a.detail, "quarantined");'),
         "U12 the advice asks for the file to be exported again": (
             '"again by itself, so the till need not export it again.",', '"again by itself; then export the file again.",'),
+        "U13 what was there at opening popped up": ("const all = got.filter((a) => fresh.has(keyOf(a)));", "const all = [...got];"),
+        "U14 more than three popped up": ("return { shown: all.slice(0, max),", "return { shown: all,"),
+        "U15 the rest not counted": ("more: Math.max(0, all.length - max) };", "more: 0 };"),
+        "U16 the oldest popped up first": ("return { shown: all.slice(0, max),", "return { shown: all.slice(-max).reverse(),"),
+        "U17 the count missing from the tab's title": ("return fresh > 0 ? `(${fresh}) ${store} · StoreBridge`", "return fresh > 0 ? `${store} · StoreBridge`"),
         "U5 times in the machine's own zone": (
             'new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", hour: "2-digit"', 'new Intl.DateTimeFormat("en-GB", { hour: "2-digit"'),
     }),
@@ -499,9 +504,17 @@ TARGETS = {
         "D6 a cut-off page never asks if the session ended": (
             'if (live !== "reconnecting" && live !== "offline") return;', 'if (live !== "never") return;'),
         "D7 a failed read empties the list": ("failed: () => setFailed(true),", "failed: () => { setFailed(true); setAlerts([]); },"),
-        "D8 an unknown severity reaches the class": ('SEVERITIES.has(alert.severity) ? alert.severity : "other"', "alert.severity"),
+        "D8 an unknown severity reaches the class": ('SEVERITIES.has(a.severity) ? a.severity : "other"', "a.severity"),
         "D9 a signed-out answer ignored": ("const leave = () => signedOut.current();", "const leave = () => {};"),
         "D10 event text set as HTML": ("<h3>{d.title}</h3>", "<h3 dangerouslySetInnerHTML={{ __html: d.title }} />"),
+        # Pop-ups and the tab's title (Dec 3).
+        "D21 a dismissed pop-up stays": ("    next.delete(key);\n", ""),
+        "D22 the tab's title never counts": ("document.title = pageTitle(store, fresh.size);", "document.title = pageTitle(store, 0);"),
+        "D23 the page's own title not back after sign-out": ("      document.title = before;\n", ""),
+        "D24 the pop-ups not a live region": ('<div className="pop-ups" aria-live="polite">', '<div className="pop-ups">'),
+        "D25 a pop-up's text set as HTML": (
+            '<p className="pop-up-title">{d.title}</p>', '<p className="pop-up-title" dangerouslySetInnerHTML={{ __html: d.title }} />'),
+        "D26 dismissing one pop-up dismisses them all": ("    const next = new Set(freshNow.current);\n", "    const next = new Set<string>();\n"),
     }),
     "page-latest": ("src/dashboard-web/src/latest.ts", "npm:test", {
         "D1 an older answer shown over a newer one": ("        if (n < shown) return;\n", ""),

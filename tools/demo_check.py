@@ -6,7 +6,8 @@ Starts compose.yaml with compose.demo.yaml from empty volumes, the day replayed 
 tick (REPLAY_SPEED, REPLAY_TICK), so the warm cooler comes about a minute and a quarter in. Playwright
 (src/dashboard-web/e2e) signs in as STORE-001 and waits for the day's alerts. Checks: the page runs
 under its Content Security Policy with nothing refused; the rings come over the hub's WebSocket and
-nothing over HTTP polling; each alert appears while the page is open, and the cooler's says, live,
+nothing over HTTP polling; each alert appears while the page is open, pops up in the corner and is
+counted in the tab's title, and the cooler's says, live,
 that it is back below its limit (the export that never came, nothing since); another store's alerts are
 refused from the signed-in browser; the cooler chart, the sales (the missing export a half hour with
 none) and the data health are drawn; Kafka stopped for real, the panel says the agent has gone quiet.
@@ -90,6 +91,10 @@ check("demo: in Chrome, signed in as STORE-001, the day's alerts appeared while 
       run.returncode == 0 and set(seen) == {"cooler_warm", "missing_export"},
       ", ".join(f"{rule} {(t - result['opened']) / 1000:.1f} s after the page went live" for rule, t in seen.items())
       if seen else (run.stdout + run.stderr)[-1500:])
+popped = result.get("poppedUp") or []
+check("demo: each alert popped up in the corner as it arrived, and the tab's title counted the new ones",
+      popped == ["cooler_warm", "missing_export"] and result.get("news") == 2 and result.get("title") == "(2) STORE-001 · StoreBridge",
+      f"popped up: {', '.join(popped) or 'none'}; {result.get('news')} marked new; title {result.get('title')!r}")
 since = result.get("since") or {}
 check("demo: what has happened since an alert, read live from the events: COOLER-01 back below 5 °C before the next alert existed; the export that never came, nothing",
       (since.get("text") or "").startswith("Since then: Back below 5 °C at") and since.get("exportShown") is False and result.get("exportSince") == 0,

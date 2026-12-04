@@ -35,9 +35,9 @@ button:focus-visible, input:focus-visible { outline: 3px solid #1f6feb; outline-
 .section-head { display: flex; align-items: center; justify-content: space-between; }
 .alerts { list-style: none; padding: 0; display: grid; gap: 0.8rem; }
 .alert { background: #fff; border-radius: 10px; padding: 0.9rem 1.1rem; border-left: 6px solid #8a94a6; }
-.alert.severity-critical { border-left-color: #c1121f; }
-.alert.severity-warning { border-left-color: #d98e04; }
-.alert.severity-info { border-left-color: #1f6feb; }
+.alert.severity-critical, .pop-up.severity-critical { border-left-color: #c1121f; }
+.alert.severity-warning, .pop-up.severity-warning { border-left-color: #d98e04; }
+.alert.severity-info, .pop-up.severity-info { border-left-color: #1f6feb; }
 .alert-head { display: flex; align-items: baseline; gap: 0.6rem; flex-wrap: wrap; }
 .alert-head h3 { font-size: 1.05rem; margin: 0; }
 .severity { text-transform: uppercase; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; color: #4a5565; }
@@ -74,3 +74,24 @@ footer { max-width: 56rem; margin: 0 auto; padding: 0 1.2rem 2rem; font-size: 0.
 .health .agent { font-weight: 600; margin: 0 0 0.4rem; }
 .health .agent.overdue { color: #8a1c1c; }
 .health .zone-mismatch { color: #8a1c1c; background: #fdecea; border-radius: 6px; padding: 0.4rem 0.6rem; margin: 0 0 0.4rem; }
+
+/* New alerts pop up in a corner, above everything, until dismissed or marked seen. */
+.pop-ups {
+  position: fixed; right: 1rem; bottom: 1rem; z-index: 10;
+  display: grid; gap: 0.6rem; width: min(24rem, calc(100vw - 2rem));
+}
+.pop-up {
+  background: #fff; border-radius: 10px; padding: 0.8rem 1rem; border-left: 6px solid #8a94a6;
+  box-shadow: 0 6px 24px rgba(16, 24, 40, 0.18); animation: pop-in 0.25s ease-out;
+}
+.pop-up p { margin: 0 0 0.3rem; }
+.pop-up-what { font-size: 0.85rem; color: #4a5565; }
+.pop-up-title { font-weight: 700; }
+.pop-up-detail { font-size: 0.9rem; color: #4a5565; }
+.pop-up button { margin-top: 0.2rem; }
+.pop-up-more {
+  margin: 0; background: #fff; border-radius: 8px; padding: 0.4rem 0.8rem; font-size: 0.9rem;
+  box-shadow: 0 6px 24px rgba(16, 24, 40, 0.18);
+}
+@keyframes pop-in { from { transform: translateY(0.6rem); opacity: 0; } to { transform: none; opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .pop-up { animation: none; } }

@@ -1157,3 +1157,16 @@ one taught three more things:
   KQL (Kusto Query Language), e.g. `union AppDependencies, AppRequests | where OperationId == '<trace
   ID>'`, from the portal's Logs page or with `az rest` against `api.loganalytics.io`. Spans arrive
   minutes after they are made, so a check waits for them.
+
+### New alerts that pop up (ADR 016, decision 11)
+
+- **A live region.** A screen reader reads a page when asked; it announces a change only inside an
+  element marked `aria-live`. `polite` waits until the reader is quiet; `assertive` interrupts. The
+  region must be in the page before anything is added to it, or the first pop-up is not announced.
+- **The tab's title is the page's only voice in a background tab.** `document.title` is set from
+  React in an effect, after the render, and set back when the dashboard closes (sign-out). Python
+  has no equivalent; it is browser state, like a global that the page owns.
+- **One state, two views.** The pop-ups and the "New" marks both come from one set of unseen alert
+  keys; dismissing a pop-up removes its key, so the two can never disagree.
+- **A test that finds a title twice.** Testing Library's `findByText` fails when two elements match;
+  once the pop-up repeats an alert's title, a test waits for the list's heading by role instead.

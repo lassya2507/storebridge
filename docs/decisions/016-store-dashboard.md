@@ -96,8 +96,19 @@ whether the data is flowing, and sales. Its constraints:
     the day's first export included ("No sales arrived for 18:30–19:00 UTC" is the missing export),
     and the night it was closed never is. Sales outside the hours still count, and widen the chart.
     The page draws bars, with a sentence above; re-read on an `events` ring.
+11. **A new alert pops up** (Dec 3): an alert that arrives while the page is open also shows in a
+    corner, newest first, at most three (the rest counted), until it is dismissed (which marks it
+    seen) or all are marked seen; no timer, since an alarm should not vanish unread. The tab's title
+    counts the new ones, `(2) STORE-001 · StoreBridge`, so a page in a background tab still says so.
+    The corner is a live region (`aria-live="polite"`), there before anything pops up, so a screen
+    reader announces each one. What counts as an alert stays the rules' call (ADR 014).
 
 ## Alternatives considered
+
+- **Pop-ups that close by themselves after a few seconds:** a manager who looked away misses the
+  alarm. **The browser's own notifications** (the Notification API): shown outside the page, but need
+  a permission prompt, and a back-office PC's settings may block them; the in-page pop-up needs
+  nothing. **An LLM deciding when to interrupt:** neither predictable nor scored; the rules are both.
 
 - **The API in the consumer's process:** the process with the open port would hold the password
   that sees every store; one wrong data source in a handler would get past RLS.

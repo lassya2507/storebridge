@@ -54,6 +54,7 @@ test("a store manager watches the day's alerts arrive", async ({ page }) => {
   const opened = Date.now();
 
   const seen: Record<string, number> = {};
+  const poppedUp: string[] = [];
   const exportAlert = page.locator("li.alert").filter({ hasText: ALERTS[1][1] });
   let since: { text: string | null; at: number; exportShown: boolean } | null = null;
   for (const [rule, title] of ALERTS) {
@@ -61,6 +62,8 @@ test("a store manager watches the day's alerts arrive", async ({ page }) => {
     await expect(item).toBeVisible({ timeout: 8 * 60_000 });
     seen[rule] = Date.now();
     await expect(item.getByText("New", { exact: true })).toBeVisible(); // it arrived while the page was open
+    await expect(page.locator(".pop-ups .pop-up").filter({ hasText: title })).toBeVisible(); // and popped up in the corner
+    poppedUp.push(rule);
     if (rule === "cooler_warm") {
       // What has happened since comes from the events, so an events ring re-reads the alerts: the
       // cooler back below its limit shows before the next alert (whose ring re-reads them too) exists.
@@ -70,6 +73,8 @@ test("a store manager watches the day's alerts arrive", async ({ page }) => {
     }
   }
   const exportSince = await exportAlert.locator("p.since").count(); // the export never came: nothing since
+  const news = await page.locator("li.alert .new").count(); // nothing marked seen, so the tab's title counts them all
+  const title = await page.title();
 
   // The cooler chart (item 6b): COOLER-01's sentence shows its warm spell, and its line is drawn.
   const coolerSentence = page.locator("li.cooler").filter({ hasText: /^COOLER-01/ }).locator("p");
@@ -95,7 +100,7 @@ test("a store manager watches the day's alerts arrive", async ({ page }) => {
   const coolers = await page.request.get("/api/stores/STORE-001/coolers");
   const sales = await page.request.get("/api/stores/STORE-001/sales");
   const result = {
-    opened, seen, since, exportSince, csp, refused, sockets, polled, other: other.status(), alertsBytes: (await own.body()).length,
+    opened, seen, since, exportSince, poppedUp, news, title, csp, refused, sockets, polled, other: other.status(), alertsBytes: (await own.body()).length,
     coolerText, linePoints, coolersBytes: (await coolers.body()).length, healthText,
     salesText, salesBars, salesBytes: (await sales.body()).length,
   };
@@ -106,6 +111,7 @@ test("a store manager watches the day's alerts arrive", async ({ page }) => {
   expect(sockets.filter((s) => new URL(s.url).pathname === "/hub")).toHaveLength(1);
   expect(sockets[0]!.rings).toBeGreaterThanOrEqual(ALERTS.length);
   expect(linePoints).toBeGreaterThan(100); // a day's five-minute points, drawn
+  expect(title).toBe(`(${news}) STORE-001 · StoreBridge`);
 
   // Last, the link cut for real (tools/demo_check.py asks for it): Kafka stopped, the agent's word
   // stops reaching the cloud, and the panel says so once it is three of its 5 s intervals late.

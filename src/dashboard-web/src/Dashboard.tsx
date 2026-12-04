@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { arrive, describe, keyOf, utcDayTime, type Alert } from "./alerts";
+import { arrive, describe, keyOf, pageTitle, popUps, utcDayTime, type Alert } from "./alerts";
 import type { Api } from "./api";
 import { CoolerCharts } from "./CoolerCharts";
 import { DataHealth } from "./DataHealth";
@@ -25,7 +25,8 @@ export const HEALTH_EVERY_MS = 30_000;
  * panel ("alerts", "events"; the alerts on both, as what has happened since an alert comes from the events) and after
  * every (re)connect (ADR 016, decision 4). The alert list is
  * always the server's newest alerts; the page only remembers which keys it has seen, to mark the
- * ones that arrived while it was open as new.
+ * ones that arrived while it was open as new. A new alert also pops up in a corner until it is
+ * dismissed or marked seen, and the tab's title counts the new ones.
  */
 export function Dashboard({ store, api, connect, onSignedOut }: { store: string; api: Api; connect: Connect; onSignedOut: () => void }) {
   const [alerts, setAlerts] = useState<Alert[] | null>(null); // null until the first read
@@ -116,6 +117,19 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
     };
   }, [api, store, connect]);
 
+  // The tab's title counts the new alerts, so a page left in a background tab still says so; the
+  // page's own title comes back when the dashboard closes (signed out). This effect comes first, so
+  // what it keeps is the title from before the count.
+  useEffect(() => {
+    const before = document.title;
+    return () => {
+      document.title = before;
+    };
+  }, []);
+  useEffect(() => {
+    document.title = pageTitle(store, fresh.size);
+  }, [store, fresh]);
+
   // Cut off from the hub: has the session ended (8 hours, or signed out elsewhere)?
   useEffect(() => {
     if (live !== "reconnecting" && live !== "offline") return;
@@ -136,6 +150,14 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
     setFresh(freshNow.current);
   }
 
+  /** One alert seen: its pop-up closes and it is no longer marked new. */
+  function seen(key: string) {
+    const next = new Set(freshNow.current);
+    next.delete(key);
+    freshNow.current = next;
+    setFresh(next);
+  }
+
   async function signOut() {
     await api.signOut().catch(() => {});
     signedOut.current();
@@ -152,6 +174,10 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
           Sign out
         </button>
       </header>
+      {/* Always there, empty or not: a screen reader announces what is added to a live region it already knows. */}
+      <div className="pop-ups" aria-live="polite">
+        {alerts !== null && <PopUps alerts={alerts} fresh={fresh} onSeen={seen} />}
+      </div>
       <main>
         <section aria-labelledby="alerts-heading">
           <div className="section-head">
@@ -214,10 +240,43 @@ export function Dashboard({ store, api, connect, onSignedOut }: { store: string;
   );
 }
 
+function severityClass(a: Alert): string {
+  return `severity-${SEVERITIES.has(a.severity) ? a.severity : "other"}`;
+}
+
+/** The new alerts, popped up: no timer, since an alarm should not vanish unread. */
+function PopUps({ alerts, fresh, onSeen }: { alerts: readonly Alert[]; fresh: ReadonlySet<string>; onSeen: (key: string) => void }) {
+  const { shown, more } = popUps(alerts, fresh);
+  return (
+    <>
+      {shown.map((a) => {
+        const d = describe(a);
+        return (
+          <div key={keyOf(a)} className={`pop-up ${severityClass(a)}`}>
+            <p className="pop-up-what">
+              New alert: <span className="severity">{a.severity}</span>
+            </p>
+            <p className="pop-up-title">{d.title}</p>
+            {d.detail && <p className="pop-up-detail">{d.detail}</p>}
+            <button type="button" onClick={() => onSeen(keyOf(a))} aria-label={`Dismiss: ${d.title}`}>
+              Dismiss
+            </button>
+          </div>
+        );
+      })}
+      {more > 0 && (
+        <p className="pop-up-more">
+          {more} more new {more === 1 ? "alert" : "alerts"} in the list.
+        </p>
+      )}
+    </>
+  );
+}
+
 function AlertItem({ alert, isNew }: { alert: Alert; isNew: boolean }) {
   const d = describe(alert);
   return (
-    <li className={`alert severity-${SEVERITIES.has(alert.severity) ? alert.severity : "other"}`}>
+    <li className={`alert ${severityClass(alert)}`}>
       <div className="alert-head">
         <span className="severity">{alert.severity}</span>
         {isNew && <span className="new">New</span>}

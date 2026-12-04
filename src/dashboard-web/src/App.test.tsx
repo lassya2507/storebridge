@@ -131,13 +131,74 @@ it("re-reads on an alerts or events ring, shows what happened since, and marks w
   expect(screen.getByText("Since then:")).toBeTruthy();
   expect(screen.queryByText("New")).toBeNull(); // the same alert, with more said: not new
   hub.ring("alerts");
-  await screen.findByText("The till's 19:00 export did not arrive");
+  await screen.findByRole("heading", { level: 3, name: "The till's 19:00 export did not arrive" }); // in the list, not the pop-up
 
   const news = screen.getAllByText("New");
   expect(news).toHaveLength(1);
   expect(within(news[0]!.closest("li")!).getByText("The till's 19:00 export did not arrive")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Mark 1 new as seen" }));
   expect(screen.queryByText("New")).toBeNull();
+});
+
+const popUpTitles = (container: HTMLElement) => [...container.querySelectorAll(".pop-ups .pop-up-title")].map((p) => p.textContent);
+
+it("pops up each alert that arrives while the page is open, counts the new ones in the tab's title, and closes one when dismissed", async () => {
+  document.title = "StoreBridge store dashboard";
+  const api = fakeApi({}, [[cooler], [missing, cooler]]);
+  const hub = fakeHub();
+  const { container, unmount } = render(<App api={api} connect={hub.connect} />);
+  await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes");
+  expect(popUpTitles(container)).toEqual([]); // there when the page opened: no pop-up
+  expect(document.title).toBe("STORE-001 · StoreBridge");
+  expect(container.querySelector(".pop-ups")!.getAttribute("aria-live")).toBe("polite"); // there before anything pops up
+
+  hub.ring("alerts");
+  await vi.waitFor(() => expect(popUpTitles(container)).toEqual(["The till's 19:00 export did not arrive"]));
+  const popUp = container.querySelector(".pop-ups .pop-up")!;
+  expect(popUp.className).toBe("pop-up severity-warning");
+  expect(popUp.textContent).toContain("pos_STORE-001_20261123_1900.csv was due at 19:00 UTC");
+  expect(document.title).toBe("(1) STORE-001 · StoreBridge");
+
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss: The till's 19:00 export did not arrive" }));
+  expect(popUpTitles(container)).toEqual([]);
+  expect(screen.queryByText("New")).toBeNull(); // dismissed is seen: no longer marked new in the list
+  expect(document.title).toBe("STORE-001 · StoreBridge");
+  expect(titles()).toEqual(["The till's 19:00 export did not arrive", "COOLER-01 has been at or above 5 °C for 45 minutes"]); // still listed
+
+  unmount(); // signed out: the page's own title again
+  expect(document.title).toBe("StoreBridge store dashboard");
+});
+
+it("pops up at most three new alerts, newest first, counts the rest, shows event text as text, and clears them all when marked seen", async () => {
+  const later = ["COOLER-02", "COOLER-03", "COOLER-04", '<img src=x onerror="alert(1)">'].map((assetId) => alert({ assetId }));
+  const hub = fakeHub();
+  const { container } = render(<App api={fakeApi({}, [[cooler], [...later.reverse(), cooler]])} connect={hub.connect} />);
+  await screen.findByText("COOLER-01 has been at or above 5 °C for 45 minutes");
+
+  hub.ring("alerts");
+  await vi.waitFor(() => expect(container.querySelectorAll(".pop-ups .pop-up")).toHaveLength(3));
+  expect(popUpTitles(container)).toEqual([
+    '<img src=x onerror="alert(1)"> has been at or above 5 °C for 45 minutes',
+    "COOLER-04 has been at or above 5 °C for 45 minutes",
+    "COOLER-03 has been at or above 5 °C for 45 minutes",
+  ]);
+  expect(screen.getByText("1 more new alert in the list.")).toBeTruthy();
+  expect(container.querySelectorAll("img")).toHaveLength(0);
+  expect(document.title).toBe("(4) STORE-001 · StoreBridge");
+
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss: COOLER-04 has been at or above 5 °C for 45 minutes" }));
+  expect(popUpTitles(container)).toEqual([ // the others stay, and the one counted below moves up
+    '<img src=x onerror="alert(1)"> has been at or above 5 °C for 45 minutes',
+    "COOLER-03 has been at or above 5 °C for 45 minutes",
+    "COOLER-02 has been at or above 5 °C for 45 minutes",
+  ]);
+  expect(screen.queryByText(/more new alert/)).toBeNull();
+  expect(document.title).toBe("(3) STORE-001 · StoreBridge");
+
+  fireEvent.click(screen.getByRole("button", { name: "Mark 3 new as seen" }));
+  expect(popUpTitles(container)).toEqual([]);
+  expect(screen.queryByText(/more new alert/)).toBeNull();
+  expect(document.title).toBe("STORE-001 · StoreBridge");
 });
 
 it("re-reads after every (re)connect, since a ring sent while it was away is gone", async () => {
@@ -160,7 +221,7 @@ it("never lets an older answer that arrives late replace a newer one", async () 
 
   hub.ring("alerts"); // read 2: slow
   hub.ring("alerts"); // read 3: answers at once
-  await screen.findByText("The till's 19:00 export did not arrive");
+  await screen.findByRole("heading", { level: 3, name: "The till's 19:00 export did not arrive" });
   await act(async () => slow.resolve([cooler])); // read 2's answer, now out of date
 
   expect(titles()).toEqual(["The till's 19:00 export did not arrive", "COOLER-01 has been at or above 5 °C for 45 minutes"]);

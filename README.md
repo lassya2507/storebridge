@@ -1,6 +1,6 @@
 # StoreBridge (working name)
 
-Connects messy in-store systems (checkout exports, scheduling APIs, sensors, webhooks) to a cloud service through an outbound-only edge agent. Nothing is lost or duplicated, bad data is quarantined, and alerts reach a live dashboard.
+Connects messy in-store systems (checkout exports, a scheduling API, cooler sensors) to a cloud service through an outbound-only edge agent. Nothing is lost or duplicated, bad data is quarantined, and alerts reach a live dashboard.
 
 > All store data in this repository is **simulated**. No real retailer or customer data is used.
 
@@ -9,7 +9,7 @@ Connects messy in-store systems (checkout exports, scheduling APIs, sensors, web
 - **Edge agent** (.NET 10, in the store): reads the till's CSV exports and the cooler sensors' logs from drop folders and the scheduling system's REST API, sets bad rows aside with a reason, and keeps every event in a local outbox until Kafka has it.
 - **Kafka**: carries the events to the cloud. In Azure, Event Hubs' Kafka endpoint does, with the same client code (ADR 019).
 - **Cloud service** (ASP.NET Core): stores each event once in PostgreSQL, with row-level security per store, and runs the alert rules: a cooler warm for too long, a till export that never came, a file not read, rows set aside.
-- **Dashboard** (React + TypeScript): one store's alerts, coolers, sales per half hour and data health, updated live over SignalR.
+- **Dashboard** (React + TypeScript): one store's alerts, coolers, sales per half hour and data health, updated live over SignalR; a new alert pops up in a corner, and the tab's title counts the new ones.
 - **Tracing** (OpenTelemetry): each file the store reads starts a trace that follows its events through Kafka to the cloud and to any alert they raise; in Azure, Application Insights shows it (ADR 020).
 
 The decisions behind each part are in [docs/decisions](docs/decisions); what was built when, and what was measured, is in [PROGRESS.md](PROGRESS.md).
@@ -25,7 +25,7 @@ Needs Docker and Python 3.14. The six containers' memory peaks add up to 840–8
 3. `docker compose -f compose.yaml -f compose.demo.yaml down -v` (a fresh day), then `docker compose -f compose.yaml -f compose.demo.yaml up --build`
 4. Open http://127.0.0.1:8080 and sign in as `STORE-001` with `DASHBOARD_STORE_KEY` from `.env`.
 
-What you see: about 3 minutes in, cooler COOLER-01 warms past 5 °C and its alert appears without a refresh; about 6 minutes in, the 19:00 till export never arrives, the missing-export alert appears, and the sales chart shows that half hour empty. The data-health panel says what each feed delivered, what was set aside and why, and when the store's agent last reported.
+What you see: about 3 minutes in, cooler COOLER-01 warms past 5 °C and its alert pops up without a refresh; about 6 minutes in, the 19:00 till export never arrives, the missing-export alert appears, and the sales chart shows that half hour empty. The data-health panel says what each feed delivered, what was set aside and why, and when the store's agent last reported.
 
 `docker compose up --build` without the demo file runs the same services on the whole day at once.
 

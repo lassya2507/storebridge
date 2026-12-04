@@ -73,8 +73,10 @@ take any out. The `edge-agent` key works the same way.
 
 **Prices** (Azure Retail Prices API, North Central US, checked 2026-12-02): Standard throughput unit
 $0.03/hour, ingress $0.028 per million events; the API also lists a "Standard Kafka Endpoint" meter at
-$0.09/hour, which the pricing page does not show. What a session actually cost: [fill in, from Cost
-Management].
+$0.09/hour, which the pricing page does not show. What the two sessions cost (Cost Management's query
+API, actual cost by meter, read 2026-12-03 at 13:58 EST and again that night, before 23:10, with the same result):
+$0.06 for 2 throughput-unit hours, $0.0024 for 85,555 ingress events, $0 for messaging operations,
+and no Kafka endpoint meter billed: $0.06 in all.
 
 **Measured** (2026-12-03, from a laptop in the eastern US):
 

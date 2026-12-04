@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { arrive, describe, keyOf, utcDayTime, utcTime } from "./alerts";
+import { arrive, describe, keyOf, pageTitle, popUps, utcDayTime, utcTime } from "./alerts";
 import { alert } from "./testing";
 
 it("says a warm cooler in plain words: which, how warm, how long, since when", () => {
@@ -138,4 +138,19 @@ it("marks as new only what arrives after the first read, once, until marked as s
   const third = arrive([c, b, a], second.known, second.fresh);
   expect([...third.fresh].sort()).toEqual([keyOf(b), keyOf(c)].sort()); // still new until marked seen
   expect(arrive([c, b, a], third.known, new Set()).fresh.size).toBe(0); // marked seen, read again: nothing new
+});
+
+it("pops up only the new alerts, newest first as the server sends them, at most three, and counts the rest", () => {
+  const [a, b, c, d, e] = ["COOLER-01", "COOLER-02", "COOLER-03", "COOLER-04", "COOLER-05"].map((assetId) => alert({ assetId }));
+  const got = [e!, d!, c!, b!, a!]; // the server's order: newest first
+
+  expect(popUps(got, new Set())).toEqual({ shown: [], more: 0 }); // nothing new, nothing pops up
+  expect(popUps(got, new Set([keyOf(b!), keyOf(d!)]))).toEqual({ shown: [d, b], more: 0 }); // only the new, in order
+  expect(popUps(got, new Set(got.map(keyOf)))).toEqual({ shown: [e, d, c], more: 2 });
+  expect(popUps([a!], new Set([keyOf(a!), keyOf(b!)]))).toEqual({ shown: [a], more: 0 }); // a key no longer read: not counted
+});
+
+it("puts the count of new alerts first in the tab's title, and none when nothing is new", () => {
+  expect(pageTitle("STORE-001", 0)).toBe("STORE-001 · StoreBridge");
+  expect(pageTitle("STORE-001", 2)).toBe("(2) STORE-001 · StoreBridge");
 });
