@@ -1,7 +1,7 @@
-# Learning notes
+# Concepts
 
-Plain language first, then the technical term, with a Python equivalent where it helps.
-One short section per concept, added as we touch it.
+The ideas this repository relies on, in plain language first, then the technical term, with a
+Python equivalent where it helps. One short section per concept.
 
 ---
 

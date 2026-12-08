@@ -6,7 +6,10 @@ One entry per session, newest first. Claude Code reads the "Next step" line at t
 walkthrough in the portal with screenshots: create, the real run through Event Hubs (which also
 times run 4b's two waits there), then the workspace deleted for good and the group. Then the
 one-page security sheet for a store's IT (`docs/security.md`) and a screenshot for the README.
-Azure slice 2, the Store Ops Agent and a webhook connector come later.
+Azure slice 2, the Store Ops Agent and a webhook connector come later. Also later: static group
+membership (`group.instance.id`) would skip run 4b's ~30 s wait for the partitions (ADR 013;
+Microsoft recommends it for Event Hubs, untested there), and making the two Event Hubs keys one
+after the other would avoid the 429 retry the deployment showed on Dec 7.
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
@@ -29,6 +32,10 @@ either (ADR 016, known limits).
 - **Ready to publish:** the README gains the problem, a diagram, the data the simulator is fitted
   from, and results as measured; CLAUDE.md's stack reasons now say why each part fits a store; the
   Nov 8 entry is filled from the planning notes and the first commits.
+- **The public repo holds project content only:** CLAUDE.md keeps the project's rules (working
+  preferences moved to the git-ignored `CLAUDE.local.md`); `docs/learning-notes.md` is now
+  `docs/concepts.md`; the history rewritten with git-filter-repo 2.47.0 (earlier CLAUDE.md
+  versions dropped, a few lines reworded). Every commit hash changed; those cited here are updated.
 
 ### Measured
 
@@ -430,7 +437,7 @@ either (ADR 016, known limits).
   EST): 27/27; health 602 bytes: POS 9,214 records from 29 files, Cooler 2,898 from 2, Scheduling
   17, nothing set aside. `demo_check.py` (19:52:09–19:54:53 EST): 7/7 in Chrome; 4.5 s evidence to
   screen; 39 rings.
-- CI on slice b (`f515b4e`, 19:10–19:16 EST): 6 of 6 green, "Build and test" again.
+- CI on slice b (`c973fca`, 19:10–19:16 EST): 6 of 6 green, "Build and test" again.
 
 ### Learned
 
@@ -475,7 +482,7 @@ either (ADR 016, known limits).
 - `demo_check.py` (19:02:22–19:05:06 EST): 6/6 in Chrome; the chart's sentence "COOLER-01: latest
   1.9 °C; highest 17.2 °C at 13:35 UTC; at or above 5 °C in 49 five-minute blocks; 3 defrosts.",
   230 points drawn; 40 rings; **3.9 s** evidence to screen.
-- CI on a4 (`360e107`): 5 of 6 jobs green, the demo in Chrome among them (3.2 s on CI's machine);
+- CI on a4 (`f318a8c`): 5 of 6 jobs green, the demo in Chrome among them (3.2 s on CI's machine);
   "Build and test" failed on the listener test below.
 
 ### Learned
@@ -1281,7 +1288,7 @@ either (ADR 016, known limits).
   checks on **x86_64**: the arm64/amd64 question is closed.
 - `python3 -I tools/mutate.py "$PWD" <target>`, every target run against its file's final code
   (01:16–01:56 EST): **104 injected bugs, 104 caught**, the 7 mock-API ones through pytest.
-- CI for the 3e commit `0731537` (`gh run view 46073031910`, 16:55 EST): green; 62 Python,
+- CI for the 3e commit `0141fee` (`gh run view 46073031910`, 16:55 EST): green; 62 Python,
   163 .NET + 1 skipped (the raw UCI file is not in CI); **16/16** container checks on x86_64, 122 MiB.
 
 ### Learned
@@ -1475,7 +1482,7 @@ sensors): **all 3 caught**.
   `data/raw/dunnhumby-complete-journey/`, confirmed with `git check-ignore`.
 - The generator now samples lines per basket, units per line and checkout hour from the measured
   histograms. This replaces the flagged basket assumption, an unflagged `randint(1, 3)` for units,
-  and the Melbourne footfall curve (its script and profile removed; in history at `e9f674d`).
+  and the Melbourne footfall curve (its script and profile removed; in history at `4b6e982`).
 - Tests 21 → 24. Rate tests moved to a ten-store-day fixture with bands set from the standard
   error; `SIM_TEST_SEED=<n>` reruns them on any seed.
 - ADR 003 revised. `CLAUDE.md` checklist gains "Break it on purpose".
@@ -1785,7 +1792,7 @@ window, not "since 2009" as its description implies). CSV SHA-256
 
 ### Shipped
 
-- Committed as `1bfd7b9` and pushed to a **private** repository on the personal GitHub account.
+- Committed as `3e24edf` and pushed to a **private** repository on the personal GitHub account.
   Verified from the remote (not locally): 23 files, visibility PRIVATE, default branch `main`,
   not a fork, and no private file present. Goes public once item 2 lands.
 - Git identity set to the GitHub `users.noreply` address, so the real address never appears in a
@@ -1815,10 +1822,10 @@ window, not "since 2009" as its description implies). CSV SHA-256
   Won't), the stack with a reason for each part, the engineering rules (outbound only, never lose
   or duplicate an event, never drop bad data silently), the security checklist, and how the work
   is done (small steps, a test with every change, an ADR for every decision). The first commit
-  holds it as CLAUDE.md, with this file and the ADR template (`37925bc`, Nov 22).
+  holds it as CLAUDE.md, with this file and the ADR template (`cc78eba`, Nov 22).
 - **Learned:** [fill in]
 - **Broke, and how I fixed it:** nothing built yet.
 - **Numbers measured (and how):** none.
 - **Next step:** install the .NET 10 SDK, VS Code with the C# Dev Kit, Docker and Claude Code;
   create the repository; run a hello-world .NET 10 Worker Service in Docker. Done on Nov 22
-  (`1bfd7b9`, the entry above).
+  (`3e24edf`, the entry above).
