@@ -225,6 +225,12 @@ real clock (`DateTimeOffset.UtcNow` in ASP.NET Core 10.0.15's `HttpConnectionMan
   first: a GitHub-reviewed advisory with a CVE, the same npm publisher as 7.0.6, the lock's hash
   equal to the registry's (`npm view cross-spawn@7.1.2 dist.integrity`). It meets the rule from
   2026-12-06.
+- The second (2026-12-05): `minimatch` 11.0.9 → 11.0.10, used only by eslint while linting, for
+  GHSA-3924-r96c-gp9w (low; published 2026-12-04), which failed `npm audit --audit-level=low`.
+  11.0.10 was 5 days old (published 2026-11-30 19:39 UTC); only it changed in the lock
+  (`npm update minimatch --before=2026-12-01T00:00:00Z`). Same checks as above: reviewed, with a
+  CVE; both versions published by the project's GitHub Actions; the lock's hash equal to the
+  registry's. It meets the rule from 2026-12-07.
 - The size of an alerts answer: **617 bytes** for the real day's two alerts, what has happened
   since included (docker_check, 2026-12-02 16:07–16:12 EST; 529 before it); 616 and 617 in two
   demo runs. At the cap of 200 alerts that is about 62 KB (arithmetic, not measured).

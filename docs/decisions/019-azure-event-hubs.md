@@ -18,7 +18,8 @@ or not.
 2. **Tier: Standard, one throughput unit, auto-inflate off.** One unit takes in 1 MB/s or 1,000
    events/s; with auto-inflate off the bill never grows by itself.
 3. **Made from a template** (`infra/main.bicep`, Bicep) at the start of a session and deleted with
-   its resource group at the end. One resource group, `rg-storebridge`, holds everything; a budget
+   its resource group at the end, the Log Analytics workspace first and for good (ADR 020). One
+   resource group, `rg-storebridge`, holds everything; a budget
    alert ($10 a month) is the tripwire if a delete is forgotten. Two event hubs (Kafka topics):
    `store-events` and `store-events-replay` (the real run's run 5), three partitions, a day's retention.
 4. **One key per role, one right each**, on the namespace: `edge-agent` can only send, `cloud-service`

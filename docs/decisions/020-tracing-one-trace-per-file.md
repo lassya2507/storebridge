@@ -42,7 +42,8 @@ the next.
    ID for the agent and `consumer` for the cloud, so Azure never shows a computer's name.
 6. **Where spans go:** Application Insights, on a Log Analytics workspace: pay per GB, 30 days'
    retention, a daily cap of 0.1 GB (past it, Azure drops what arrives until the next day). Both are in
-   `infra/storebridge.bicep` and deleted with the resource group. `az` writes the connection string
+   `infra/storebridge.bicep`. A session ends by deleting the workspace for good (`--force`), then the
+   resource group with Application Insights in it (Known limits). `az` writes the connection string
    into `.env.azure` with the keys (the command in ADR 019); the template never outputs it.
 7. **The real run checks it** (`tools/run_agent.py`): in every run, each event in the outbox, the
    cloud and each alert are in the right file's trace; with `--event-hubs`, it also finds a till file's
@@ -111,14 +112,16 @@ no Log Analytics or Application Insights meter); about 309 KB is well inside the
   memory), and spans kept on disk wait for the next process of that service. The traces stored in the
   outbox and the tables are never lost.
 - The sender's city, region and country are kept with every span (above). For a store that is no
-  secret; for a laptop it is, so the workspace is deleted with the session.
+  secret; for a laptop it is, so the workspace is deleted for good at the end of each session.
 - Anyone with the connection string can write spans to this Application Insights; ingestion with an
   Entra ID identity (and local auth off) would fix that, with per-store identity (ADR 019).
 - That the usage statistics are off is not observed: it would need a proxy between the exporter and
   Azure.
 - Deleting the resource group soft-deletes the workspace for 14 days, and its name stays reserved
-  (Microsoft Learn, "Delete and recover a Log Analytics workspace"); after tonight's delete,
+  (Microsoft Learn, "Delete and recover a Log Analytics workspace"); after the Dec 3 delete,
   `az monitor log-analytics workspace list-deleted-workspaces` listed it. The template names it the
-  same each time, so whether the next session's create recovers it or is refused is [fill in, next
-  session]; `az monitor log-analytics workspace recover --resource-group rg-storebridge
-  --workspace-name <name>` brings it back once the group exists.
+  same each time, and the next create (2026-12-05, 01:32–01:37 EST, 5 min 2 s) recovered it: created
+  2026-12-03T06:53:56Z, with all 394 of Dec 3's spans, each with its city. So deleting the group hides
+  the spans for 14 days; it does not erase them. A session now ends with
+  `az monitor log-analytics workspace delete --force` first, which removes the workspace without
+  recovery and frees its name (the Azure CLI's help), then the group's delete (CLAUDE.md, "Commands").

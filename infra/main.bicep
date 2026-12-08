@@ -1,5 +1,6 @@
 // StoreBridge in Azure (ADR 019): one resource group holding everything, made at the start of a
-// session and deleted at its end (`az group delete`), so nothing bills between sessions.
+// session and deleted at its end (the Log Analytics workspace for good, then `az group delete`; the
+// command is in CLAUDE.md), so nothing bills between sessions and no span outlives one (ADR 020).
 // Preview, creating nothing:  az deployment sub what-if --location northcentralus --template-file infra/main.bicep
 // Create, or bring in line:   az deployment sub create --name storebridge --location northcentralus --template-file infra/main.bicep
 targetScope = 'subscription'

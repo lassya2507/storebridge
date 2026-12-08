@@ -33,7 +33,8 @@ must end with exactly the outbox's events.
 
 Run 4 is the real cloud service, its schema applied by its own `migrate`: it reads the topic, is
 killed with SIGKILL once it has stored its first batch, before Kafka has its offsets, and restarts.
-Whatever it had stored past the last commit it must read again and store nothing twice; PostgreSQL
+Killed, it never left its consumer group, so the restarted one is given the partitions only once
+that session times out; the run times that wait and the reading apart. Whatever it had stored past the last commit it must read again and store nothing twice; PostgreSQL
 must end with exactly the outbox's events, the topic's repeats, and nothing rejected; and its alert
 rules must have raised the day's labelled incidents (data/out/truth, read here, never by the agent).
 
@@ -974,7 +975,13 @@ try:
     # tools cannot read them there: run 4b's re-read and run 4c's restart show them instead.
     (_, held_at_kill), committed_at_kill = in_cloud(), committed() if azure is None else None
     cloud = Cloud("4b")
-    caught_up = wait_for(lambda: in_cloud()[1] >= total, 60, unless=cloud.exited)
+    # Kafka gives the partitions to the restarted consumer once the killed one's session times out
+    # (SessionTimeoutMs, 30 s). Then the reading, at the link's speed: through Event Hubs the whole
+    # catch-up took 44.3 s and 57.7 s, and once over 60 s (2026-12-03, 2026-12-05), so 120 s there.
+    given = wait_for(lambda: cloud.logged("Kafka: reading partitions"), 60, unless=cloud.exited)
+    alive(cloud)
+    caught_up = wait_for(lambda: in_cloud()[1] >= total, 60 if azure is None else 120, unless=cloud.exited) \
+        if given is not None else None
     alive(cloud)
     t = time.monotonic()
     cloud_code = cloud.stop()
@@ -1014,7 +1021,8 @@ try:
           and held["rejected"] == 0 and held["statuses"] == statuses_sent and accounted == total
           and (azure is not None or read_again == held_at_kill - committed_at_kill),
           f"{len(held['keys']):,} events, {held['statuses']} agent statuses, {held['repeats']} repeats, {held['rejected']} rejected "
-          f"for {total:,} messages; {read_again:,} read again; caught up {caught_up} s after the restart")
+          f"for {total:,} messages; {read_again:,} read again; given its partitions {given} s after the restart, "
+          f"caught up {caught_up} s later")
     if azure is None:
         check("run 4b: SIGTERM: exit 0 within 10 s, its offsets committed to the topic's end; no errors logged",
               cloud_code == 0 and cloud_stop_seconds < 10 and committed_end == end and cloud_errors == 0,

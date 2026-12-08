@@ -275,7 +275,6 @@ public sealed class Outbox : IDisposable
         }
     }
 
-    /// <summary>Events waiting to be sent: the outbox's depth.</summary>
     /// <summary>What waits to be sent, read in one statement so the three agree.</summary>
     public Backlog Waiting()
     {
@@ -289,6 +288,7 @@ public sealed class Outbox : IDisposable
         }
     }
 
+    /// <summary>Events waiting to be sent: the outbox's depth.</summary>
     public long Pending()
     {
         lock (_gate)
