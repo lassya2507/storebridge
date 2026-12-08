@@ -2,14 +2,14 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** no new features for now (decided Dec 3): polish and explain what exists. The Azure
-walkthrough in the portal with screenshots: create, the real run through Event Hubs (which also
-times run 4b's two waits there), then the workspace deleted for good and the group. Then the
+**Next step:** no new features for now (decided Dec 3): polish and explain what exists. Next: the
 one-page security sheet for a store's IT (`docs/security.md`) and a screenshot for the README.
 Azure slice 2, the Store Ops Agent and a webhook connector come later. Also later: static group
 membership (`group.instance.id`) would skip run 4b's ~30 s wait for the partitions (ADR 013;
 Microsoft recommends it for Event Hubs, untested there), and making the two Event Hubs keys one
-after the other would avoid the 429 retry the deployment showed on Dec 7.
+after the other would avoid the 429 retry the deployment showed on Dec 7. Before the next Azure run:
+run 4b's wait for the partitions took 54.2 s through Event Hubs against its 60 s limit; give it
+120 s there.
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
@@ -55,6 +55,13 @@ either (ADR 016, known limits).
 - `run_agent.py "$PWD"` (Dec 7, 19:16–19:21 EST): 47/47. Run 4b given its partitions 28.1 s after
   the restart, caught up 8.4 s later. 12,283 messages for 12,261 events: 22 repeats, 11 written by a
   paused Kafka after a SIGKILL and 11 after a SIGTERM, each sent again by the next agent.
+- Azure (Dec 7): created from 20:43 EST; `run_agent.py "$PWD" --event-hubs .env.azure` (21:02–21:22 EST)
+  41/42. Run 4b given its partitions 54.2 s after the restart, caught up 11.2 s later: through Event
+  Hubs the wait is the long part, not the reading. All 12,217 messages in partition 0 (one store,
+  keyed by store). The portal over the hour: 24.41k messages in, 26.97k out, 668 requests, 0 server
+  errors. Cost analysis for the group: $0.12 for December, all Event Hubs (Log Analytics $0.00; that
+  night's run not yet counted). Then the workspace deleted for good and the group: at 22:32 EST
+  `az group exists --name rg-storebridge` printed false and no deleted workspace was kept.
 - Before the push (Dec 7): `npm audit` 0; `dotnet list package --vulnerable` none. The whole history
   (35 commits: every line added, every message, author and path) scanned for personal identifiers
   and secrets: one author, GitHub's no-reply address; no email address, home path or real secret
@@ -78,6 +85,12 @@ either (ADR 016, known limits).
   throttled requests and no errors, and no .NET code had changed since Dec 3's 42 of 42. With both
   event hubs made new, the rerun passed 42 of 42, caught up in 57.7 s. Fixed by timing the wait for
   the partitions and the reading apart, and giving the reading 120 s through Event Hubs.
+- Dec 7's Azure run failed its last check: no span reached Application Insights in 931 s. The
+  exporter had kept 24 of run 5's spans on disk to retry (`$TMPDIR/Microsoft/AzureMonitor`), which
+  it does only after a failure it can retry; sent by hand at about 21:40 EST, all 24 were accepted,
+  as was a test event at 21:25. So ingestion failed during the run and recovered after; why is not
+  known (no code had changed since Dec 5's pass). Runs 1–4's spans were not kept. Next Azure
+  session: the exporter's own diagnostics on, and the run again.
 - `npm audit --audit-level=low` would have failed CI's next push (the `minimatch` advisory); fixed
   before it did.
 - The laptop's disk was 94% full (8.8 GB free) with 9 GB of swap on it: the probable cause of Dec
