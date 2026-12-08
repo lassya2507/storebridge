@@ -4,6 +4,29 @@ Connects messy in-store systems (checkout exports, a scheduling API, cooler sens
 
 > All store data in this repository is **simulated**. No real retailer or customer data is used.
 
+## The problem
+
+A store's systems were not built to feed a cloud service. The till writes a CSV export on its own schedule, sometimes cut off mid-row or with a column renamed by an update. The scheduling system's API is rate-limited and hangs. The coolers log temperatures to files. The store's link drops, and its IT will not open an inbound port. Yet a warm cooler has to reach someone quickly, and a sales total must never count a basket twice.
+
+StoreBridge is the piece in between: an agent in the store that only connects out and keeps every event until the cloud has it, and a cloud service that stores each event once and raises alerts. Each claim below is checked by breaking things on purpose.
+
+```mermaid
+flowchart LR
+  subgraph store["In the store (simulated)"]
+    till["Till CSV exports"] --> agent
+    cooler["Cooler sensor logs"] --> agent
+    sched["Scheduling REST API"] --> agent
+    agent["Edge agent (.NET 10)<br/>map, set bad rows aside,<br/>SQLite outbox"]
+  end
+  agent -- "outbound only" --> kafka[("Kafka<br/>Event Hubs in Azure")]
+  kafka --> consumer["Cloud service<br/>store each event once,<br/>run the alert rules"]
+  consumer --> pg[("PostgreSQL<br/>row-level security per store")]
+  pg -- "notices" --> serve["Dashboard server"]
+  serve -- "SignalR" --> page["Dashboard page<br/>React + TypeScript"]
+  agent -. "trace" .-> ai[["Application Insights"]]
+  consumer -. "trace" .-> ai
+```
+
 ## What runs
 
 - **Edge agent** (.NET 10, in the store): reads the till's CSV exports and the cooler sensors' logs from drop folders and the scheduling system's REST API, sets bad rows aside with a reason, and keeps every event in a local outbox until Kafka has it.
@@ -15,6 +38,17 @@ Connects messy in-store systems (checkout exports, a scheduling API, cooler sens
 The decisions behind each part are in [docs/decisions](docs/decisions); what was built when, and what was measured, is in [PROGRESS.md](PROGRESS.md).
 
 Not built yet: the "break it" panel, interactive API docs, an evals page, the Azure deployment beyond Event Hubs and Application Insights, sign-in with roles, and the Store Ops Agent ([docs/demo-plan.md](docs/demo-plan.md)).
+
+The simulator's shapes are fitted from public data ([ADR 003](docs/decisions/003-real-data-for-shape-synthetic-incidents-for-labels.md)): lines per basket, units per line and the hour of each basket from dunnhumby's "The Complete Journey" receipts (only fitted counts are committed, as its terms require), and the rates of messy rows from the UCI Online Retail II dataset (CC BY 4.0). The incidents are injected and labelled, so the alerts can be scored.
+
+## Results, as measured
+
+From the full set of checks on 2026-12-05, on a laptop (each command is under "How it is checked"; dated detail in [PROGRESS.md](PROGRESS.md)):
+
+- **Alerts on held-out days** (seeds 26–45, never used for tuning): 20 of 20 warm coolers found (recall 1.0, 95% interval 0.84–1.0; 47.5 minutes to detect at the median) and 26 of 26 missing till exports, with no false alarms.
+- **The real run**: 47 of 47 checks. 12,283 messages carried 12,261 events: 22 were sent a second time because a frozen Kafka never acknowledged them (11 when the agent was killed, 11 when it was stopped), and each was stored once.
+- **Through Azure Event Hubs**: 42 of 42 checks on the second attempt, and a till file's trace in Application Insights from its read to its alert. The first attempt ran out of time while catching up after a restart.
+- **The containers**: 30 of 30 checks. **The demo in Chrome**: 11 of 11. **Tests**: .NET 386, the page 95, the simulator 99.
 
 ## Run the demo
 

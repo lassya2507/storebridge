@@ -2,18 +2,79 @@
 
 One entry per session, newest first. Claude Code reads the "Next step" line at the start of each session.
 
-**Next step:** no new features for now (decided Dec 3): polish and explain what exists. Make the repo public safely:
-it is private on GitHub although this file and CLAUDE.md call it public; scan the whole history for
-private names first, and drop "webhooks" from the GitHub description (never built). Then the
-one-page security sheet for a store's IT (`docs/security.md`), the README's front page (a diagram,
-a screenshot), and one Azure dry run of slice 1 with screenshots, which also settles whether the
-soft-deleted workspace blocks the next create (ADR 020). Azure slice 2, the Store Ops Agent and a
-webhook connector come later.
+**Next step:** no new features for now (decided Dec 3): polish and explain what exists. The Azure
+walkthrough in the portal with screenshots: create, the real run through Event Hubs (which also
+times run 4b's two waits there), then the workspace deleted for good and the group. Then the
+one-page security sheet for a store's IT (`docs/security.md`) and a screenshot for the README.
+Azure slice 2, the Store Ops Agent and a webhook connector come later.
 
 **Carried to the Azure deployment (Should tier):** run the dashboard's listener test against
 Azure's PostgreSQL over a direct connection (port 5432, not the built-in PgBouncer on 6432). Azure's
 server is standard PostgreSQL and no Microsoft page restricts LISTEN, but none says it is supported
 either (ADR 016, known limits).
+
+---
+
+## Sat–Mon Dec 5–7, 2026 — every check once; Azure end to end; the repo made public
+
+### Built
+
+- **Run 4b times its two waits apart** (`tools/run_agent.py`): first until Kafka gives the restarted
+  consumer its partitions, which waits for the killed one's session to time out (30 s), then the
+  reading, given 60 s locally and 120 s through Event Hubs.
+- **A session ends by deleting the Log Analytics workspace for good** (`--force`), then the group
+  (ADRs 019, 020; the command in CLAUDE.md): a group's delete only soft-deletes the workspace.
+- `minimatch` 11.0.9 → 11.0.10 for an advisory published Dec 4 (ADR 016's second exception).
+  `Outbox.cs`: `Pending()`'s summary sat on `Waiting()`.
+- **Ready to publish:** the README gains the problem, a diagram, the data the simulator is fitted
+  from, and results as measured; CLAUDE.md's stack reasons now say why each part fits a store; the
+  Nov 8 entry is filled from the planning notes and the first commits.
+
+### Measured
+
+- Dec 5 (EST), each check once on the laptop: Python tests 99/99 (01:03); the page 95/95, lint,
+  the build without source maps, `npm audit` 0 after the fix (01:04); `dotnet test` 386/386
+  (01:31–01:32); `dotnet list package --vulnerable` none. `run_agent.py "$PWD"` 47/47 (01:07–01:12);
+  `docker_check.py` 30/30 (01:12–01:16); `eval_alerts.py held-out` all five targets met
+  (01:16–01:20): 20 store-days, 46 incidents; warm coolers 20 of 20, recall 1.000 [0.839, 1.0],
+  47.5 min to detect at the median; missing exports 26 of 26; no false alarms. `demo_check.py`
+  11/11 (01:20–01:23).
+- The live demo at 120× (Dec 5, 01:24–01:30 EST): the cooler alert (store time 12:49) appeared
+  3 min 13 s after the start, the missing export (19:15) 6 min 21 s after.
+- Azure (Dec 5): created in 5 min 2 s (01:32–01:37 EST), the workspace recovered with Dec 3's 394
+  spans; `run_agent.py "$PWD" --event-hubs .env.azure` 30/42 (from 01:38), then 42/42 (01:44–01:49)
+  with both event hubs made new, the trace of `pos_bad_quote.csv` found in Application Insights.
+  Deleted 04:00–04:01 EST; `az group exists` false.
+- `run_agent.py "$PWD"` (Dec 7, 19:16–19:21 EST): 47/47. Run 4b given its partitions 28.1 s after
+  the restart, caught up 8.4 s later. 12,283 messages for 12,261 events: 22 repeats, 11 written by a
+  paused Kafka after a SIGKILL and 11 after a SIGTERM, each sent again by the next agent.
+- Before the push (Dec 7): `npm audit` 0; `dotnet list package --vulnerable` none. The whole history
+  (35 commits: every line added, every message, author and path) scanned for personal identifiers
+  and secrets: one author, GitHub's no-reply address; no email address, home path or real secret
+  (the hits were test-only placeholders); no binary file; `.env`, `private/` and `CLAUDE.local.md`
+  never committed.
+
+### Learned
+
+- A consumer killed with SIGKILL never leaves its group: Kafka gives its partitions to the next one
+  only once the session times out. Locally that wait was 28.1 s of the 36.5 s catch-up; the reading
+  took 8.4 s.
+- Deleting a resource group soft-deletes its Log Analytics workspace for 14 days; the next create,
+  with the same name, recovers it with its data.
+- A fixed `npm audit` bar fails CI on a day nothing changed, when an advisory is published. That is
+  the point: each one gets a decision written down.
+
+### Broke and fixed
+
+- The first Azure real run (Dec 5, 01:38 EST) passed 30 of 42: run 4b's 60 s ran out with about
+  6,000 of 12,217 events stored, and the later checks failed with it. Event Hubs showed no
+  throttled requests and no errors, and no .NET code had changed since Dec 3's 42 of 42. With both
+  event hubs made new, the rerun passed 42 of 42, caught up in 57.7 s. Fixed by timing the wait for
+  the partitions and the reading apart, and giving the reading 120 s through Event Hubs.
+- `npm audit --audit-level=low` would have failed CI's next push (the `minimatch` advisory); fixed
+  before it did.
+- The laptop's disk was 94% full (8.8 GB free) with 9 GB of swap on it: the probable cause of Dec
+  3's kernel panic. `docker builder prune -f` freed 8.7 GB of build cache.
 
 ---
 
@@ -1748,10 +1809,16 @@ window, not "since 2009" as its description implies). CSV SHA-256
 
 ---
 
-## Sun Nov 8, 2026 — setup
+## Sun Nov 8, 2026 — the plan
 
-- **Built:** [fill in]
+- **Built:** no code. The plan: what the project is for, its scope in tiers (Must, Should, Could,
+  Won't), the stack with a reason for each part, the engineering rules (outbound only, never lose
+  or duplicate an event, never drop bad data silently), the security checklist, and how the work
+  is done (small steps, a test with every change, an ADR for every decision). The first commit
+  holds it as CLAUDE.md, with this file and the ADR template (`37925bc`, Nov 22).
 - **Learned:** [fill in]
-- **Broke, and how I fixed it:** [fill in]
-- **Numbers measured (and how):** none yet
-- **Next step:** [fill in]
+- **Broke, and how I fixed it:** nothing built yet.
+- **Numbers measured (and how):** none.
+- **Next step:** install the .NET 10 SDK, VS Code with the C# Dev Kit, Docker and Claude Code;
+  create the repository; run a hello-world .NET 10 Worker Service in Docker. Done on Nov 22
+  (`1bfd7b9`, the entry above).
