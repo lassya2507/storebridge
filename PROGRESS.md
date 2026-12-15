@@ -60,7 +60,9 @@ either (ADR 016, known limits).
   Hubs the wait is the long part, not the reading. All 12,217 messages in partition 0 (one store,
   keyed by store). The portal over the hour: 24.41k messages in, 26.97k out, 668 requests, 0 server
   errors. Cost analysis for the group: $0.12 for December, all Event Hubs (Log Analytics $0.00; that
-  night's run not yet counted). Then the workspace deleted for good and the group: at 22:32 EST
+  night's run not yet counted). Counted on Dec 15, from Cost Management's daily costs: $0.18 for
+  December in all, about $0.06 for each of the three sessions, all Event Hubs, Log Analytics $0.00.
+  Then the workspace deleted for good and the group: at 22:32 EST
   `az group exists --name rg-storebridge` printed false and no deleted workspace was kept.
 - Before the push (Dec 7): `npm audit` 0; `dotnet list package --vulnerable` none. The whole history
   (35 commits: every line added, every message, author and path) scanned for personal identifiers
